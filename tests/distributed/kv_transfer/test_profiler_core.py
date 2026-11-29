@@ -2172,3 +2172,50 @@ def test_a_wildcard_destination_is_the_loopback_it_reaches(monkeypatch):
     assert transport._owned_listener("127.0.0.1", 9100) is None
     listening((4, "0.0.0.0", "7"), (4, "127.0.0.1", "8"))
     assert transport._owned_listener("0.0.0.0", 9100) is False  # 127.0.0.1's
+
+
+def test_the_effective_ucx_tls_and_its_unknown_case(monkeypatch):
+    """UCX's own value for this process after NIXL's engine_config items; when
+    UCX cannot be asked, the environment's candidates are kept, marked
+    unknown, as they are for an environment that is not this process's."""
+    from vllm.kv_profiling import transport
+
+    monkeypatch.delenv("UCX_TLS", raising=False)
+    monkeypatch.setattr(transport, "_ucp_config_tls",
+                        lambda items=(): ("rc,self", None))  # fmt: skip
+    (entry,) = transport.derive(["UCX"], "nixl")
+    assert entry["candidates"] == ["rdma"]
+    assert entry["effective"] == {
+        "value": "rc,self",
+        "origin": "UCX's configuration (its files, else its default)"}  # fmt: skip
+    applied = []
+
+    def ucp_config_tls(items=()):
+        applied.append(list(items))
+        return "tcp", None
+
+    monkeypatch.setattr(transport, "_ucp_config_tls", ucp_config_tls)
+    monkeypatch.setenv("UCX_TLS", "rc")
+    engine = {"ucx_engine_config": "RCACHE_ENABLE=n,TLS=tcp,self,TL?=x"}
+    (entry,) = transport.derive(["UCX"], "nixl", extra=engine)
+    # NIXL's items, in order, an item without '=' dropped and a key the
+    # environment sets literally skipped; UCX resolves the rest
+    assert applied[-1] == [("RCACHE_ENABLE", "n"), ("TL?", "x")]
+    assert (entry["candidates"], entry["effective"]["origin"]) == (
+        ["tcp"], "UCX's configuration, then NIXL's engine_config")  # fmt: skip
+    (entry,) = transport.derive(["UCX"], "nixl")
+    assert entry["effective"]["origin"] == "environment"
+    unreadable = {"ucx_engine_config": RuntimeError("x")}
+    (entry,) = transport.derive(["UCX"], "nixl", extra=unreadable)
+    assert (entry["candidates"], "unknown" in entry["effective"]) == (["rdma"], True)
+    (entry,) = transport.derive(["UCX"], "nixl", {"UCX_TLS": "tcp,self"})
+    assert entry["candidates"] == ["tcp"]
+    assert entry["effective"] == {
+        "unknown": "the environment given is not this process's"}  # fmt: skip
+    monkeypatch.delenv("UCX_TLS")
+    missing = (None, "UCX is not loaded in this process")
+    monkeypatch.setattr(transport, "_ucp_config_tls",
+                        lambda items=(): missing)  # fmt: skip
+    (entry,) = transport.derive(["UCX"], "nixl")
+    assert entry["candidates"] is None
+    assert entry["effective"] == {"unknown": "UCX is not loaded in this process"}

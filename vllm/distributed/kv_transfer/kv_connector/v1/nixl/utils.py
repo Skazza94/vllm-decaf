@@ -76,13 +76,16 @@ def attach_profiler(
     side_channel: tuple[str, int] | None = None,
     context: dict | None = None,
     transport_snapshot=None,
+    ucx_engine_config=None,
 ):
     """The KV network profiler of this scheduler or worker, None when off.
 
     Nothing of ``vllm.kv_profiling`` is imported unless
     ``kv_connector_extra_config["network_profiler"]`` enables a level.
     ``transport_snapshot``, a callable, reports what the transport library set
-    up; it runs only when a worker's profiler attaches.
+    up; it runs only when a worker's profiler attaches. ``ucx_engine_config``,
+    a callable, gives the UCX backend's NIXL ``engine_config``; it runs only
+    when an enabled worker has a UCX backend, and only derivation sees it.
     """
     extra = vllm_config.kv_transfer_config.kv_connector_extra_config.get(
         "network_profiler"
@@ -110,6 +113,7 @@ def attach_profiler(
         side_channel=side_channel,
         context=context,
         transport_snapshot=transport_snapshot,
+        ucx_engine_config=ucx_engine_config,
     )
 
 

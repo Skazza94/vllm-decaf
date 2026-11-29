@@ -91,9 +91,109 @@ def ucx_lane_class(transport: str) -> str:
     return "unclassified"
 
 
-def ucx(environment) -> dict[str, Any]:
-    """UCX selects among the transports UCX_TLS allows, at runtime."""
-    value = environment.get("UCX_TLS")
+def _engine_config_items(engine_config, environment):
+    """The KEY=VALUE items NIXL's UCX backend applies from its engine_config,
+    in order: split on every comma, an item without '=' dropped, and an item
+    skipped when the environment sets UCX_<KEY> literally (NIXL's check)."""
+    items = []
+    for item in str(engine_config or "").split(","):
+        key, equals, value = item.partition("=")
+        if equals and f"UCX_{key}" not in environment:
+            items.append((key, value))
+    return items
+
+
+def _ucp_config_tls(items=()):
+    """UCX_TLS as UCX itself gives it in this process: its configuration reader
+    (environment, then its ucx.conf files with their sections, then its
+    default), then ``items`` applied through ucp_config_modify in order, as
+    NIXL applies them (UCX resolves the names, wildcards included); asked
+    through the libucp already loaded. (None, reason) when UCX is not loaded
+    here or cannot be asked."""
+    import ctypes
+
+    try:
+        with open("/proc/self/maps") as maps:
+            path = next((fields[-1] for fields in (line.split() for line in maps)
+                         if len(fields) >= 6 and "/libucp.so" in fields[-1]),
+                        None)  # fmt: skip
+        if path is None:
+            return None, "UCX is not loaded in this process"
+        ucp = ctypes.CDLL(path, mode=os.RTLD_NOLOAD)
+        libc = ctypes.CDLL(None)
+        libc.open_memstream.restype = ctypes.c_void_p
+        libc.open_memstream.argtypes = [ctypes.POINTER(ctypes.c_void_p),
+                                        ctypes.POINTER(ctypes.c_size_t)]  # fmt: skip
+        libc.fclose.argtypes = [ctypes.c_void_p]
+        libc.free.argtypes = [ctypes.c_void_p]
+        ucp.ucp_config_read.argtypes = [ctypes.c_char_p, ctypes.c_char_p,
+                                        ctypes.POINTER(ctypes.c_void_p)]  # fmt: skip
+        ucp.ucp_config_print.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                         ctypes.c_char_p, ctypes.c_int]  # fmt: skip
+        ucp.ucp_config_release.argtypes = [ctypes.c_void_p]
+        ucp.ucp_config_modify.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                          ctypes.c_char_p]  # fmt: skip
+        config = ctypes.c_void_p()
+        status = ucp.ucp_config_read(None, None, ctypes.byref(config))
+        if status != 0:
+            return None, f"UCX's ucp_config_read failed ({status})"
+        try:
+            for key, value in items:  # a rejected item is skipped, as NIXL does
+                ucp.ucp_config_modify(config, key.encode(), value.encode())
+            buffer, size = ctypes.c_void_p(), ctypes.c_size_t()
+            stream = libc.open_memstream(ctypes.byref(buffer), ctypes.byref(size))
+            if not stream:
+                return None, "no memory stream for UCX's configuration"
+            ucp.ucp_config_print(config, stream, None, 1)  # UCS_CONFIG_PRINT_CONFIG
+            libc.fclose(stream)
+            text = ctypes.string_at(buffer, size.value).decode("utf-8", "replace")
+            libc.free(buffer)
+        finally:
+            ucp.ucp_config_release(config)
+    except (OSError, AttributeError, UnicodeError) as error:
+        return None, f"UCX's configuration cannot be read: {type(error).__name__}"
+    for line in text.splitlines():
+        if line.startswith("UCX_TLS="):
+            return line[len("UCX_TLS="):], None
+    return None, "UCX's configuration names no UCX_TLS"
+
+
+def ucx_effective_tls(environment, engine_config=None) -> dict[str, Any]:
+    """The UCX_TLS NIXL's UCX context starts with, as UCX itself resolves it:
+    its configuration (environment, ucx.conf files, default), then the
+    backend's engine_config items NIXL applies; unknown, with the reason, when
+    UCX cannot be asked or the engine_config cannot be read (an exception)."""
+    if environment is not os.environ:  # UCX reads only this process's
+        return {"unknown": "the environment given is not this process's"}
+    if isinstance(engine_config, BaseException):
+        return {"unknown": "the UCX backend's engine_config cannot be read: "
+                           f"{type(engine_config).__name__}"}  # fmt: skip
+    items = _engine_config_items(engine_config, environment)
+    value, reason = _ucp_config_tls(items)
+    if value is None:
+        return {"unknown": reason}
+    if items:
+        origin = "UCX's configuration, then NIXL's engine_config"
+    elif "UCX_TLS" in environment:
+        origin = "environment"
+    else:
+        origin = "UCX's configuration (its files, else its default)"
+    return {"value": value, "origin": origin}
+
+
+def ucx(environment, engine_config=None) -> dict[str, Any]:
+    """UCX selects among the transports its effective UCX_TLS allows, at
+    runtime; that UCX_TLS is UCX's own, not only the environment's (its
+    configuration files can set it). When it cannot be known the candidates
+    come from the environment, marked so: no contradiction is claimed."""
+    effective = ucx_effective_tls(environment, engine_config)
+    entry = _ucx_entry(effective.get("value") if "value" in effective
+                       else environment.get("UCX_TLS"))  # fmt: skip
+    entry["effective"] = {key: _bounded(value) for key, value in effective.items()}
+    return entry
+
+
+def _ucx_entry(value) -> dict[str, Any]:
     runtime = "UCX selects among the allowed transports at runtime"
     if not value or value.strip() == "all":
         return _entry("UCX", None, f"UCX_TLS unset or all; {runtime}",
@@ -380,7 +480,7 @@ def _derive(backends, connector, environment, tent_settings, extra):
     entries = []
     for backend in backends or []:
         if backend == "UCX":
-            entries.append(ucx(environment))
+            entries.append(ucx(environment, (extra or {}).get("ucx_engine_config")))
         elif backend == "LIBFABRIC":
             entries.append(libfabric(environment))
         elif backend == "Mooncake" and _uses_tent(environment):

@@ -2268,6 +2268,7 @@ def test_a_process_and_engine_that_disagree_attribute_nothing(recorders, tmp_pat
 _UCX_ENTRY = {
     "backend": "UCX", "candidates": ["tcp"], "reason": "UCX selects at runtime",
     "source": {"name": "UCX_TLS", "value": "tcp,self"},
+    "effective": {"value": "tcp,self", "origin": "environment"},
 }  # fmt: skip
 
 
@@ -2972,3 +2973,21 @@ def test_an_endpoint_is_one_address_however_it_is_spelled(
     (attribution,) = summary["transport_evidence"]
     assert (attribution["source"] == 0) is attributed
     assert entry["observed"] == (["tcp"] if attributed else None)
+
+
+@pytest.mark.parametrize("effective, alert", [
+    ({"value": "tcp,self", "origin": "environment"}, True),
+    ({"unknown": "UCX is not loaded in this process"}, False),
+])  # fmt: skip
+def test_a_ucx_contradiction_needs_the_effective_ucx_tls(
+    recorders, tmp_path, effective, alert
+):
+    """A lane outside the candidates contradicts UCX's effective UCX_TLS only
+    when the worker recorded it; candidates from the environment alone (its
+    configuration files not read) claim none."""
+    entry = {**_UCX_ENTRY, "effective": effective}
+    summary, resolved = ucx_evidence(recorders, tmp_path,
+                                     [ucx_operation(ucx_range("rc_verbs"))],
+                                     entry=entry)  # fmt: skip
+    assert resolved["observed"] == ["rdma"]
+    assert ("transport_outside_configuration" in kinds_of(summary)) is alert

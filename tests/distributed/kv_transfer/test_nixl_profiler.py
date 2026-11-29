@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import weakref
 from pathlib import Path
@@ -2203,3 +2204,114 @@ def test_a_worker_derives_its_transport_from_its_backends_environment(
                if r.get("type") == "event")  # fmt: skip
     profile = json.loads((p.output_dir / "profiler.json").read_text())
     assert profile["transport"] == rows[0]["context"]["transport"]
+
+
+_UCX_DERIVE = """
+import json, sys
+from nixl._api import nixl_agent, nixl_agent_config
+from vllm.kv_profiling.transport import derive
+agent = nixl_agent("ucx-config", nixl_agent_config(backends=[]))
+params = {"num_threads": "1"}
+if len(sys.argv) > 1:
+    params["engine_config"] = sys.argv[1]
+agent.create_backend("UCX", params)
+engine = agent.get_backend_params("UCX").get("engine_config")
+(entry,) = derive(["UCX"], "nixl", extra={"ucx_engine_config": engine})
+print(json.dumps(entry))
+"""
+
+
+@pytest.mark.parametrize(
+    "conf, environment, engine, candidates, origin",
+    [
+        # a ucx.conf in HOME sets UCX_TLS: UCX's own reading of it is used
+        ("UCX_TLS=tcp,self\n", {}, None, ["tcp"], "UCX's configuration"),
+        # the environment wins over the file
+        ("UCX_TLS=sm,self\n", {"UCX_TLS": "tcp,self"}, None, ["tcp"], "environment"),
+        # NIXL's engine_config, split on commas as NIXL splits it, over the file
+        ("UCX_TLS=sm,self\n", {}, "TLS=tcp,self", ["tcp"], "UCX's configuration, then"),
+        # UCX resolves a wildcard option name NIXL passes through
+        ("UCX_TLS=sm,self\n", {}, "TL?=tcp", ["tcp"], "UCX's configuration, then"),
+        # NIXL checks the environment by the literal key: the wildcard still wins
+        (None, {"UCX_TLS": "sm,self"}, "TL?=tcp", ["tcp"], "UCX's configuration, then"),
+        # the items apply in order: the wildcard after the literal wins
+        ("UCX_TLS=tcp,self\n", {}, "TLS=sm,TL?=tcp", ["tcp"],
+         "UCX's configuration, then"),
+        # no setting at all: UCX's default, all transports
+        (None, {}, None, None, "UCX's configuration"),
+        # a malformed line is skipped by UCX, the valid ones still apply
+        ("this is not a ucx setting\nUCX_TLS=tcp,self\n", {}, None, ["tcp"],
+         "UCX's configuration"),
+    ],
+)  # fmt: skip
+def test_a_ucx_worker_derives_candidates_from_ucxs_effective_configuration(
+    tmp_path, conf, environment, engine, candidates, origin
+):
+    """The candidates come from the UCX_TLS NIXL's UCX context starts with, as
+    UCX itself reads it (its environment and its ucx.conf files) and NIXL then
+    applies its engine_config, not from the environment alone."""
+    home = tmp_path / "home"
+    home.mkdir()
+    if conf is not None:
+        (home / "ucx.conf").write_text(conf)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("UCX_")}
+    env.update(HOME=str(home), **environment)
+    argv = [sys.executable, "-c", _UCX_DERIVE, *([engine] if engine else [])]
+    out = subprocess.run(argv, cwd=tmp_path, env=env, capture_output=True,
+                         text=True, timeout=120)  # fmt: skip
+    assert out.returncode == 0, out.stderr[-2000:]
+    entry = json.loads(out.stdout.strip().splitlines()[-1])
+    assert entry["candidates"] == candidates
+    assert entry["effective"]["origin"].startswith(origin)
+
+
+def test_an_unreadable_ucx_conf_gives_what_ucx_itself_uses(tmp_path):
+    """UCX skips a ucx.conf it cannot read and uses its default; the derivation
+    reports that same default (unconstrained), never the file's value."""
+    home = Path(tempfile.mkdtemp(dir="/tmp"))
+    try:
+        home.chmod(0o755)
+        conf = home / "ucx.conf"
+        conf.write_text("UCX_TLS=rc,self\n")
+        conf.chmod(0)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("UCX_")}
+        env["HOME"] = str(home)
+        nobody = {"user": 65534, "group": 65534} if os.geteuid() == 0 else {}
+        out = subprocess.run([sys.executable, "-c", _UCX_DERIVE], cwd=home, env=env,
+                             capture_output=True, text=True, timeout=120,
+                             **nobody)  # fmt: skip
+        assert out.returncode == 0, out.stderr[-2000:]
+        entry = json.loads(out.stdout.strip().splitlines()[-1])
+        assert entry["effective"]["value"] == "all"
+        assert entry["candidates"] is None
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+@pytest.mark.parametrize("engine_config, effective", [
+    # a credential and a valid >2 KiB option string: only the bounded
+    # transport result is recorded, and the worker still attaches
+    (lambda: "TLS=tcp,PROXY=http://u:FAKE-SECRET-13@h/,PAD=" + "x" * 2200, "value"),
+    # options that cannot be read make the effective UCX_TLS unknown
+    (lambda: (_ for _ in ()).throw(RuntimeError("FAKE-SECRET-14")), "unknown"),
+])  # fmt: skip
+def test_the_ucx_engine_config_reaches_only_the_derivation(
+    tmp_path, monkeypatch, engine_config, effective
+):
+    from vllm.kv_profiling import transport
+
+    monkeypatch.delenv("UCX_TLS", raising=False)
+    def ucp_config_tls(items=()):
+        return dict(items).get("TLS", "all"), None
+
+    monkeypatch.setattr(transport, "_ucp_config_tls", ucp_config_tls)
+    extra = {**_profiler_extra(tmp_path), "backends": ["UCX"]}
+    p = attach_nixl(_kv_config(extra), "worker", engine_id="e", rank=0,
+                    context={"backends": ["UCX"]},
+                    ucx_engine_config=engine_config)  # fmt: skip
+    meta, _, text = _saved(p)
+    assert "FAKE-SECRET" not in text and "x" * 100 not in text
+    (entry,) = meta["context"]["transport"]
+    assert effective in entry["effective"]
+    if effective == "value":
+        assert entry["candidates"] == ["tcp"]

@@ -595,8 +595,11 @@ def _ucx_observations(sources, documents, run_id, problems):
             if unclassified:
                 entry["unclassified_lanes"] = unclassified
             candidates = entry.get("candidates")
+            # a contradiction only against UCX's effective UCX_TLS, when known
+            known = "value" in (entry.get("effective") or {})
             outside = sorted(set(observed) - set(candidates or [])) if (
                 entry.get("provenance") == "derived" and candidates is not None
+                and known
             ) else []  # fmt: skip
             if outside:
                 problems.append({

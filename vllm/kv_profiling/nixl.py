@@ -603,11 +603,15 @@ def attach_nixl(
     side_channel: tuple[str, int] | None = None,
     context: dict | None = None,
     transport_snapshot=None,
+    ucx_engine_config=None,
 ):
     """Return a profiler for a NIXL ``scheduler`` or ``worker``, or None when off.
 
     ``transport_snapshot``, a callable reporting what the NIXL agent set up, is
-    called only for an enabled worker.
+    called only for an enabled worker. ``ucx_engine_config``, a callable giving
+    the UCX backend's ``engine_config``, is called only for an enabled worker
+    with a UCX backend; it reaches only the transport derivation, never the
+    recorded context.
 
     Raises:
         ValueError: invalid configuration, or the push connector, which is not
@@ -637,12 +641,21 @@ def attach_nixl(
         transport_snapshot() if transport_snapshot and role == "worker" else None
     )
     settings = snapshot(vllm_config, config, transport)
-    return _build(config, role, engine_id, rank, side_channel, kv.kv_role, settings)
+    engine_config = None
+    if (ucx_engine_config is not None and role == "worker"
+            and "UCX" in (config.context.get("backends") or [])):  # fmt: skip
+        try:
+            engine_config = ucx_engine_config()
+        except Exception as error:  # the effective UCX_TLS becomes unknown
+            engine_config = error
+    return _build(config, role, engine_id, rank, side_channel, kv.kv_role, settings,
+                  engine_config)  # fmt: skip
 
 
 def _build(
-    config, role, engine_id, rank, side_channel, kv_role, settings=None
-) -> NixlProfiler:
+    config, role, engine_id, rank, side_channel, kv_role, settings=None,
+    ucx_engine_config=None,
+) -> NixlProfiler:  # fmt: skip
     import dataclasses
 
     from .snapshot import tent_settings
@@ -651,7 +664,10 @@ def _build(
     backends = config.context.get("backends")
     context = {
         **config.context,
-        "transport": derive(backends, "nixl", tent_settings=tent_settings()),
+        "transport": derive(
+            backends, "nixl", tent_settings=tent_settings(),
+            extra={"ucx_engine_config": ucx_engine_config},
+        ),  # fmt: skip
         "capabilities": capabilities(role),
         "backend": backends,
     }

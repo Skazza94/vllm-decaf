@@ -1223,6 +1223,9 @@ class NixlBaseConnectorWorker:
                 "tp_rank": self.tp_rank,
                 "dp_rank": vllm_config.parallel_config.data_parallel_index,
             },
+            ucx_engine_config=lambda: (
+                self.nixl_wrapper.get_backend_params("UCX").get("engine_config")
+            ),
             transport_snapshot=lambda: nixl_snapshot(
                 self.nixl_wrapper,
                 {
