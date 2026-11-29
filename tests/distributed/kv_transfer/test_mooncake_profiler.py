@@ -2402,12 +2402,12 @@ def test_a_tent_worker_derives_its_candidates_from_its_tent_configuration(
     tmp_path, monkeypatch
 ):
     """With TENT selected, the worker's context and profiler.json name every
-    network transport its MC_TENT_CONF leaves enabled, as a candidate only;
-    its events carry no transport."""
+    network transport its MC_TENT_CONF leaves enabled, as a candidate only,
+    and the metrics endpoint its TENT serves; its events carry no transport."""
     monkeypatch.setenv("MC_USE_TENT", "1")
     monkeypatch.setenv("MC_TENT_CONF", json.dumps({"transports": {
         "rdma": {"enable": False}, "tcp": {"enable": False},
-        "hp_tcp": {"enable": True}}}))  # fmt: skip
+        "hp_tcp": {"enable": True}}, "metrics": {"http_port": 9277}}))  # fmt: skip
     profiler = _clock_profiler(tmp_path, "worker", "kv_consumer", str(uuid4()),
                                "engine-d")  # fmt: skip
     profiler.close()
@@ -2417,6 +2417,8 @@ def test_a_tent_worker_derives_its_candidates_from_its_tent_configuration(
     assert (entry["backend"], entry["engine"], entry["candidates"]) == (
         "Mooncake", "tent", ["tcp"])  # fmt: skip
     assert entry["source"]["name"] == "MC_TENT_CONF"
+    assert entry["metrics_endpoint"]["port"] == 9277
+    assert entry["metrics_endpoint"]["listener"] in ("owned", "not owned", "unknown")
     assert all(r["transport"]["kind"] == "unknown" for r in rows
                if r.get("type") == "event")  # fmt: skip
     profile = json.loads((profiler.output_dir / "profiler.json").read_text())

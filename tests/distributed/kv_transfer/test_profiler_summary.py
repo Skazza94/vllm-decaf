@@ -1970,9 +1970,10 @@ _TENT_ENTRY = {
 
 
 def reading(label, written, *, number, generation=0, baseline=None, read=None,
-            **target):  # fmt: skip
+            partial=False, **target):  # fmt: skip
     """One TENT transport_metrics row of target prefill-tp0 (scrape ``number``),
-    its baseline established after the first scrape unless given."""
+    its baseline established after the first scrape unless given; ``written``
+    None is a counter the page did not serve (listed as missing)."""
     return {
         "schema": 1, "type": "event", "kind": "transport_metrics",
         "sample_id": f"c0ffee00-prefill-tp0-{number}", "time_ns": 1000 * number,
@@ -1981,9 +1982,12 @@ def reading(label, written, *, number, generation=0, baseline=None, read=None,
                    "process_id": None, **target},
         "scrape": {"begin_ns": 1000 * number - 500, "end_ns": 1000 * number},
         "reset_generation": generation, "labels": {"transport": label},
-        "fields": {"write_bytes": written,
+        "fields": {**({} if written is None else {"write_bytes": written}),
                    **({} if read is None else {"read_bytes": read})},
-        "partial": False,
+        "missing": [name for name, value in (("read_bytes", read),
+                                             ("write_bytes", written))
+                    if value is None],
+        "partial": partial,
         "discontinuity": False,
         "baseline": baseline or ("first" if number == 1 else "established"),
     }  # fmt: skip
@@ -1993,16 +1997,22 @@ def series(label, values, start=1):
     return [reading(label, v, number=start + i) for i, v in enumerate(values)]
 
 
+_ENDPOINT = {"host": "127.0.0.1", "port": 9100, "listener": "owned"}
+
+
 def tent_evidence(recorders, tmp_path, readings, *, namespace=None,
-                  entry=_TENT_ENTRY, environment=None, transfer=False,
-                  copies=None, recorded=True, dropped=None,
-                  target=None, tent=None):  # fmt: skip
-    """A Mooncake TENT worker (a derived entry, its metrics on 127.0.0.1:9100,
-    DP 0 TP 0; optionally one completed write batch) and an L2 collector
-    capture of ``readings``; ``namespace`` is the collector's network namespace,
-    ``environment`` the worker's recorded one (none at all unless
-    ``recorded``), ``copies`` extra collector files (each a function of the
-    rows) passed after the first."""
+                  entry=_TENT_ENTRY, endpoint=_ENDPOINT, transfer=False,
+                  copies=None, target=None, twins=0,
+                  twin_listener="owned"):  # fmt: skip
+    """A Mooncake TENT worker (a derived entry recording ``endpoint`` as its
+    metrics endpoint, none when None; DP 0 TP 0; optionally one completed write
+    batch) and an L2 collector capture of ``readings``; ``namespace`` is the
+    collector's network namespace, ``copies`` extra collector files (each a
+    function of the rows) passed after the first, ``twins`` more workers (TP
+    1, 2, …) recording the same endpoint."""
+    entry = dict(entry)
+    if endpoint is not None:
+        entry["metrics_endpoint"] = endpoint
     context = {**MOONCAKE, "transport": [entry], "tp_rank": 0, "dp_rank": 0}
     recorder = recorders(context=context)
     assert recorder.wait_ready()
@@ -2013,14 +2023,6 @@ def tent_evidence(recorders, tmp_path, readings, *, namespace=None,
     path = recorder.output_dir / "events.jsonl"
     lines = path.read_text().splitlines()
     meta = json.loads(lines[0])
-    meta.pop("config", None)
-    if recorded:
-        meta["config"] = {"environment": {"TENT_METRICS_HTTP_PORT": "9100"}
-                          if environment is None else environment}  # fmt: skip
-        if dropped:
-            meta["config"]["dropped"] = dropped
-        if tent is not None:
-            meta["config"]["tent_config"] = tent
     meta.setdefault("net_namespace", "net:[1]")
     meta.setdefault("boot_id", "boot-1")
     path.write_text("\n".join([json.dumps(meta), *lines[1:]]) + "\n")
@@ -2041,9 +2043,23 @@ def tent_evidence(recorders, tmp_path, readings, *, namespace=None,
         collector.write_text(
             "\n".join(json.dumps(row) for row in variant(rows)) + "\n")
         collectors.append(collector)
-    summary = summarize([recorder.output_dir, *collectors])
-    (source,) = summary["sources"]
-    (resolved,) = source["transport"]
+    outputs = [recorder.output_dir]
+    for index in range(twins):
+        twin_entry = {**entry, "metrics_endpoint": {**_ENDPOINT,
+                                                    "listener": twin_listener}}
+        twin = recorders(context={**context, "transport": [twin_entry],
+                                  "tp_rank": index + 1})  # fmt: skip
+        assert twin.wait_ready()
+        twin.close()
+        adapter_summary(twin)
+        twin_path = twin.output_dir / "events.jsonl"
+        twin_lines = twin_path.read_text().splitlines()
+        twin_meta = {**json.loads(twin_lines[0]), "run_id": meta["run_id"],
+                     "net_namespace": meta["net_namespace"], "boot_id": meta["boot_id"]}
+        twin_path.write_text("\n".join([json.dumps(twin_meta), *twin_lines[1:]]) + "\n")
+        outputs.append(twin.output_dir)
+    summary = summarize([*outputs, *collectors])
+    (resolved,) = summary["sources"][0]["transport"]
     return summary, resolved
 
 
@@ -2140,25 +2156,34 @@ def test_another_ranks_counters_are_not_attributed(recorders, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "case",
-    ["namespace", "no recorded configuration", "default port", "unreadable"],
-)
+    "case", ["namespace", "no recorded endpoint", "unresolved endpoint"])
 def test_without_sufficient_endpoint_identity_nothing_is_attributed(
     recorders, tmp_path, case
 ):
-    """Another network namespace, a worker configuration that was not recorded,
-    that leaves TENT's default port, or that is set but unreadable, identify no
-    worker by its loopback endpoint."""
+    """Another network namespace, a worker that recorded no metrics endpoint,
+    or one whose endpoint could not be resolved at open, identify no worker by
+    its loopback endpoint."""
     options = {
         "namespace": {"namespace": "net:[2]"},
-        "no recorded configuration": {"recorded": False},
-        "default port": {"environment": {}},
-        "unreadable": {"environment": {"MC_TENT_CONF": "see tent_config"}},
+        "no recorded endpoint": {"endpoint": None},
+        "unresolved endpoint": {
+            "endpoint": {"unavailable": "the target's MC_TENT_CONF is unreadable"}},
     }[case]
     summary, entry = tent_evidence(recorders, tmp_path,
                                    series("hp_tcp", [0, 4096]), **options)  # fmt: skip
     assert entry["observed"] is None
     assert summary["transport_evidence"][0]["source"] is None
+
+
+def test_tents_default_endpoint_identifies_the_worker(recorders, tmp_path):
+    """Recorded at open from a configuration that sets no port, TENT's default
+    is the endpoint it really serves, its listener owned: it identifies the
+    worker."""
+    default = {"host": "127.0.0.1", "port": 9100, "listener": "owned"}
+    readings = series("hp_tcp", [0, 4096])
+    summary, entry = tent_evidence(recorders, tmp_path, readings, endpoint=default)
+    assert entry["observed"] == ["tcp"]
+    assert summary["transport_evidence"][0]["basis"] == "metrics endpoint"
 
 
 def test_conflicting_collector_copies_are_refused(recorders, tmp_path):
@@ -2219,54 +2244,6 @@ def test_two_collectors_of_one_worker_are_separate_streams(recorders, tmp_path):
     rows = summary["transport_observed"]
     assert len(rows) == 2 and len({row["collector"] for row in rows}) == 2
     assert [row["write_bytes"] for row in rows] == [4096, 4096]
-
-
-@pytest.mark.parametrize(
-    "dropped",
-    [{"tent_config": ["metrics"]}, {"tent_config": ["metrics/http_port"]},
-     {"environment": ["TENT_METRICS_HTTP_PORT"]}],
-)  # fmt: skip
-def test_a_snapshot_trimmed_of_the_metrics_endpoint_identifies_none(
-    recorders, tmp_path, dropped
-):
-    """A snapshot that dropped what sets the metrics host or port: the
-    environment's port is not taken in its place."""
-    readings = series("hp_tcp", [0, 4096])
-    summary, entry = tent_evidence(recorders, tmp_path, readings, dropped=dropped)
-    assert entry["observed"] is None
-    assert summary["transport_evidence"][0]["source"] is None
-
-
-@pytest.mark.parametrize("endpoint, attributed", [
-    ("127.0.0.1:9200", True), ("127.0.0.2:9200", False)])  # fmt: skip
-def test_the_workers_file_host_identifies_its_endpoint(
-    recorders, tmp_path, endpoint, attributed
-):
-    """The recorded MC_TENT_CONF host wins over the environment's, as TENT
-    takes it: only the file's endpoint is the worker's."""
-    environment = {"MC_TENT_CONF": "see tent_config",
-                   "TENT_METRICS_HTTP_HOST": "127.0.0.2"}  # fmt: skip
-    readings = [{**row, "target": {**row["target"], "endpoint": endpoint}}
-                for row in series("hp_tcp", [0, 4096])]  # fmt: skip
-    summary, entry = tent_evidence(
-        recorders, tmp_path, readings, environment=environment,
-        tent={"settings": {"metrics": {"http_host": "127.0.0.1",
-                                       "http_port": 9200}}})  # fmt: skip
-    assert (summary["transport_evidence"][0]["source"] == 0) is attributed
-    assert entry["observed"] == (["tcp"] if attributed else None)
-
-
-def test_a_snapshot_trimmed_of_unrelated_settings_still_identifies(
-    recorders, tmp_path
-):
-    """Dropping settings that cannot move the metrics endpoint (TENT's
-    transports, another variable) keeps the worker identifiable."""
-    summary, entry = tent_evidence(
-        recorders, tmp_path, series("hp_tcp", [0, 4096]),
-        dropped={"tent_config": ["transports", "metrics/report_interval_seconds"],
-                 "environment": ["UCX_TLS"]})  # fmt: skip
-    assert entry["observed"] == ["tcp"]
-    assert summary["transport_evidence"][0]["source"] == 0
 
 
 def test_a_process_and_engine_that_disagree_attribute_nothing(recorders, tmp_path):
@@ -2765,3 +2742,233 @@ def test_unavailable_and_partial_documents(recorders, tmp_path):
     reasons = [a["reason"] or "" for a in summary["transport_evidence"]]
     assert any(r.startswith("node partly covered") for r in reasons)
     assert any(r.startswith("node not covered") for r in reasons)
+
+
+def test_a_counters_first_appearance_counts_from_zero(recorders, tmp_path):
+    """TENT creates a byte counter at its first write: after complete readings
+    that lacked it, its first value is a delta from zero (marked), so a burst
+    before the counter appeared still confirms the transport."""
+    readings = [reading("hp_tcp", None, number=1), reading("hp_tcp", None, number=2),
+                reading("hp_tcp", 4096, number=3, baseline="first"),
+                reading("hp_tcp", 4096, number=4)]  # fmt: skip
+    summary, entry = tent_evidence(recorders, tmp_path, readings)
+    assert entry["observed"] == ["tcp"]
+    (row,) = summary["transport_observed"]
+    (interval,) = row["intervals"]
+    assert interval["write_bytes"] == 4096 and interval["from_zero"] == ["write_bytes"]
+
+
+def test_a_new_transport_series_counts_from_zero(recorders, tmp_path):
+    """The transport's series absent from the previous complete page (another
+    transport's served): its first reading counts from zero."""
+    readings = [reading("shm", None, number=1), reading("shm", None, number=2),
+                reading("hp_tcp", 8192, number=3, baseline="first")]  # fmt: skip
+    summary, entry = tent_evidence(recorders, tmp_path, readings)
+    assert entry["observed"] == ["tcp"]
+    (row,) = [r for r in summary["transport_observed"] if r["transport"] == "hp_tcp"]
+    assert row["write_bytes"] == 8192
+
+
+@pytest.mark.parametrize(
+    "readings",
+    [
+        # the previous page was partial: the counter may have been cut off
+        [reading("hp_tcp", None, number=1, partial=True),
+         reading("hp_tcp", 4096, number=2, baseline="first")],
+        # its history was evicted: a reset cannot be told apart
+        [reading("hp_tcp", None, number=1),
+         reading("hp_tcp", 4096, number=2, baseline="unavailable")],
+        # not new: a counter that had a value cannot start from zero again
+        [reading("hp_tcp", None, number=1),
+         reading("hp_tcp", 4096, number=2, baseline="established")],
+        # the first scrape of the target: nothing before it is known
+        [reading("hp_tcp", 4096, number=1, baseline="first")],
+    ],
+)  # fmt: skip
+def test_a_first_appearance_needs_a_complete_previous_page(
+    recorders, tmp_path, readings
+):
+    summary, entry = tent_evidence(recorders, tmp_path, readings)
+    assert summary["transport_observed"] == [] and entry["observed"] == []
+
+
+def test_a_run_directory_skips_endpoint_observer_captures(recorders, tmp_path):
+    """An L3 endpoint observer's capture under the run directory is listed as
+    skipped, never summarized as a recorder (no bogus label or problems)."""
+    recorder = recorders()
+    assert recorder.wait_ready()
+    recorder.close()
+    adapter_summary(recorder)
+    meta = json.loads((recorder.output_dir / "events.jsonl").read_text()
+                      .splitlines()[0])  # fmt: skip
+    observer = recorder.output_dir.parent / "endpoint-probes" / "events.jsonl"
+    observer.parent.mkdir()
+    observer.write_text("\n".join(json.dumps(row) for row in [
+        {"type": "metadata", "schema": 1, "probe_schema": 1, "run_id": meta["run_id"],
+         "process_id": str(uuid4()), "clock_id": str(uuid4()),
+         "context": {"role": "endpoint_observer"}},
+        {"schema": 1, "type": "event", "kind": "endpoint_metrics", "sequence": 1,
+         "time_ns": 1, "transport": {"kind": "tcp", "provenance": "kernel_observed"}},
+    ]) + "\n")  # fmt: skip
+    whole = summarize([recorder.output_dir.parent])
+    alone = summarize([recorder.output_dir])
+    assert [x["path"] for x in whole["skipped_inputs"]] == [str(observer)]
+    assert len(whole["sources"]) == len(alone["sources"]) == 1
+    assert kinds_of(whole) == kinds_of(alone)
+
+
+def test_a_counter_seen_before_never_counts_from_zero_again(recorders, tmp_path):
+    """A write counter that disappears for one scrape and returns unchanged,
+    beside a new read counter, adds no write bytes: only the read is new."""
+    readings = [reading("hp_tcp", 4096, number=1),
+                reading("hp_tcp", None, number=2),
+                reading("hp_tcp", 4096, number=3, read=128,
+                        baseline="first")]  # fmt: skip
+    summary, _ = tent_evidence(recorders, tmp_path, readings)
+    (row,) = summary["transport_observed"]
+    assert (row["write_bytes"], row["read_bytes"]) == (None, 128)
+    assert row["intervals"][0]["from_zero"] == ["read_bytes"]
+
+
+def test_two_workers_claiming_one_endpoint_attribute_nothing(recorders, tmp_path):
+    """One endpoint can be served by one process only: two workers recording it
+    leave its counters unowned, whatever rank the target names."""
+    readings = series("hp_tcp", [0, 4096])
+    summary, entry = tent_evidence(recorders, tmp_path, readings, twins=1)
+    (attribution,) = summary["transport_evidence"]
+    assert attribution["source"] is None
+    assert attribution["reason"] == (
+        "ambiguous: 2 workers own a listener on the metrics endpoint")
+    assert entry["observed"] is None
+
+
+def test_only_the_listeners_owner_is_credited_by_endpoint(recorders, tmp_path):
+    """Another worker configured for the same port but not owning its listener
+    (TENT degraded to log-only) gets nothing: the owner is credited. With no
+    owner at all, the endpoint stays a candidate, with the reason."""
+    readings = series("hp_tcp", [0, 4096])
+    summary, entry = tent_evidence(recorders, tmp_path, readings, twins=1,
+                                   twin_listener="not owned")  # fmt: skip
+    (attribution,) = summary["transport_evidence"]
+    assert attribution["source"] == 0 and entry["observed"] == ["tcp"]
+    unowned = {**_ENDPOINT, "listener": "unknown"}
+    summary, entry = tent_evidence(recorders, tmp_path / "none", readings,
+                                   endpoint=unowned)  # fmt: skip
+    (attribution,) = summary["transport_evidence"]
+    assert attribution["source"] is None and entry["observed"] is None
+    assert attribution["reason"] == (
+        "1 worker(s) configured the metrics endpoint, none recorded owning its "
+        "listener")
+
+
+def test_a_large_or_unreadable_header_is_classified_explicitly(recorders, tmp_path):
+    """An observer capture whose metadata line is over a mebibyte is still
+    recognized and skipped; a header that does not parse is reported."""
+    recorder = recorders()
+    assert recorder.wait_ready()
+    recorder.close()
+    adapter_summary(recorder)
+    meta = json.loads((recorder.output_dir / "events.jsonl").read_text()
+                      .splitlines()[0])  # fmt: skip
+    root = recorder.output_dir.parent
+    large = root / "observer" / "events.jsonl"
+    large.parent.mkdir()
+    large.write_text(json.dumps({
+        "type": "metadata", "schema": 1, "probe_schema": 1, "run_id": meta["run_id"],
+        "process_id": str(uuid4()), "clock_id": str(uuid4()),
+        "context": {"role": "endpoint_observer"},
+        "inventory": ["x" * 6000] * 181}) + "\n")  # fmt: skip
+    broken = root / "broken" / "events.jsonl"
+    broken.parent.mkdir()
+    broken.write_text('{"type": "metadata", "schema": 1,\n')
+    summary = summarize([root])
+    assert len(large.read_text()) > 1 << 20
+    reasons = {Path(x["path"]).parent.name: x["reason"]
+               for x in summary["skipped_inputs"]}  # fmt: skip
+    assert reasons["observer"].startswith("an L3 endpoint observer")
+    assert reasons["broken"] == "its metadata header does not parse"
+    assert len(summary["sources"]) == 1
+
+
+def test_headers_are_read_per_file_from_the_first_nonempty_line(recorders, tmp_path):
+    """A recorder after a leading blank line loads as its reader loads it; a
+    header that is not UTF-8 is skipped with its reason; input with no
+    recorder names what it skipped."""
+    recorder = recorders()
+    assert recorder.wait_ready()
+    recorder.close()
+    adapter_summary(recorder)
+    path = recorder.output_dir / "events.jsonl"
+    path.write_text("\n" + path.read_text())
+    root = recorder.output_dir.parent
+    binary = root / "binary" / "events.jsonl"
+    binary.parent.mkdir()
+    binary.write_bytes(b'{"type": "metadata", "x": "\xff"}\n')
+    summary = summarize([root])
+    assert len(summary["sources"]) == 1
+    (skipped,) = summary["skipped_inputs"]
+    assert skipped["reason"] == "its metadata header does not decode as UTF-8"
+    with pytest.raises(ValueError, match="no recorder captures.*not decode"):
+        summarize([binary])
+
+
+@pytest.mark.parametrize(
+    "content, reason",
+    [
+        ('{"schema": 1, "type": "event", "kind": "x"}\n',
+         "its first record is not a metadata header"),
+        ('{"schema": 1, "type": "metadata", "process_id": "p"}\n',
+         "its metadata header lacks the capture identity"),
+        # a whitespace line is a record to the readers, and not JSON
+        (' \t\n{"schema": 1, "type": "metadata", "run_id": "r", "process_id": "p"}\n',
+         "its metadata header does not parse"),
+    ],
+)  # fmt: skip
+def test_an_input_without_a_usable_header_is_skipped_beside_a_recorder(
+    recorders, tmp_path, content, reason
+):
+    """Checked per file: one input whose first record is not a metadata
+    header with the capture's identity is skipped with its reason; the valid
+    recorder beside it is still summarized."""
+    recorder = recorders()
+    assert recorder.wait_ready()
+    recorder.close()
+    adapter_summary(recorder)
+    bad = recorder.output_dir.parent / "bad" / "events.jsonl"
+    bad.parent.mkdir()
+    bad.write_text(content)
+    summary = summarize([recorder.output_dir.parent])
+    assert len(summary["sources"]) == 1
+    (skipped,) = summary["skipped_inputs"]
+    assert skipped["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    "recorded, target, same_namespace, attributed",
+    [
+        ("::1", "[0:0:0:0:0:0:0:1]:9100", False, False),
+        ("0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]:9100", False, False),
+        ("::ffff:127.0.0.1", "[::ffff:127.0.0.1]:9100", False, False),
+        ("::1", "[0:0:0:0:0:0:0:1]:9100", True, True),
+        ("127.0.0.1", "[::ffff:127.0.0.1]:9100", True, True),
+        # a wildcard destination reaches loopback: a namespace is needed
+        ("::", "[::]:9100", False, False),
+        ("0.0.0.0", "[::ffff:0.0.0.0]:9100", False, False),
+        ("::1", "[::]:9100", True, True),
+        ("127.0.0.1", "0.0.0.0:9100", True, True),
+    ],
+)  # fmt: skip
+def test_an_endpoint_is_one_address_however_it_is_spelled(
+    recorders, tmp_path, recorded, target, same_namespace, attributed
+):
+    """Endpoints are compared as parsed addresses, and every loopback spelling
+    needs the collector's own network namespace."""
+    endpoint = {"host": recorded, "port": 9100, "listener": "owned"}
+    readings = [reading("hp_tcp", v, number=i + 1, endpoint=target)
+                for i, v in enumerate([0, 4096])]  # fmt: skip
+    summary, entry = tent_evidence(
+        recorders, tmp_path, readings, endpoint=endpoint,
+        namespace=None if same_namespace else "net:[2]")  # fmt: skip
+    (attribution,) = summary["transport_evidence"]
+    assert (attribution["source"] == 0) is attributed
+    assert entry["observed"] == (["tcp"] if attributed else None)

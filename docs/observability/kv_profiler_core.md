@@ -288,7 +288,13 @@ conventions.
   /profiles/run --output summary.json [--calibration calibration-0.json ...]
 ```
 
-`--output` is required. Directories are searched for `events.jsonl`; identical
+`--output` is required. Directories are searched for `events.jsonl`, each
+classified by its first record (only an empty line is skipped, as the readers
+skip it): an L3 endpoint observer's capture, or one whose first record is
+missing, not UTF-8, not JSON, not a metadata header or without the capture's
+identity (`run_id`, `process_id`), is skipped and listed under
+`skipped_inputs` (named in the error when no recorder remains), an L2
+collector's taken as transport evidence; identical
 copies of one process capture fold into one source, conflicting copies are
 rejected. The summary reports, per process
 and per transfer, the handshake, prepared-to-posted and posted-to-completed
@@ -675,24 +681,40 @@ recorders'):
 
 - **Attribution.** A collector target is attributed to one worker when it names
   the worker's process (`process_id`) or engine (`engine_id`), both agreeing when
-  both are named, or else serves the worker's TENT metrics endpoint: resolved
-  from the worker's recorded configuration, which must be present, readable,
-  untrimmed where it sets the metrics host or port (a snapshot that dropped
-  TENT's `metrics` object, its flat `metrics/http_host` or `metrics/http_port`,
-  `MC_TENT_CONF` or a `TENT_METRICS_HTTP_*` variable identifies nothing; other
-  drops do not matter), and resolved with TENT's precedence (the file's host and
-  port, else the environment's, else the defaults) and name the port (TENT's default port identifies
-  nothing), on the same boot and, for a loopback endpoint, in the same network
-  namespace (the collector records both). A rank
-  the target names must be the worker's. An ambiguous, unmatched or wrong-rank
+  both are named, or else serves the worker's TENT metrics endpoint: the one its
+  TENT entry recorded at open (`metrics_endpoint`), computed then as TENT's
+  loader computes it from the live configuration (its defaults, the
+  environment's overrides as TENT parses them, then the `MC_TENT_CONF` file's
+  values, 16-bit as TENT stores them) and validated as TENT validates it, on the
+  same boot and, for a loopback endpoint (in any spelling), in the same network
+  namespace (the collector records both). Endpoints are compared as parsed
+  addresses, an IPv4-mapped address as its IPv4 address and a wildcard
+  destination (`0.0.0.0`, `::`) as the loopback it reaches, so one address
+  spelled two ways is one endpoint (two such collector targets are ambiguous);
+  a listener's wildcard bind keeps its own meaning. Only a worker that recorded owning the listener that
+  serves the endpoint is credited: a listening socket among its own
+  descriptors, chosen by the kernel's precedence (the exact address, then a
+  v4-mapped one, then the IPv4 wildcard; only an IPv6 wildcard, or unreadable
+  socket tables, leave ownership unknown): TENT keeps running without its endpoint when another process holds
+  the port, so a configured but unowned endpoint stays a candidate, with the
+  reason. A worker whose TENT serves no metrics (disabled, or a configuration
+  TENT refuses, such as port 0) or whose configuration cannot be read records
+  none. A rank the
+  target names must be the worker's. An ambiguous, unmatched or wrong-rank
   target attributes nothing (a wrong rank is reported as
   `transport_evidence_rank_mismatch`); `transport_evidence` lists every target's
   attribution or reason.
 - **Evidence.** Of an attributed target's series, only a positive read or write
   byte delta counts, between consecutive samples of the target (a missed scrape
-  breaks the series), both complete, the later with an established baseline, in
-  one reset generation and without a discontinuity. A missing, zero or reset
-  counter shows nothing.
+  breaks the series), both complete, in one reset generation and without a
+  discontinuity, the later's baseline not `unavailable` (an evicted history). A
+  zero or reset counter shows nothing. TENT creates a transport's byte counter at
+  its first write, so its first appearance counts from zero when the target's
+  previous sample was complete and lacked it (the transport's series absent from
+  the page, or the field listed as missing; the collector marks every row of a
+  failed or capped scrape partial, empty ones included), the reading marking the
+  series as new and that counter never seen before in the reset generation;
+  such an interval is marked `from_zero`.
 - **Report.** `transport_observed` lists one stream per worker, collector, target
   and transport label: its read and write bytes (`null` for a direction never
   measured, a measured zero kept) and every interval. Two collectors of one
@@ -1660,9 +1682,12 @@ record keeps its own `discontinuity` flag. In a trace each target, label set and
 reset generation is its own counter track (numeric fields only), with the sample's
 identity and completeness on an instant event beside it.
 Endpoints are IP literals: a hostname makes the target unavailable with that reason, because a name lookup cannot be interrupted and would leave work behind every scrape. A target without an explicit endpoint is resolved from its own recorded
-configuration (`MC_TENT_CONF`, nested `metrics/http_port` before the flat key, then
-`TENT_METRICS_HTTP_PORT`, then the default), never from the collector's environment;
-unreadable or ambiguous ownership makes the target unavailable with a reason. The
+configuration as TENT's loader resolves it (its defaults, the environment's
+overrides as TENT parses them, then the `MC_TENT_CONF` file's values) and validated
+as TENT validates it, never from the collector's environment; the same resolution
+records each worker's own endpoint at open. Unreadable or ambiguous ownership,
+disabled metrics or a configuration TENT refuses make the target unavailable with a
+reason. The
 collector takes an initial scrape at start and, on SIGTERM or a stop file, one final
 scrape before it exits, so the orchestrator must stop it after the workload and
 before the engine's metrics server goes away; the terminal record says whether every

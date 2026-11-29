@@ -2003,3 +2003,172 @@ def test_an_invalid_enable_records_its_type_within_bounds():
     assert entry["candidates"] is None
     assert entry["source"]["value"]["hp_tcp.enable"] == "invalid: list"
     assert len(json.dumps(entry)) < 2048
+
+
+def test_a_tent_entry_records_the_metrics_endpoint_its_tent_serves(tmp_path):
+    """Resolved at open with TENT's precedence: the MC_TENT_CONF host and port
+    over the environment's, the environment's over TENT's default, and an
+    unreadable configuration resolves to nothing."""
+    from vllm.kv_profiling.transport import derive
+
+    def endpoint(environment):
+        (entry,) = derive(["Mooncake"], "mooncake",
+                          {"MC_USE_TENT": "1", **environment}, None)  # fmt: skip
+        return entry["metrics_endpoint"]
+
+    conf = json.dumps({"metrics": {"http_host": "127.0.0.1", "http_port": 9200}})
+    found = endpoint({"MC_TENT_CONF": conf, "TENT_METRICS_HTTP_HOST": "127.0.0.2"})
+    assert (found["host"], found["port"]) == ("127.0.0.1", 9200)
+    found = endpoint({"TENT_METRICS_HTTP_PORT": "9300"})
+    assert (found["host"], found["port"]) == ("127.0.0.1", 9300)
+    assert endpoint({})["port"] == 9100
+    # an invalid environment port keeps TENT's default, as its parser does
+    assert endpoint({"TENT_METRICS_HTTP_PORT": "abc"})["port"] == 9100
+    assert "unavailable" in endpoint({"MC_TENT_CONF": str(tmp_path / "missing.json")})
+    (classic,) = derive(["Mooncake"], "mooncake", {}, None)
+    assert "metrics_endpoint" not in classic
+
+
+@pytest.mark.parametrize(
+    "environment, served",
+    [
+        ({"TENT_METRICS_ENABLED": "0"}, False),
+        ({"TENT_METRICS_ENABLED": "off"}, False),
+        ({"TENT_METRICS_ENABLED": "maybe"}, True),  # invalid: TENT's default
+        ({"MC_TENT_CONF": json.dumps({"metrics": {"enabled": False}})}, False),
+        ({"MC_TENT_CONF": json.dumps({"metrics": {"enabled": True}}),
+          "TENT_METRICS_ENABLED": "0"}, True),  # the file wins
+        ({"MC_TENT_CONF": json.dumps({"metrics": {"http_server_threads": 0}})},
+         False),
+        # TENT does not trim: a padded value is invalid, so its default (on)
+        ({"TENT_METRICS_ENABLED": " false"}, True),
+        # the file's port wins and is validated: 0 is refused
+        ({"MC_TENT_CONF": json.dumps({"metrics": {"http_port": 0}}),
+          "TENT_METRICS_HTTP_PORT": "9234"}, False),
+        # stored in 16 bits: 65536 wraps to 0, refused
+        ({"MC_TENT_CONF": json.dumps({"metrics": {"http_port": 65536}})}, False),
+        ({"MC_TENT_CONF": json.dumps(
+            {"metrics": {"http_server_threads": 65536}})}, False),
+    ],
+)  # fmt: skip
+def test_a_tent_that_serves_no_metrics_records_no_endpoint(environment, served):
+    """TENT's loader decides whether it serves metrics (file over environment
+    over its default, on); disabled or refused, no endpoint is recorded."""
+    from vllm.kv_profiling.transport import derive
+
+    (entry,) = derive(["Mooncake"], "mooncake", {"MC_USE_TENT": "1", **environment},
+                      None)  # fmt: skip
+    assert ("unavailable" not in entry["metrics_endpoint"]) is served
+
+
+def test_the_endpoint_records_whether_this_process_owns_its_listener():
+    """TENT runs on, without its endpoint, when another process holds the
+    port: only a listener among this process's own sockets is owned."""
+    import socket
+
+    from vllm.kv_profiling.transport import derive
+
+    def listener():
+        (entry,) = derive(["Mooncake"], "mooncake", {
+            "MC_USE_TENT": "1", "TENT_METRICS_HTTP_PORT": str(port)}, None)  # fmt: skip
+        return entry["metrics_endpoint"]["listener"]
+
+    with socket.socket() as mine:
+        mine.bind(("0.0.0.0", 0))
+        port = mine.getsockname()[1]
+        assert listener() == "not owned"  # bound, not yet listening
+        mine.listen()
+        assert listener() == "owned"
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    script = ("import socket, sys, time\n"
+              f"s = socket.socket(); s.bind(('0.0.0.0', {port})); s.listen()\n"
+              "print('ready', flush=True); time.sleep(30)")  # fmt: skip
+    other = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+    try:
+        assert other.stdout.readline().strip() == b"ready"
+        assert listener() == "not owned"
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_ownership_follows_the_listener_that_serves_the_address(monkeypatch):
+    """The kernel picks the most specific listener: another process's on
+    127.0.0.1 serves that address even while this process listens on
+    127.0.0.2 on the same port. Unreadable socket tables tell nothing."""
+    import socket
+
+    from vllm.kv_profiling import transport
+    from vllm.kv_profiling.transport import derive
+
+    def listener(host):
+        (entry,) = derive(["Mooncake"], "mooncake", {
+            "MC_USE_TENT": "1", "TENT_METRICS_HTTP_PORT": str(port),
+            "TENT_METRICS_HTTP_HOST": host}, None)  # fmt: skip
+        return entry["metrics_endpoint"]["listener"]
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    script = ("import socket, time\n"
+              f"s = socket.socket(); s.bind(('127.0.0.1', {port})); s.listen()\n"
+              "print('ready', flush=True); time.sleep(30)")  # fmt: skip
+    other = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+    try:
+        assert other.stdout.readline().strip() == b"ready"
+        with socket.socket() as mine:
+            mine.bind(("127.0.0.2", port))
+            mine.listen()
+            assert listener("127.0.0.1") == "not owned"
+            assert listener("127.0.0.2") == "owned"
+    finally:
+        other.kill()
+        other.wait()
+    monkeypatch.setattr(transport, "_listeners", lambda: None)
+    assert listener("127.0.0.1") == "unknown"
+
+
+def test_listener_rows_decode_in_the_hosts_byte_order(monkeypatch):
+    """/proc prints each 32-bit word in the host's byte order: a big-endian
+    host's row for 127.0.0.1 decodes to 127.0.0.1, and its own listener stays
+    owned; an IPv4-mapped host takes IPv4's precedence."""
+    from vllm.kv_profiling import transport
+
+    little = {"0100007F": "127.0.0.1",
+              "00000000000000000000000001000000": "::1"}  # fmt: skip
+    big = {"7F000001": "127.0.0.1",
+           "00000000000000000000000000000001": "::1"}  # fmt: skip
+    for order, rows in (("little", little), ("big", big)):
+        for text, expected in rows.items():
+            assert str(transport._proc_address(text, order)) == expected
+    entry = (4, transport._proc_address("7F000001", "big"), 9100, "4242")
+    monkeypatch.setattr(transport, "_listeners", lambda: [entry])
+    monkeypatch.setattr(transport, "_own_socket_inodes", lambda: {"4242"})
+    assert transport._owned_listener("127.0.0.1", 9100) is True
+    assert transport._owned_listener("::ffff:127.0.0.1", 9100) is True
+    monkeypatch.setattr(transport, "_own_socket_inodes", lambda: set())
+    assert transport._owned_listener("127.0.0.1", 9100) is False
+
+
+def test_a_wildcard_destination_is_the_loopback_it_reaches(monkeypatch):
+    """Connected to, ``::`` and ``0.0.0.0`` reach loopback; a listener's
+    wildcard still serves them (an IPv6 one serves IPv6 whatever its dual-stack
+    setting, and an IPv4 destination only when dual stack, so unknown)."""
+    import ipaddress
+
+    from vllm.kv_profiling import transport
+
+    def listening(*entries):
+        monkeypatch.setattr(transport, "_listeners", lambda: [
+            (family, ipaddress.ip_address(address), 9100, inode)
+            for family, address, inode in entries])  # fmt: skip
+
+    monkeypatch.setattr(transport, "_own_socket_inodes", lambda: {"7"})
+    listening((6, "::", "7"))
+    assert transport._owned_listener("::", 9100) is True
+    assert transport._owned_listener("::1", 9100) is True
+    assert transport._owned_listener("127.0.0.1", 9100) is None
+    listening((4, "0.0.0.0", "7"), (4, "127.0.0.1", "8"))
+    assert transport._owned_listener("0.0.0.0", 9100) is False  # 127.0.0.1's

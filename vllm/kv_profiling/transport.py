@@ -9,7 +9,9 @@ neither), the ``source`` setting it was read from and the ``reason`` it is not
 more. Only evidence of the transport in use resolves one (see the summary).
 """
 
+import contextlib
 import os
+import sys
 from typing import Any
 
 KINDS = ("tcp", "rdma")
@@ -162,6 +164,10 @@ def _is_bool(value) -> bool:
     return isinstance(value, bool)
 
 
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _tent_enabled(settings):
     """Each network transport's enable as TENT reads it. tcp and rdma use
     Config::get, which falls back to the default on a type mismatch; hp_tcp's
@@ -244,12 +250,131 @@ def mooncake_engine(environment, tent_settings, extra) -> dict[str, Any]:
     return classic("Mooncake", environment, extra)
 
 
+def _proc_address(text: str, byteorder: str = sys.byteorder):
+    """An address as /proc/net/tcp{,6} prints it: each 32-bit word in the
+    host's byte order."""
+    import ipaddress
+
+    raw = bytes.fromhex(text)
+    words = [raw[i:i + 4] for i in range(0, len(raw), 4)]
+    if byteorder == "little":
+        words = [word[::-1] for word in words]
+    return ipaddress.ip_address(b"".join(words))
+
+
+def _listeners(byteorder: str = sys.byteorder):
+    """This network namespace's listening TCP sockets as (family, address,
+    port, inode), or None when neither table can be read."""
+    found, readable = [], False
+    for name, family in (("/proc/self/net/tcp", 4), ("/proc/self/net/tcp6", 6)):
+        try:
+            with open(name) as table:
+                lines = list(table)[1:]
+        except OSError:
+            continue
+        readable = True
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10 or fields[3] != "0A":
+                continue
+            address, port = fields[1].rsplit(":", 1)
+            found.append((family, _proc_address(address, byteorder), int(port, 16),
+                          fields[9]))  # fmt: skip
+    return found if readable else None
+
+
+def _own_socket_inodes():
+    inodes = set()
+    for fd in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):
+            target = os.readlink(f"/proc/self/fd/{fd}")
+            if target.startswith("socket:["):
+                inodes.add(target[8:-1])
+    return inodes
+
+
+def _owned_listener(host: str, port: int) -> bool | None:
+    """Whether the listener that serves ``host:port`` in this network namespace
+    is this process's: the kernel's precedence, an exact address over a
+    v4-mapped one over the IPv4 wildcard. None when it cannot be told (the
+    tables unreadable, a host that is not an address, only an IPv6 wildcard,
+    whose dual-stack setting is not visible, or listeners of several owners)."""
+    import ipaddress
+
+    from .collector import canonical_destination
+
+    # the address connected to: an IPv4-mapped spelling as IPv4, a wildcard
+    # as the loopback it reaches (the listeners keep their wildcard meaning)
+    address = canonical_destination(host)
+    if isinstance(address, str):
+        return None
+    try:
+        listeners = _listeners()
+        ours = _own_socket_inodes()
+    except OSError:
+        return None
+    if listeners is None:
+        return None
+    on_port = [entry for entry in listeners if entry[2] == port]
+    if address.version == 4:
+        mapped = ipaddress.ip_address(f"::ffff:{address}")
+        tiers = [
+            [e for e in on_port if e[0] == 4 and e[1] == address],
+            [e for e in on_port if e[0] == 6 and e[1] == mapped],
+            [e for e in on_port if e[0] == 4 and e[1].is_unspecified],
+        ]
+    else:
+        # an IPv6 destination: the exact address, then the IPv6 wildcard (which
+        # serves IPv6 whatever its dual-stack setting)
+        tiers = [[e for e in on_port if e[0] == 6 and e[1] == address],
+                 [e for e in on_port if e[0] == 6 and e[1].is_unspecified]]
+    wildcard6 = [e for e in on_port if e[0] == 6 and e[1].is_unspecified]
+    serving = next((tier for tier in tiers if tier), None)
+    if serving is None:
+        # for an IPv4 destination, an IPv6 wildcard serves it only when dual
+        # stack, which /proc does not show
+        return None if wildcard6 else False
+    owners = {entry[3] in ours for entry in serving}
+    return owners.pop() if len(owners) == 1 else None
+
+
+def tent_metrics_endpoint(environment) -> dict[str, Any]:
+    """The metrics endpoint this process's TENT serves, resolved and validated
+    as TENT does it (the collector's ``resolve_endpoint``, shared with inferred
+    targets) from the live configuration, and whether this process owns the
+    listener that serves it (TENT keeps running, without its endpoint, when
+    another process holds the port). Unavailable, with the reason, when TENT
+    serves no metrics or the configuration cannot be read."""
+    from .collector import Target, resolve_endpoint
+
+    env = {key: value for key, value in environment.items()
+           if key.startswith("TENT_METRICS_")}  # fmt: skip
+    host, port, source = resolve_endpoint(
+        Target(id="self", env=env, mc_tent_conf=environment.get("MC_TENT_CONF")))
+    if host is None:
+        return {"unavailable": _bounded(source)}
+    owned = _owned_listener(host, port)
+    listener = {True: "owned", False: "not owned", None: "unknown"}[owned]
+    return {"host": _bounded(host), "port": port, "source": source,
+            "listener": listener}  # fmt: skip
+
+
 def derive(
     backends, connector, environment=None, tent_settings=None, extra=None
 ) -> list[dict[str, Any]]:
     """One entry per backend, from this process's configuration as the backend
-    starts with it (call after the connector has bound its transport)."""
+    starts with it (call after the connector has bound its transport). A TENT
+    entry also records the metrics endpoint its TENT serves, the identity the
+    summary attributes TENT's byte counters by."""
     environment = os.environ if environment is None else environment
+    entries = _derive(backends, connector, environment, tent_settings, extra)
+    for entry in entries:
+        if entry.get("engine") == "tent":
+            entry["metrics_endpoint"] = tent_metrics_endpoint(environment)
+    return entries
+
+
+def _derive(backends, connector, environment, tent_settings, extra):
     if connector == "mooncake":
         return [mooncake_engine(environment, tent_settings, extra)]
     entries = []

@@ -430,6 +430,17 @@ def test_the_series_and_label_caps_are_counted_never_silent(serve, tmp_path):
     assert "label_cap" in cap["end"]["reasons"]
 
 
+def test_an_empty_half_of_a_capped_scrape_is_partial(serve, tmp_path):
+    """When the series cap cuts a page, a kind left with no series is reported
+    partial, never as a page served whole without it: an absent counter there
+    proves nothing."""
+    _, cap = one_scrape(tmp_path, [target(serve(page=PAGE))], max_series=1)
+    rows = [e for e in cap["events"] if e.get("type") == "event"]
+    empty = [e for e in rows if not e["labels"]]
+    assert empty and all(e["partial"] for e in empty)
+    assert all(e["partial"] for e in rows)
+
+
 def test_the_target_cap_refuses_a_manifest(tmp_path):
     manifest = tmp_path / "m.json"
     manifest.write_text(
@@ -1162,13 +1173,56 @@ def test_a_file_host_wins_over_the_environment_even_at_the_default():
         "127.0.0.1")  # fmt: skip
 
 
+def test_inferred_targets_resolve_and_validate_as_tent_does():
+    """The target's TENT settings resolved as TENT's loader resolves them (the
+    worker records its endpoint with the same function): a signed environment
+    port parses, an invalid one keeps the default, the file's port wins and is
+    validated, disabled metrics have no endpoint."""
+    resolve = collector.resolve_endpoint
+    signed = Target(id="a", env={"TENT_METRICS_HTTP_PORT": "+9234"})
+    assert resolve(signed)[1] == 9234
+    assert resolve(Target(id="a", env={"TENT_METRICS_HTTP_PORT": "x"}))[:3] == (
+        "127.0.0.1", 9100, "default")  # fmt: skip
+    zero = json.dumps({"metrics": {"http_port": 0}})
+    both = Target(id="a", mc_tent_conf=zero, env={"TENT_METRICS_HTTP_PORT": "9234"})
+    host, _, reason = resolve(both)
+    assert host is None and "invalid" in reason
+    host, _, reason = resolve(Target(id="a", env={"TENT_METRICS_ENABLED": "0"}))
+    assert host is None and "serves no metrics" in reason
+    assert resolve(Target(id="a", endpoint="10.0.0.5:7000", env={
+        "TENT_METRICS_ENABLED": "0"}))[:2] == ("10.0.0.5", 7000)  # fmt: skip
+
+
+def test_one_endpoint_spelled_two_ways_is_ambiguous():
+    """Two targets naming one address in two spellings are one endpoint: both
+    are ambiguous, as for an exact duplicate."""
+    resolved = collector.resolve_targets([
+        Target(id="a", endpoint="127.0.0.1:9100"),
+        Target(id="b", endpoint="[::ffff:127.0.0.1]:9100"),
+        Target(id="c", endpoint="[0:0:0:0:0:0:0:1]:9100"),
+        Target(id="d", endpoint="[::1]:9100"),
+    ])  # fmt: skip
+    assert all(resolved[t][0] is None and "ambiguous" in resolved[t][2]
+               for t in "abcd")  # fmt: skip
+    # a wildcard destination is the loopback it reaches
+    resolved = collector.resolve_targets([
+        Target(id="e", endpoint="0.0.0.0:9101"),
+        Target(id="f", endpoint="127.0.0.1:9101"),
+        Target(id="g", endpoint="[::]:9102"),
+        Target(id="h", endpoint="[::1]:9102"),
+        Target(id="i", endpoint="[::ffff:0.0.0.0]:9103"),
+        Target(id="j", endpoint="127.0.0.1:9103"),
+    ])  # fmt: skip
+    assert all(resolved[t][0] is None and "ambiguous" in resolved[t][2]
+               for t in "efghij")  # fmt: skip
+
+
 def test_unreadable_or_invalid_ownership_is_unavailable_never_a_guess(tmp_path):
     resolve = collector.resolve_endpoint
     for target_ in (
         Target(id="a", mc_tent_conf="{not json"),
         Target(id="a", mc_tent_conf=str(tmp_path / "missing.json")),
         Target(id="a", mc_tent_conf="[1, 2]"),
-        Target(id="a", env={"TENT_METRICS_HTTP_PORT": "x"}),
         Target(id="a", endpoint="nohost"),
         Target(id="a", endpoint="h:99999"),
         Target(id="a", env={"TENT_METRICS_HTTP_PORT": "65535"}, port_offset=5),

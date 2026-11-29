@@ -136,9 +136,9 @@ def _transport_key(entries):
 def load_collector(path: Path):
     """One L2 collector capture: its metadata and its transport_metrics rows."""
     rows = []
-    with open(path) as file:
+    with open(path, errors="replace") as file:
         for line in file:
-            if line.strip():
+            if line.rstrip("\r\n"):
                 try:
                     rows.append(json.loads(line))
                 except ValueError:
@@ -156,58 +156,81 @@ def load_collector(path: Path):
     }
 
 
-def _is_collector(path: Path) -> bool:
-    with open(path) as file:
-        first = file.readline()
+def _header(path: Path):
+    """(metadata, None) from the input's first record, read whole by the
+    capture readers' own rule (only an empty line is skipped), or (None, why)
+    when it is missing, not UTF-8, not JSON, not a metadata record, or lacks
+    the capture's identity (``run_id``, ``process_id``)."""
+    with open(path, "rb") as file:
+        for raw in file:
+            if raw.rstrip(b"\r\n"):
+                break
+        else:
+            return None, "it has no metadata header"
     try:
-        meta = json.loads(first)
+        meta = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None, "its metadata header does not decode as UTF-8"
     except ValueError:
-        return False
-    return (meta.get("context") or {}).get("role") == "collector"
+        return None, "its metadata header does not parse"
+    if not isinstance(meta, dict) or meta.get("type") != "metadata":
+        return None, "its first record is not a metadata header"
+    if not all(isinstance(meta.get(key), str) and meta[key]
+               for key in ("run_id", "process_id")):  # fmt: skip
+        return None, "its metadata header lacks the capture identity"
+    return meta, None
 
 
-def _metrics_endpoint(meta):
-    """The TENT metrics endpoint a worker serves, from its recorded
-    configuration, resolved as the collector resolves a target's; None unless
-    that configuration was recorded, is readable and names the port (TENT's
-    default port is no identity: it is what any unreadable configuration would
-    give)."""
-    from .collector import Target, resolve_endpoint
+def _first_meta(path: Path) -> dict | None:
+    return _header(path)[0]
 
-    settings = meta.get("config")
-    if not isinstance(settings, dict) or not isinstance(
-        settings.get("environment"), dict
-    ):
-        return None
-    dropped = settings.get("dropped") or {}
-    if any(
-        key in ("metrics", "metrics/http_host", "metrics/http_port")
-        for key in dropped.get("tent_config") or []
-    ) or any(
-        key in ("MC_TENT_CONF", "TENT_METRICS_HTTP_HOST", "TENT_METRICS_HTTP_PORT")
-        for key in dropped.get("environment") or []
-    ):
-        return None  # the metrics host or port was trimmed from the snapshot
-    environment = dict(settings["environment"])
-    recorded = settings.get("tent_config")
-    if "MC_TENT_CONF" in environment and not (
-        isinstance(recorded, dict) and isinstance(recorded.get("settings"), dict)
-    ):
-        return None  # set, but not recorded readably
-    environment.pop("MC_TENT_CONF", None)
-    tent = (recorded or {}).get("settings")
-    target = Target(
-        id="worker", env=environment,
-        mc_tent_conf=json.dumps(tent) if isinstance(tent, dict) else None,
-    )  # fmt: skip
-    host, port, source = resolve_endpoint(target)
-    if host is None or source == "default":
-        return None
-    return host, port
+
+def _is_collector(path: Path) -> bool:
+    return ((_first_meta(path) or {}).get("context") or {}).get("role") == "collector"
+
+
+def _is_endpoint_observer(path: Path) -> bool:
+    """An L3 endpoint observer's capture (probe metadata): not a recorder's."""
+    return "probe_schema" in (_first_meta(path) or {})
+
+
+def _recorded_endpoint(source):
+    for entry in source.transport_entries:
+        endpoint = entry.get("metrics_endpoint")
+        if entry.get("engine") == "tent" and isinstance(endpoint, dict) and (
+            endpoint.get("host") and endpoint.get("port")
+        ):
+            return endpoint
+    return None
+
+
+def _metrics_endpoint(source):
+    """The TENT metrics endpoint the worker recorded at open (its TENT entry's
+    ``metrics_endpoint``), or None when it recorded none or could not resolve
+    one."""
+    endpoint = _recorded_endpoint(source)
+    return (endpoint["host"], endpoint["port"]) if endpoint else None
+
+
+def _owns_listener(source) -> bool:
+    """Whether the worker recorded, at open, owning the endpoint's listener."""
+    return (_recorded_endpoint(source) or {}).get("listener") == "owned"
 
 
 def _loopback(host):
-    return host in ("localhost", "::1") or str(host).startswith("127.")
+    from .collector import is_loopback
+
+    return is_loopback(host)
+
+
+def _same_endpoint(first, second) -> bool:
+    """Two (host, port) scrape destinations compared by parsed address, a
+    wildcard as the loopback it reaches, so one address spelled two ways is
+    one endpoint."""
+    from .collector import canonical_destination
+
+    return first is not None and second is not None and first[1] == second[1] and (
+        canonical_destination(first[0]) == canonical_destination(second[0]))
 
 
 def _attribute(collector, target, workers):
@@ -238,13 +261,23 @@ def _attribute(collector, target, workers):
             return None, "the collector records no network namespace"
         if not meta.get("boot_id"):
             return None, "the collector records no boot ID"
-        found = [
+        claimed = [
             w for w in workers
-            if _metrics_endpoint(w.meta) == endpoint
+            if _same_endpoint(_metrics_endpoint(w), endpoint)
             and w.meta.get("boot_id") == meta.get("boot_id")
             and (not _loopback(endpoint[0])
                  or w.meta.get("net_namespace") == meta.get("net_namespace"))
         ]  # fmt: skip
+        owners = [w for w in claimed if _owns_listener(w)]
+        if len(owners) > 1:
+            return None, (f"ambiguous: {len(owners)} workers own a listener on "
+                          "the metrics endpoint")  # fmt: skip
+        if claimed and not owners:
+            # configured, but its listener not owned (TENT runs on, without
+            # its endpoint, when another process holds the port): a candidate
+            return None, (f"{len(claimed)} worker(s) configured the metrics "
+                          "endpoint, none recorded owning its listener")  # fmt: skip
+        found = owners
     rank = target.get("rank") or {}
     matched = [
         w for w in found
@@ -272,8 +305,28 @@ def _sample_number(row):
 def _byte_intervals(rows, collector=None, target=None):
     """Positive read/write byte deltas between consecutive readings of one
     transport's series: the target's consecutive samples (no scrape missed),
-    both complete, the later with an established baseline, in one reset
-    generation and without a discontinuity."""
+    both complete, in one reset generation and without a discontinuity, the
+    later's baseline not ``unavailable`` (an evicted history).
+
+    TENT creates a transport's byte counter at its first increment, so a
+    counter's first appearance counts from zero when the target's previous
+    sample was complete and lacked it: that transport's series absent from the
+    whole page, or the field listed as missing from its row, the later reading
+    marking the series as new (``baseline: first``). Such a delta is marked
+    ``from_zero``."""
+    samples = {}
+    for row in rows:
+        number = _sample_number(row)
+        if number is None:
+            continue
+        sample = samples.setdefault(number, {
+            "complete": True, "end_ns": None, "generation": row.get("reset_generation"),
+            "labels": set()})  # fmt: skip
+        sample["complete"] = sample["complete"] and not row.get("partial")
+        sample["end_ns"] = (row.get("scrape") or {}).get("end_ns")
+        label = (row.get("labels") or {}).get("transport")
+        if label is not None:
+            sample["labels"].add(label)
     series = {}
     for row in rows:
         label = (row.get("labels") or {}).get("transport")
@@ -282,32 +335,62 @@ def _byte_intervals(rows, collector=None, target=None):
     intervals = []
     for label, items in sorted(series.items()):
         items.sort(key=lambda r: (r.get("scrape") or {}).get("end_ns") or 0)
-        for prior, item in zip(items, items[1:]):
-            before_number, number = _sample_number(prior), _sample_number(item)
-            if (
-                before_number is None or number != before_number + 1
-                or item.get("baseline") != "established"
-                or prior.get("reset_generation") != item.get("reset_generation")
-                or prior.get("partial") or item.get("partial")
-                or item.get("discontinuity")
+        seen = {}  # reset generation -> counters seen with a value
+        for index, item in enumerate(items):
+            known = set(seen.get(item.get("reset_generation"), set()))
+            seen.setdefault(item.get("reset_generation"), set()).update(
+                name for name, value in (item.get("fields") or {}).items()
+                if isinstance(value, (int, float)))  # fmt: skip
+            number = _sample_number(item)
+            if number is None or item.get("partial") or item.get("discontinuity") or (
+                item.get("baseline") == "unavailable"
             ):
                 continue
-            deltas = {}
+            prior = items[index - 1] if index else None
+            previous = samples.get(number - 1)
+            if prior is not None and _sample_number(prior) == number - 1:
+                if prior.get("partial") or prior.get("reset_generation") != item.get(
+                    "reset_generation"
+                ):
+                    continue
+                begin_ns = (prior.get("scrape") or {}).get("end_ns")
+                prior_fields, prior_missing = prior.get("fields") or {}, set(
+                    prior.get("missing") or [])
+            elif (
+                previous is not None and previous["complete"]
+                and label not in previous["labels"]
+                and previous["generation"] == item.get("reset_generation")
+                and item.get("baseline") == "first"
+            ):
+                # the series is new: the whole previous page lacked it
+                begin_ns = previous["end_ns"]
+                prior_fields, prior_missing = {}, {"read_bytes", "write_bytes"}
+            else:
+                continue
+            deltas, from_zero = {}, []
             for name in ("read_bytes", "write_bytes"):
-                before = (prior.get("fields") or {}).get(name)
+                before = prior_fields.get(name)
                 after = (item.get("fields") or {}).get(name)
-                measured = isinstance(before, (int, float)) and isinstance(
-                    after, (int, float))  # fmt: skip
-                deltas[name] = after - before if measured else None
+                if not isinstance(after, (int, float)):
+                    deltas[name] = None
+                elif isinstance(before, (int, float)):
+                    deltas[name] = after - before
+                elif (name in prior_missing and item.get("baseline") == "first"
+                      and name not in known):  # fmt: skip
+                    deltas[name] = after
+                    from_zero.append(name)
+                else:
+                    deltas[name] = None
             if any(value is not None and value > 0 for value in deltas.values()):
                 intervals.append({
                     "collector": collector,
                     "target": target,
                     "transport": label,
-                    "begin_ns": (prior.get("scrape") or {}).get("end_ns"),
+                    "begin_ns": begin_ns,
                     "end_ns": (item.get("scrape") or {}).get("end_ns"),
                     "reset_generation": item.get("reset_generation"),
                     **deltas,
+                    **({"from_zero": from_zero} if from_zero else {}),
                 })  # fmt: skip
     return intervals
 
@@ -2425,6 +2508,16 @@ def summarize(
                 files.append(candidate)
     if not files:
         raise ValueError("no events.jsonl inputs")
+    skipped_inputs = []
+    for path in list(files):
+        meta, unreadable = _header(path)
+        if meta is None:
+            files.remove(path)
+            skipped_inputs.append({"path": str(path), "reason": unreadable})
+        elif "probe_schema" in meta:
+            files.remove(path)
+            skipped_inputs.append({"path": str(path), "reason": "an L3 endpoint "
+                                   "observer's capture, not a recorder's"})  # fmt: skip
     collectors = []
     seen_collectors = {}
     for path in [f for f in files if _is_collector(f)]:
@@ -2444,7 +2537,10 @@ def summarize(
         seen_collectors[identity] = (content, path)
         collectors.append(collector)
     if not files:
-        raise ValueError("no recorder captures: collector captures alone")
+        skipped = "".join(f"; {x['path']}: {x['reason']}" for x in skipped_inputs)
+        raise ValueError(
+            f"no recorder captures among the inputs ({len(collectors)} collector "
+            f"capture(s), {len(skipped_inputs)} skipped{skipped})")
     # One logical contribution per recorded process generation: identical
     # copies (a repeated path, overlapping directory and file inputs) fold
     # into one source, conflicting copies are rejected, never both counted.
@@ -2580,6 +2676,7 @@ def summarize(
         "tool": "vllm.kv_profiling.summary",
         "run_id": next(iter(run_ids), None),
         "duplicate_inputs": duplicate_inputs,
+        "skipped_inputs": skipped_inputs,
         "sources": [
             {
                 "source": source.index,

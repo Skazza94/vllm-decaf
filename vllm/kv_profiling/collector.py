@@ -275,14 +275,91 @@ def _endpoint(text):
     return host, int(port)
 
 
+def _stoi(text):
+    """C++'s std::stoi with the whole string consumed (leading whitespace and a
+    sign allowed), as TENT's parsers use it; None when it would fail."""
+    match = re.fullmatch(r"\s*([+-]?\d+)", str(text))
+    if match is None:
+        return None
+    value = int(match.group(1))
+    return value if -(1 << 31) <= value < 1 << 31 else None
+
+
+def _parse_bool(text, default):
+    lower = str(text).lower()  # TENT does not trim: a padded value is invalid
+    if lower in ("true", "1", "yes", "on"):
+        return True
+    if lower in ("false", "0", "no", "off"):
+        return False
+    return default
+
+
+def _config_int(conf, key, default):
+    """Config::get<int>: a JSON number (not a boolean), else the default."""
+    value = _lookup(conf, key, lambda v: isinstance(v, (int, float))
+                    and not isinstance(v, bool))  # fmt: skip
+    return (default, False) if value is None else (int(value), True)
+
+
+def read_tent_conf(conf_text):
+    """(configuration, None) from an MC_TENT_CONF value (a file path or inline
+    JSON), (None, None) when unset, or (None, reason) when unreadable."""
+    if not conf_text:
+        return None, None
+    try:
+        exists = os.path.exists(conf_text)
+        conf = json.loads(Path(conf_text).read_text() if exists else conf_text)
+    except (OSError, ValueError):
+        return None, "MC_TENT_CONF is unreadable"
+    if not isinstance(conf, dict):
+        return None, "MC_TENT_CONF is unreadable"
+    return conf, None
+
+
+def tent_metrics_config(env, conf):
+    """TENT's metrics configuration as its loader computes it
+    (``loadWithDefaults``): its defaults (enabled, 0.0.0.0, 9100, 2 threads),
+    the environment's overrides as it parses them, then the configuration
+    file's values (stored in 16 bits); ``port_source`` names where the port
+    came from."""
+    enabled, host, threads = True, "0.0.0.0", 2
+    port, source = DEFAULT_METRICS_PORT, "default"
+    if "TENT_METRICS_ENABLED" in env:
+        enabled = _parse_bool(env["TENT_METRICS_ENABLED"], enabled)
+    if "TENT_METRICS_HTTP_PORT" in env:
+        value = _stoi(env["TENT_METRICS_HTTP_PORT"])
+        if value is not None and 0 < value <= 65535:
+            port, source = value, "target environment"
+    if "TENT_METRICS_HTTP_HOST" in env:
+        host = str(env["TENT_METRICS_HTTP_HOST"])
+    if "TENT_METRICS_HTTP_SERVER_THREADS" in env:
+        value = _stoi(env["TENT_METRICS_HTTP_SERVER_THREADS"])
+        if value is not None and 0 < value <= 65535:
+            threads = value
+    if isinstance(conf, dict):
+        found = _lookup(conf, "metrics/enabled", lambda v: isinstance(v, bool))
+        enabled = enabled if found is None else found
+        value, given = _config_int(conf, "metrics/http_port", port)
+        if given:
+            port, source = value & 0xFFFF, "target MC_TENT_CONF"
+        found = _lookup(conf, "metrics/http_host", lambda v: isinstance(v, str))
+        host = host if found is None else found
+        threads = _config_int(conf, "metrics/http_server_threads", threads)[0] & 0xFFFF
+    return {"enabled": enabled, "host": host, "port": port, "threads": threads,
+            "port_source": source}  # fmt: skip
+
+
 def resolve_endpoint(target: Target):
     """(host, port, source) from the target's own record, or (None, None, reason).
 
-    Precedence: the manifest's explicit endpoint; the target's recorded
-    ``MC_TENT_CONF`` (inline JSON or a file path; ``metrics/http_port`` nested, else
-    flat); the target's recorded environment; TENT's default. The collector's
-    environment is never read. A configuration that exists but cannot be read is
-    ambiguous ownership: unavailable, not a guessed default.
+    The manifest's explicit endpoint, as given; otherwise TENT's own resolution
+    and validation from the target's recorded ``MC_TENT_CONF`` (inline JSON or
+    a file path) and environment (``tent_metrics_config``), the target's
+    ``port_offset`` added. The collector's environment is never read. A
+    configuration that exists but cannot be read is ambiguous ownership, and a
+    TENT that serves no metrics (disabled, or a configuration it refuses) has no
+    endpoint: unavailable, not a guessed default. A wildcard host is scraped on
+    the loopback address.
     """
     if target.endpoint:
         try:
@@ -292,40 +369,20 @@ def resolve_endpoint(target: Target):
         return host, port, "manifest"
     if target.source == "nixl":
         return None, None, "a nixl target needs an explicit endpoint"
-    # TENT's precedence, for the host as for the port: the configuration file,
-    # else the environment, else its default; a wildcard host is scraped on
-    # the loopback address only after that choice.
-    host, port, source = None, None, None
-    conf_text = target.mc_tent_conf or target.env.get("MC_TENT_CONF")
-    if conf_text:
-        try:
-            text = (
-                Path(conf_text).read_text() if os.path.exists(conf_text) else conf_text
-            )
-            conf = json.loads(text)
-            if not isinstance(conf, dict):
-                raise ValueError("not an object")
-        except (OSError, ValueError):
-            return None, None, "the target's MC_TENT_CONF is unreadable"
-        found = _lookup(conf, "metrics/http_port", _port_value)
-        if found is not None:
-            port, source = int(found), "target MC_TENT_CONF"
-        host = _lookup(conf, "metrics/http_host", lambda v: isinstance(v, str) and v)
-    if port is None and target.env.get("TENT_METRICS_HTTP_PORT"):
-        value = str(target.env["TENT_METRICS_HTTP_PORT"])
-        if not value.isdigit() or not 1 <= int(value) <= 65535:
-            return None, None, "the target's TENT_METRICS_HTTP_PORT is invalid"
-        port, source = int(value), "target environment"
-    if port is None:
-        port, source = DEFAULT_METRICS_PORT, "default"
-    if host is None and target.env.get("TENT_METRICS_HTTP_HOST"):
-        host = str(target.env["TENT_METRICS_HTTP_HOST"])
-    if host is None or host == "0.0.0.0":
-        host = "127.0.0.1"
-    port += target.port_offset
+    conf, error = read_tent_conf(target.mc_tent_conf or target.env.get("MC_TENT_CONF"))
+    if error:
+        return None, None, f"the target's {error}"
+    config = tent_metrics_config(target.env, conf)
+    if not config["enabled"]:
+        return None, None, "the target's TENT serves no metrics (disabled)"
+    if config["port"] == 0 or config["threads"] == 0:
+        return None, None, ("the target's TENT metrics configuration is invalid "
+                            "(port 0 or no server threads)")  # fmt: skip
+    host = config["host"] if config["host"] not in ("", "0.0.0.0") else "127.0.0.1"
+    port = config["port"] + target.port_offset
     if not 1 <= port <= 65535:
         return None, None, "the target's metrics port is out of range"
-    return host, port, source
+    return host, port, config["port_source"]
 
 
 def resolve_targets(targets):
@@ -344,7 +401,8 @@ def resolve_targets(targets):
     seen = {}
     for tid, (host, port, _) in resolved.items():
         if host:
-            seen.setdefault((host, port), []).append(tid)
+            # one endpoint however its address is spelled
+            seen.setdefault((canonical_destination(host), port), []).append(tid)
     for ids in seen.values():
         if len(ids) > 1:
             for tid in ids:
@@ -424,6 +482,39 @@ def _literal(host):
         return ipaddress.ip_address(host.strip("[]"))
     except ValueError:
         return None
+
+
+def canonical_address(host):
+    """One address however it is spelled: an IP literal parsed (an IPv4-mapped
+    IPv6 address as its IPv4 address), anything else unchanged."""
+    literal = _literal(str(host))
+    if literal is None:
+        return host
+    if literal.version == 6 and literal.ipv4_mapped is not None:
+        literal = literal.ipv4_mapped
+    return literal
+
+
+def canonical_destination(host):
+    """A destination address however it is spelled (``canonical_address``),
+    an unspecified address as the loopback it reaches: connecting to
+    ``0.0.0.0`` (or ``::ffff:0.0.0.0``) reaches ``127.0.0.1``, and ``::``
+    reaches ``::1``. A listener's wildcard bind keeps its own meaning; this is
+    for addresses connected to."""
+    address = canonical_address(host)
+    if not isinstance(address, str) and address.is_unspecified:
+        return ipaddress.ip_address("127.0.0.1" if address.version == 4 else "::1")
+    return address
+
+
+def is_loopback(host) -> bool:
+    """Whether connecting to ``host`` stays on this host: a loopback address in
+    any spelling (``localhost``, ``127.x``, ``::1`` in full, IPv4-mapped
+    loopback) or an unspecified one."""
+    address = canonical_destination(host)
+    if isinstance(address, str):
+        return address == "localhost"
+    return address.is_loopback
 
 
 def _addresses(host, port):
@@ -804,7 +895,9 @@ class Collector:
                     reset_generation=generation,
                     labels={},
                     fields={},
-                    partial=reason is not None,
+                    # incomplete whenever the scrape was (failed or capped):
+                    # an absent series is then no proof of an absent counter
+                    partial=not complete,
                     missing=sorted(v[0] for v in families.values()),
                     missing_reason=reason or "no_series_served",
                     discontinuity=False,
