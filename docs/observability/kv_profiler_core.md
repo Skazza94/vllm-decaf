@@ -261,7 +261,7 @@ consumer's scheduler saves (its `calibration.json` is the peer list naming them)
 and optionally `--reference-clock UUID`. Aligned processes share **one origin after clock
 mapping**; individually zeroing processes would erase real delays.
 
-Every exported span and instant imports into Perfetto (flows: see below):
+Every exported span, instant and handoff flow imports into Perfetto:
 
 - **Whole nanoseconds.** Timestamps are whole nanoseconds, each rounded once
   from its exact (projected) value relative to the origin. That applies to
@@ -282,8 +282,12 @@ Every exported span and instant imports into Perfetto (flows: see below):
   named `track N, overlap lane K`. Spans that nest stay where they are, and the
   metadata counts the moved ones (`spans_on_overlap_lanes`).
 
-The cross-process handoff arrows (`kv_handoff` flows) are in the JSON, but
-Perfetto's importer does not bind them yet (tracked separately).
+- **Flows forward in time.** A handoff arrow (`kv_handoff` flow) runs from the
+  earlier of its two records to the later one, since Perfetto drops a flow
+  that ends before it starts. A Mooncake consumer can record its handoff
+  before the producer records its own, depending on how requests are routed.
+  Such arrows run consumer to producer, and the metadata counts them
+  (`flows_time_ordered_reversed`).
 
 To carry the transport evidence, give the documents with `--ucx-protocols` and
 `--libfabric-providers` (repeated), or `--transport-evidence` when the only
@@ -317,9 +321,15 @@ exporter reconciles the final sequence with the footer's published head. Request
 spans are per-process/rank; a DONE span includes polling observation delay.
 It does not infer an automatic notification's send instant or an exact
 socket/QP. A cross-process handoff arrow joins a consumer's read to the
-producer's notification only when both are recorded with the same producer and
-request, one to one (`cross_process_flows: exact_recorded_handoff_ids`); repeated
-or fan-in occurrences draw none.
+producer's notification only when both are recorded with the same producer,
+request and producer rank, one to one (`cross_process_flows:
+exact_recorded_handoff_ids`). A read names the producer rank it reads from, and
+a notification is recorded on its producer rank, so with several ranks each
+read pairs with its own rank's notification. A notification names no reader,
+so one that expected several readers draws none even when only one read was
+recorded (a partial capture). A Mooncake handoff joins the two records of one
+transfer ID. Repeated occurrences, or several reads of one request from one
+rank, draw none either (`flows_omitted_ambiguous`).
 
 `import_modeled_steps` converts an already collected step log offline.
 Modeled device/host costs use a separate document and elapsed clock. The importer

@@ -3773,3 +3773,88 @@ def test_an_export_imports_into_perfetto_without_dropped_or_spilled_events(
     reads = [e for e in spans if e["name"] == "READ until observed DONE"]
     assert len(reads) == 2 and reads[0]["tid"] != reads[1]["tid"]
     assert exported["metadata"]["spans_on_overlap_lanes"] >= 1
+
+
+def test_handoff_flows_pair_by_rank_and_run_forward_in_time(recorders, tmp_path):
+    """NIXL with two ranks: each consumer READ names its remote rank, so it
+    pairs with that producer rank's notification, never an ambiguous fan-in.
+    Mooncake: the consumer's record of a handoff came first, so the arrow
+    runs from it (Perfetto drops a flow ending before it starts). With
+    Perfetto's trace processor available, every drawn flow imports."""
+    from vllm.kv_profiling import perfetto
+
+    run_id = str(uuid4())
+
+    def worker(role, engine, rank, connector="nixl", kind="worker"):
+        recorder = recorders(run_id=run_id, context={
+            "role": kind, "kv_role": role, "engine_id": engine, "rank": rank,
+            "connector": connector, "backend": ["UCX"]})  # fmt: skip
+        assert recorder.wait_ready()
+        return recorder
+
+    consumers = [worker("kv_consumer", "engine-d", rank) for rank in (0, 1)]
+    producers = [worker("kv_producer", "engine-p", rank) for rank in (0, 1)]
+    for rank, consumer in enumerate(consumers):  # READs of "p-req", rank r from r
+        consumer.record(*fields(EventKind.TRANSFER_BIND, "d-req", handoff="p-req",
+                                peer="engine-p", handle=0x30 + rank, aux0=1,
+                                subject=rank))  # fmt: skip
+    mooncake_consumer = worker("kv_consumer", "engine-d2", 0, "mooncake", "scheduler")
+    mooncake_producer = worker("kv_producer", "engine-p2", 0, "mooncake", "scheduler")
+    mooncake_consumer.record(*fields(EventKind.HANDOFF, "d-req2", handoff="t-1",
+                                     peer="engine-p2", subject=0))  # fmt: skip
+    for rank, producer in enumerate(producers):  # later: each rank's notification
+        producer.record(*fields(EventKind.NOTIFY_OBSERVED, "p-req", context=rank,
+                                aux0=1, aux1=1))  # fmt: skip
+    mooncake_producer.record(*fields(EventKind.HANDOFF, "p-req2", handoff="t-1",
+                                     peer="engine-p2", subject=1))  # fmt: skip
+    traces = []
+    for recorder in [*consumers, *producers, mooncake_consumer, mooncake_producer]:
+        recorder.close()
+        traces.append(str(recorder.output_dir / "events.jsonl"))
+    # one clock domain: every recorder's clock mapped onto the first's, offset 0
+    from vllm.kv_profiling.clock import ClockGroup, ClockMapping, ClockSample
+
+    clocks = [json.loads(Path(t).read_text().splitlines()[0])["clock_id"]
+              for t in traces]  # fmt: skip
+    reference = str(uuid4())
+
+    def sample(clock, at):
+        return ClockSample(run_id, reference, clock, at - 10, at, at, at + 10)
+
+    group = ClockGroup(reference, {
+        clock: ClockMapping(sample(clock, 10**9), sample(clock, 10**9 + 10**8))
+        for clock in set(clocks)})  # fmt: skip
+    documents = perfetto.export_traces(traces, str(tmp_path / "out"), group)
+    loaded = [json.loads(Path(path).read_text()) for path in documents.values()]
+    events = [e for document in loaded for e in document["traceEvents"]]
+    starts = {e["id"]: e for e in events if e.get("ph") == "s"}
+    ends = {e["id"]: e for e in events if e.get("ph") == "f"}
+    assert len(starts) == len(ends) == 3
+    assert all(starts[i]["ts"] <= ends[i]["ts"] for i in starts)
+    assert sum(d["metadata"]["flows_time_ordered_reversed"] for d in loaded) == 1
+    assert sum(d["metadata"]["flows_omitted_ambiguous"] for d in loaded) == 0
+    pids = {e["pid"]: e["args"]["name"] for e in events
+            if e.get("ph") == "M" and e.get("name") == "process_name"}  # fmt: skip
+    for flow in starts:  # each NIXL arrow joins a consumer rank to its producer rank
+        start, end = pids[starts[flow]["pid"]], pids[ends[flow]["pid"]]
+        if "'nixl'" in start:
+            assert "'kv_consumer'" in start and "'kv_producer'" in end
+            assert start.split("'rank': ")[1][0] == end.split("'rank': ")[1][0]
+    processor = os.environ.get("PERFETTO_TRACE_PROCESSOR") or shutil.which(
+        "trace_processor_shell")
+    if not processor:
+        return
+    import subprocess
+
+    query = tmp_path / "flows.sql"
+    query.write_text("SELECT (SELECT count(*) FROM flow), (SELECT count(*) FROM "
+                     "stats WHERE name GLOB 'flow*' AND value > 0);")  # fmt: skip
+    imported = 0
+    for path in documents.values():
+        out = subprocess.run([processor, "-q", str(query), str(path)],
+                             capture_output=True, text=True, timeout=120)  # fmt: skip
+        assert out.returncode == 0, out.stderr[-1000:]
+        flows, problems = map(int, out.stdout.strip().splitlines()[-1].split(","))
+        assert problems == 0, path
+        imported += flows
+    assert imported == 3

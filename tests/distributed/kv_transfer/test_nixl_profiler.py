@@ -1455,9 +1455,10 @@ def test_a_flow_names_the_producer_the_read_was_bound_to(tmp_path):
         a = make("a", engine_id="engine-A")
         b = make("b", engine_id="engine-B")
         d = make("d", engine_id="engine-D")
+        # the read, then the notifications (each follows the read it reports)
+        bind_read(d, "d-req", "engine-B", "shared-id", 0x5000)
         a.notify_observed("shared-id", 1, 1)
         b.notify_observed("shared-id", 1, 1)
-        bind_read(d, "d-req", "engine-B", "shared-id", 0x5000)
 
     document, names, flows = export_flows(tmp_path, build)
     assert {e["ph"] for e in flows} == {"s", "f"}
@@ -1467,7 +1468,8 @@ def test_a_flow_names_the_producer_the_read_was_bound_to(tmp_path):
     assert document["metadata"]["flows_omitted_ambiguous"] == 0
 
 
-@pytest.mark.parametrize("case", ["repeated-read", "repeated-notification", "fan-in"])
+@pytest.mark.parametrize("case", ["repeated-read", "repeated-notification", "fan-in",
+                                  "expected-two-readers"])
 def test_ambiguous_handoffs_get_no_arrow_instead_of_a_guess(tmp_path, case):
     def build(make):
         b = make("b", engine_id="engine-B")
@@ -1480,11 +1482,14 @@ def test_ambiguous_handoffs_get_no_arrow_instead_of_a_guess(tmp_path, case):
             b.notify_observed("r1", 1, 1)
             b.notify_observed("r1", 1, 1)
             bind_read(d, "d-1", "engine-B", "r1", 0x6000)
-        else:  # two decode ranks read one producer rank's request
+        elif case == "fan-in":  # two decode ranks read one producer rank's request
             b.notify_observed("r1", 1, 2)
             b.notify_observed("r1", 2, 2)
             bind_read(d, "d-1", "engine-B", "r1", 0x6000, rank=0)
             bind_read(d, "d-1", "engine-B", "r1", 0x6001, rank=1)
+        else:  # a partial capture: one READ seen, the notification expected two
+            bind_read(d, "d-1", "engine-B", "r1", 0x6000)
+            b.notify_observed("r1", 1, 2)
 
     document, _, flows = export_flows(tmp_path, build)
     assert flows == []

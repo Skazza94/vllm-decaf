@@ -892,9 +892,17 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                     }
                 )
             if row["kind"] == "notify_observed" and request_ref:
+                # the producer rank this notification reached (the rank the
+                # worker records with every row): one consumer READ per
+                # producer rank, keyed by the rank it read from
                 producer = (meta.get("context") or {}).get("engine_id")
                 if isinstance(request, str) and isinstance(producer, str):
-                    flow_ends.setdefault((producer, request), []).append((pid, tid, ts))
+                    # with the readers the producer rank expected: a
+                    # notification names no reader, so with several expected
+                    # it cannot tell which READ it reports
+                    flow_ends.setdefault(
+                        (producer, request, row["context"]), []
+                    ).append((pid, tid, ts, row["aux1"]))
             handshake = (pid, "handshake", row["peer_ref"])
             if row["kind"] == "handshake_begin":
                 pending[handshake] = ts
@@ -923,9 +931,10 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                 producer = decoder.resolve(row["peer_ref"])
                 handoff = decoder.resolve(row["handoff_ref"])
                 if isinstance(handoff, str) and isinstance(producer, str):
-                    flow_starts.setdefault((producer, handoff), []).append(
-                        (pid, tid, ts)
-                    )
+                    # the READ's remote (producer) rank is its subject
+                    flow_starts.setdefault(
+                        (producer, handoff, row["subject"]), []
+                    ).append((pid, tid, ts))
             if row["transfer"] and row["kind"] in ("post_begin", "post_return"):
                 if row["kind"] == "post_return" and key in pending:
                     start, name = pending.pop(key)
@@ -965,17 +974,30 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                 )
         flows = 0
         omitted = 0
+        reversed_flows = 0
         for name, starts in flow_starts.items():
             ends = flow_ends.get(name, [])
             if not ends:
                 continue
-            if len(starts) != 1 or len(ends) != 1 or starts[0][0] == ends[0][0]:
-                # Several reads or notifications of one (producer, request) are
-                # repeated occurrences or an unresolved fan-in: no arrow rather
-                # than a guess.
+            readers = ends[0][3] if len(ends[0]) > 3 else None
+            if len(starts) != 1 or len(ends) != 1 or starts[0][0] == ends[0][0] or (
+                isinstance(readers, int) and readers > 1
+            ):
+                # Several reads or notifications of one (producer, request,
+                # rank) are repeated occurrences or an unresolved fan-in, and a
+                # notification expecting several readers cannot name the one
+                # it reports even when only one READ was recorded: no arrow
+                # rather than a guess.
                 omitted += 1
                 continue
-            start, end = starts[0], ends[0]
+            start, end = starts[0][:3], ends[0][:3]
+            if end[2] < start[2]:
+                # The arrow joins the two records of one handoff in time order
+                # (Perfetto drops a flow whose end precedes its start). Which
+                # record comes first depends on the deployment: a Mooncake
+                # consumer can take its handoff before the producer's.
+                start, end = end, start
+                reversed_flows += 1
             flows += 1
             for phase, (fpid, ftid, fts) in (("s", start), ("f", end)):
                 events.append(
@@ -1027,6 +1049,9 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                     "exact_recorded_handoff_ids" if flows else "none_matched"
                 ),
                 "flows_omitted_ambiguous": omitted,
+                # flows drawn from the record of the side named as their end
+                # (the consumer's, for a Mooncake handoff it took first)
+                "flows_time_ordered_reversed": reversed_flows,
                 # how far the origin moved back so that no event starts
                 # before it, and how many spans moved to an overlap lane
                 "origin_shift_ns": shift_ns,
