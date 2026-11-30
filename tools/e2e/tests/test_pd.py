@@ -122,6 +122,63 @@ class ProfilerConfig(unittest.TestCase):
         self.assertEqual([c for c in pd.server_command(override, "prefill", ["10.100.0.1"], profile_id="id-1")
                           if c.startswith("UCX_PROTO_INFO")], ["UCX_PROTO_INFO=used"])
 
+    def test_a_profiled_libfabric_server_logs_its_rails_and_provider_opens(self):
+        """NIXL's and libfabric's own logging are on exactly when a LIBFABRIC server is
+        profiled; a run's own setting wins."""
+        libfabric = pd.Server(connector="nixl", timing="linear", nixl_backend="libfabric")
+        logging = ["NIXL_LOG_LEVEL=INFO", "FI_LOG_LEVEL=info", "FI_LOG_PROV=core", "FI_LOG_SUBSYS=core"]
+        profiled = self.run_with(server=libfabric, profiler=pd.Profiler())
+        for role in ("prefill", "decode"):
+            command = pd.server_command(profiled, role, ["10.100.0.1"], profile_id="id-1")
+            for item in logging:
+                self.assertIn(item, command)
+            for unprofiled in (pd.server_command(self.run_with(server=libfabric), role, ["10.100.0.1"]),
+                               pd.server_command(self.run_with(profiler=pd.Profiler()), role,
+                                                 ["10.100.0.1"], profile_id="id-1")):
+                self.assertFalse([c for c in unprofiled if c.startswith(("NIXL_LOG_LEVEL", "FI_LOG_"))])
+        override = self.run_with(profiler=pd.Profiler(), server=pd.Server(
+            connector="nixl", timing="linear", nixl_backend="libfabric", env={"FI_LOG_LEVEL": "debug"}))
+        self.assertEqual([c for c in pd.server_command(override, "prefill", ["10.100.0.1"], profile_id="id-1")
+                          if c.startswith("FI_LOG_LEVEL")], ["FI_LOG_LEVEL=debug"])
+
+    def test_libfabric_rail_records_are_parsed_per_node_after_the_stop(self):
+        """After a profiled LIBFABRIC run, each server log's rail records land in
+        libfabric-providers/<role>/<node>.json, from the log copied after the stop; a log
+        without records is unavailable."""
+        import tempfile
+        prefix = "libfabric:42:1795814799::core:core"
+        lines = [
+            "I1127 21:26:39.400000      42 nixl_log.cpp:80] NIXL version: 1.5.2",
+            f"{prefix}:fi_param_get_():381<info> read string var provider=tcp",
+            f"{prefix}:fi_fabric_():1659<info> Opened fabric: 10.0.0.0/31",
+            f"{prefix}:fi_fabric_():1666<info> Using tcp provider 2.7, path:/opt/libfabric/lib/libfabric.so.1",
+            "I1127 21:26:39.428507      42 libfabric_rail.cpp:509] fabric_attr->name 10.0.0.0/31",
+            "I1127 21:26:39.433469      42 libfabric_rail_manager.cpp:232] Created 1 rails using provider=tcp",
+            "I1127 21:26:39.433642      42 libfabric_backend.cpp:569] Created self-connection for agent: "
+            "agent-p on 1 rails"]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            for role, node in (("prefill", "p"), ("decode", "d")):
+                (output / "logs" / role / node).mkdir(parents=True)
+                (output / "logs" / role / node / f"{role}.log").write_text("INFO\n")
+
+            def docker_cp(argv, check=False):  # prefill's final log has its records
+                source, local = argv[2], Path(argv[3])
+                if "p" in source.split(":", 1)[0]:
+                    local.write_text("\n".join(lines) + "\n")
+                    return ""
+                raise pd.shell.CommandError(argv, 1, "no such container")
+
+            with mock.patch.object(pd.shell, "run", side_effect=docker_cp):
+                pd.libfabric_providers(self.run_with(), {"p": "c-p", "d": "c-d"}, output)
+            prefill = json.loads((output / "libfabric-providers" / "prefill" / "p.json").read_text())
+            (record,) = prefill["records"]
+            self.assertEqual((record["agent"], record["tid"], record["manager_provider"]), ("agent-p", 42, "tcp"))
+            self.assertEqual(prefill["log"], {"path": "logs/prefill/p/prefill.final.log", "after_stop": True})
+            decode = json.loads((output / "libfabric-providers" / "decode" / "d.json").read_text())
+            self.assertEqual(decode["unavailable"], "no LIBFABRIC rail record in the server log")
+            self.assertEqual(decode["log"], {"path": "logs/decode/d/decode.log", "after_stop": False})
+
     def test_ucx_protocol_tables_are_parsed_per_node_and_joined_to_recorders(self):
         """After a profiled UCX run, each server log's tables land in ucx-protocols/<role>/<node>.json,
         with each process joined by PID to its recorder; a log without tables is unavailable."""

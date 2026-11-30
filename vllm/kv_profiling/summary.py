@@ -103,6 +103,10 @@ def _recorded_kind(rows):
 
 
 _TENT_KINDS = {"rdma": "rdma", "tcp": "tcp", "hp_tcp": "tcp"}
+# How transport evidence is read into keys and proofs: raised whenever that
+# reading changes, so a summary saved under an older one is rebuilt rather
+# than served (the viewer checks it).
+TRANSPORT_INTERPRETATION = 4
 _RANK_KEYS = {"dp": "dp_rank", "tp": "tp_rank", "pp": "pp_rank", "pcp": "pcp_rank"}
 
 
@@ -400,15 +404,95 @@ def _byte_intervals(rows, collector=None, target=None):
 _UCX_KV_API = "ucp_get*"
 
 
-def load_ucx_protocols(path):
-    """One ``ucx_protocols`` document (a node's parsed UCX_PROTO_INFO tables,
-    joined by PID to its recorders), or that node's ``unavailable`` record."""
-    document = json.loads(Path(path).read_text())
+# The fields of an evidence document the summary reads, and their types: a
+# field may be absent, but one present must have its type (a list's items
+# too), so a malformed document is refused by name, never half-read.
+_OPTIONAL_STR, _OPTIONAL_INT = (str, type(None)), (int, type(None))
+_UCX_LANE = {"transport": str, "device": _OPTIONAL_STR, "path": _OPTIONAL_INT,
+             "share_percent": _OPTIONAL_INT}  # fmt: skip
+_UCX_RANGE = {"start": int, "end": _OPTIONAL_INT, "selections": _OPTIONAL_INT,
+              "description": _OPTIONAL_STR, "lanes_complete": bool,
+              "lanes": [_UCX_LANE]}  # fmt: skip
+_UCX_OPERATION = {"api": _OPTIONAL_STR, "operation": _OPTIONAL_STR,
+                  "selection_counts": bool, "ranges": [_UCX_RANGE]}  # fmt: skip
+_UCX_RECORDER = {"run_id": _OPTIONAL_STR, "process_id": _OPTIONAL_STR,
+                 "role": _OPTIONAL_STR, "rank": _OPTIONAL_INT,
+                 "engine_id": _OPTIONAL_STR}  # fmt: skip
+_UCX_ENDPOINT = {"host": _OPTIONAL_STR, "pid": _OPTIONAL_INT,
+                 "recorder": (_UCX_RECORDER, type(None)), "recorder_candidates": int,
+                 "context": _OPTIONAL_STR, "ep_config": _OPTIONAL_INT,
+                 "locality": _OPTIONAL_STR, "worker_collision_detected": bool,
+                 "operations": [_UCX_OPERATION]}  # fmt: skip
+_UCX_DOCUMENT = {"run_id": _OPTIONAL_STR, "unparsed": int,
+                 "recorders_skipped": int, "logs": [str],
+                 "coverage": {"from_launch": bool, "after_stop": bool},
+                 "endpoint_configurations": [_UCX_ENDPOINT],
+                 "unparsed_examples": [{"pid": _OPTIONAL_INT,
+                                        "host": _OPTIONAL_STR}]}  # fmt: skip
+_FI_RECORD = {"agent": _OPTIONAL_STR, "tid": _OPTIONAL_INT,
+              "manager_provider": _OPTIONAL_STR, "rails": _OPTIONAL_INT,
+              "rail_fabrics": [str], "libfabric_logging": bool,
+              "effective_filter": _OPTIONAL_STR, "log": _OPTIONAL_STR,
+              "opened": [{"fabric": _OPTIONAL_STR, "provider": _OPTIONAL_STR,
+                          "version": _OPTIONAL_STR}]}  # fmt: skip
+_FI_DOCUMENT = {"records": [_FI_RECORD], "unparsed": int, "conflicts": [str],
+                "unparsed_examples": [{"tid": _OPTIONAL_INT}]}  # fmt: skip
+
+
+def _check_fields(value, spec, where, path):
+    """``value`` against ``spec`` (a type or tuple of types, a dict of field
+    specs, a one-item list of an item spec, or a (dict spec, NoneType) pair
+    for an object that may be null), or a ValueError naming the first field
+    that fails."""
+    if isinstance(spec, tuple) and any(isinstance(item, dict) for item in spec):
+        if value is None and type(None) in spec:
+            return
+        (spec,) = [item for item in spec if isinstance(item, dict)]
+    if isinstance(spec, dict):
+        if not isinstance(value, dict):
+            raise ValueError(f"{path}: {where} is not an object")
+        for field, inner in spec.items():
+            if field in value:
+                _check_fields(value[field], inner, f"{where}.{field}", path)
+    elif isinstance(spec, list):
+        if not isinstance(value, list):
+            raise ValueError(f"{path}: {where} is not a list")
+        for index, item in enumerate(value):
+            _check_fields(item, spec[0], f"{where}[{index}]", path)
+    else:
+        types = spec if isinstance(spec, tuple) else (spec,)
+        # a JSON boolean is no count, and a count no boolean
+        if (isinstance(value, bool) and bool not in types) or not isinstance(
+            value, types
+        ):
+            expected = " or ".join(t.__name__ for t in types)
+            raise ValueError(f"{path}: {where} is {type(value).__name__}, "
+                             f"not {expected}")  # fmt: skip
+
+
+def unreadable_document(source, path, error) -> dict:
+    """The stand-in for an evidence document that could not be read: its
+    content is unknown, so it may be any node's (see the READ proofs)."""
+    return {"path": str(path), "document": {
+        "schema": 1, "source": source, "unreadable": True,
+        "unavailable": f"unreadable: {type(error).__name__}: {error}"}}  # fmt: skip
+
+
+def ucx_protocols_document(document, path) -> dict:
+    """A parsed ``ucx_protocols`` document checked for the shape the summary
+    reads, or a ValueError."""
     if not isinstance(document, dict) or (
         document.get("source") != "UCX_PROTO_INFO" and "unavailable" not in document
     ):
         raise ValueError(f"{path}: not a UCX protocol-table document")
+    _check_fields(document, _UCX_DOCUMENT, "document", path)
     return {"path": str(path), "document": document}
+
+
+def load_ucx_protocols(path):
+    """One ``ucx_protocols`` document (a node's parsed UCX_PROTO_INFO tables,
+    joined by PID to its recorders), or that node's ``unavailable`` record."""
+    return ucx_protocols_document(json.loads(Path(path).read_text()), path)
 
 
 def _ucx_range(item):
@@ -519,10 +603,14 @@ def _ucx_observations(sources, documents, run_id, problems):
             if locality == "self" or not kv:
                 continue
             recorder = endpoint.get("recorder")
-            source = by_process.get((recorder or {}).get("process_id"))
+            identity = (recorder or {}).get("process_id")
+            source = by_process.get(identity)
             reason = None
             if document.get("run_id") != run_id:
                 reason = "the document is not restricted to this run"
+            elif recorder is not None and not identity:
+                # joined to a recorder it does not name: unresolved
+                reason = "its recorder names no process"
             elif recorder is None:
                 reason = (f"its PID matches {endpoint.get('recorder_candidates')} "
                           "recorders")  # fmt: skip
@@ -624,15 +712,21 @@ def _fi_utility(provider: str) -> bool:
     return provider.startswith(("ofi_", "hook")) or provider in ("lnx", "rxm", "rxd")
 
 
-def load_libfabric_providers(path):
-    """One ``libfabric_providers`` document (the agents' rail records of a
-    node's logs), or that node's ``unavailable`` record."""
-    document = json.loads(Path(path).read_text())
+def libfabric_providers_document(document, path) -> dict:
+    """A parsed ``libfabric_providers`` document checked for the shape the
+    summary reads, or a ValueError."""
     if not isinstance(document, dict) or (
         document.get("source") != "NIXL_LIBFABRIC_LOG" and "unavailable" not in document
     ):
         raise ValueError(f"{path}: not a LIBFABRIC provider document")
+    _check_fields(document, _FI_DOCUMENT, "document", path)
     return {"path": str(path), "document": document}
+
+
+def load_libfabric_providers(path):
+    """One ``libfabric_providers`` document (the agents' rail records of a
+    node's logs), or that node's ``unavailable`` record."""
+    return libfabric_providers_document(json.loads(Path(path).read_text()), path)
 
 
 def _filter_excludes(value, provider):
@@ -853,6 +947,12 @@ def _ucx_interprocess(value):
     return kinds
 
 
+def _recorder_identity(endpoint):
+    """The recorder process an endpoint configuration was joined to, or None
+    when the join is missing or names no process (unresolved)."""
+    return (endpoint.get("recorder") or {}).get("process_id") or None
+
+
 def _ucx_documents_cover(source, rows, documents):
     """Why UCX's tables may not cover every KV read of the worker, None when
     they do. Every input that could hold this worker's tables counts, whether
@@ -885,8 +985,17 @@ def _ucx_documents_cover(source, rows, documents):
         ):
             return f"{path} has unparsed tables that could be this worker's"
         if any(e.get("pid") == pid and e.get("host") in hosts
-               and e.get("recorder") is None for e in endpoints):  # fmt: skip
+               and not _recorder_identity(e) for e in endpoints):  # fmt: skip
             return f"{path} has a table of PID {pid} joined to no single recorder"
+        # a table naming this worker whose run cannot be verified (the
+        # attribution leaves it out; it may still be this worker's)
+        if any(e.get("pid") == pid and e.get("host") in hosts
+               and _recorder_identity(e) == source.meta["process_id"]
+               and (e["recorder"].get("run_id") != source.meta["run_id"]
+                    or document.get("run_id") != source.meta["run_id"])
+               for e in endpoints):  # fmt: skip
+            return (f"{path} has a table naming this worker whose run cannot "
+                    "be verified")  # fmt: skip
         if path not in used:
             continue
         coverage = document.get("coverage") or {}
@@ -1012,6 +1121,8 @@ def _libfabric_read_proof(entry, rows, documents):
     (row,) = rows
     for item in documents:
         document = item["document"]
+        if document.get("unreadable"):
+            return None, f"{item['path']} could not be read and could be this worker's"
         examples = document.get("unparsed_examples") or []
         if (document.get("unparsed") or 0) > len(examples) or any(
             example.get("tid") in (row["tid"], None) for example in examples
@@ -2908,12 +3019,15 @@ def summarize(
                 f"captured run {next(iter(run_ids))}"
             )
     attributions, observed = _resolve_transports(sources, collectors, problems)
-    documents = [load_ucx_protocols(path) for path in ucx_protocols or []]
+    # each a path, or a document already loaded ({"path", "document"})
+    documents = [item if isinstance(item, dict) else load_ucx_protocols(item)
+                 for item in ucx_protocols or []]  # fmt: skip
     ucx_attributions, ucx_rows = _ucx_observations(
         sources, documents, next(iter(run_ids), None), problems)
     attributions += ucx_attributions
     observed += ucx_rows
-    fi_documents = [load_libfabric_providers(p) for p in libfabric_providers or []]
+    fi_documents = [item if isinstance(item, dict) else load_libfabric_providers(item)
+                    for item in libfabric_providers or []]  # fmt: skip
     fi_attributions, fi_rows = _libfabric_observations(
         sources, fi_documents, problems)
     attributions += fi_attributions
@@ -2943,6 +3057,7 @@ def summarize(
     return {
         "schema": 1,
         "tool": "vllm.kv_profiling.summary",
+        "transport_interpretation": TRANSPORT_INTERPRETATION,
         "run_id": next(iter(run_ids), None),
         "duplicate_inputs": duplicate_inputs,
         "skipped_inputs": skipped_inputs,
@@ -2956,6 +3071,9 @@ def summarize(
                 "engine_id": source.engine_id,
                 "backends": source.context.get("backend")
                 or source.context.get("backends"),
+                # what its transfers are: the pull connector's READs, the
+                # Mooncake connector's producer WRITE batches
+                "transfer_operation": "WRITE" if source.mooncake else "READ",
                 "transport": source.transport_entries,
                 "clock_id": source.meta["clock_id"],
                 "events": len(source.events),
@@ -2992,34 +3110,131 @@ def _fmt(value):
     return f"{value:,.0f}" if isinstance(value, (int, float)) else "-"
 
 
+def _columns(headers, rows):
+    """Rows as text columns sized to their widest cell: the first and the last
+    column left-aligned, the others right-aligned, two spaces apart."""
+    cells = [[str(cell) for cell in row] for row in [headers, *rows]]
+    widths = [max(len(row[i]) for row in cells) for i in range(len(headers))]
+    last = len(headers) - 1
+
+    def line(row):
+        out = []
+        for i, cell in enumerate(row):
+            if i == last:
+                out.append(cell)
+            elif i == 0:
+                out.append(cell.ljust(widths[i]))
+            else:
+                out.append(cell.rjust(widths[i]))
+        return "  ".join(out).rstrip()
+
+    return [line(row) for row in cells]
+
+
+def _list(values):
+    return ",".join(values) if values else "-"
+
+
+def _transfer_keys(summary):
+    """The key each source's transfers are aggregated under."""
+    return {source: key
+            for key, bucket in summary["aggregates"]["transfers"].items()
+            for source in bucket["sources"]}  # fmt: skip
+
+
+def _transport_rows(summary):
+    """One row per worker: its declared candidates, the effective value its
+    library reported, what its own evidence observed, and the key its
+    transfers (READs, or a push producer's WRITE batches) are aggregated
+    under, with why nothing is proven."""
+    keys = _transfer_keys(summary)
+    rows = []
+    for source in summary["sources"]:
+        if source["role"] != "worker":
+            continue
+        for entry in source["transport"] or []:
+            effective = entry.get("effective") or {}
+            if "value" in effective:
+                value = effective["value"]
+            elif effective:
+                value = "unknown"
+            else:
+                value = entry.get("effective_filter") or "-"
+            candidates = entry.get("candidates")
+            observed = entry.get("observed")
+            note = (entry.get("read_proof_missing") or entry.get("observation")
+                    or ("proven: " + "+".join(entry["read_proof"]["basis"])
+                        if entry.get("read_proof") else ""))  # fmt: skip
+            key = keys.get(source["source"])
+            rows.append([
+                source["source"], source.get("kv_role") or "-",
+                (source.get("engine_id") or "-")[:8], entry.get("backend") or "-",
+                "any" if candidates is None else _list(candidates), value,
+                "-" if observed is None else _list(observed),
+                source.get("transfer_operation", "-") if key else "-", key or "-",
+                note,
+            ])  # fmt: skip
+    return rows
+
+
+def _number(value):
+    return "-" if value is None else f"{value:,.0f}"
+
+
+def observation_text(row) -> str:
+    """One evidence row a worker was attributed, as text that names what was
+    measured and where it came from (the collector's target, or the
+    document)."""
+    basis = row.get("basis")
+    if basis == "tent_byte_deltas":
+        return (f"{row.get('transport')} on target {row.get('target')}: read "
+                f"{_number(row.get('read_bytes'))} B, written "
+                f"{_number(row.get('write_bytes'))} B (collector "
+                f"{str(row.get('collector'))[:8]})")  # fmt: skip
+    if basis == "ucx_protocol_tables":
+        return (f"{row.get('locality')} cfg#{row.get('ep_config')} "
+                f"{row.get('operation')}: {_list(row.get('kinds'))} "
+                f"({row.get('document')})")  # fmt: skip
+    if basis == "libfabric_open_log":
+        opened = [o.get("provider") for o in row.get("opened") or []]
+        return (f"manager {row.get('manager_provider')}, {row.get('rails')} "
+                f"rail(s) opened {_list(opened)} ({row.get('document')})")  # fmt: skip
+    return f"{basis}: {_list(row.get('kinds'))}"
+
+
 def _table(summary) -> str:
     lines = []
     transfers = summary["aggregates"]["transfers"]
     if transfers:
-        lines.append(
-            f"{'backend/transport':<32}{'count':>6}{'done':>6}{'fail':>6}"
-            f"{'bytes':>15}{'p50 post->done':>17}{'p95':>10}"
-        )
-        for key in sorted(transfers):
-            item = transfers[key]
-            lines.append(
-                f"{key:<32}{item['count']:>6}{item['completed']:>6}"
-                f"{item['failed']:>6}{item['bytes']['sum']:>15}"
-                f"{_fmt(item['posted_to_completed_ns']['p50']):>17}"
-                f"{_fmt(item['posted_to_completed_ns']['p95']):>10}"
-            )
+        lines += _columns(
+            ["backend/transport", "count", "done", "fail", "bytes",
+             "p50 post->done ns", "p95 ns"],
+            [[key, item["count"], item["completed"], item["failed"],
+              item["bytes"]["sum"], _fmt(item["posted_to_completed_ns"]["p50"]),
+              _fmt(item["posted_to_completed_ns"]["p95"])]
+             for key, item in sorted(transfers.items())])  # fmt: skip
     handshakes = summary["aggregates"]["handshakes"]
     if handshakes:
-        lines.append(
-            f"{'handshakes':<32}{'count':>6}{'p50 ns':>17}{'p95 ns':>12}"
-        )
-        for key in sorted(handshakes):
-            item = handshakes[key]
-            lines.append(
-                f"{key:<32}{item['count']:>6}"
-                f"{_fmt(item['duration_ns']['p50']):>17}"
-                f"{_fmt(item['duration_ns']['p95']):>12}"
-            )
+        lines += _columns(
+            ["handshakes", "count", "p50 ns", "p95 ns"],
+            [[key, item["count"], _fmt(item["duration_ns"]["p50"]),
+              _fmt(item["duration_ns"]["p95"])]
+             for key, item in sorted(handshakes.items())])  # fmt: skip
+    workers = _transport_rows(summary)
+    if workers:
+        lines += _columns(
+            ["transport (worker)", "kv_role", "engine", "backend", "candidates",
+             "effective", "observed", "op", "transfer key", "note"],
+            workers)  # fmt: skip
+        for row in summary.get("transport_observed") or []:
+            lines.append(f"  worker {row.get('source')} observed "
+                         f"{observation_text(row)}")  # fmt: skip
+    evidence = summary.get("transport_evidence") or []
+    if evidence:
+        unmatched = [item for item in evidence if item.get("reason")]
+        lines.append(f"transport evidence: {len(evidence) - len(unmatched)} "
+                     f"attributed, {len(unmatched)} diagnostic(s) "
+                     "(transport_evidence)")  # fmt: skip
     if summary["problems"]:
         lines.append(f"problems: {len(summary['problems'])}")
     if summary["not_available"]:

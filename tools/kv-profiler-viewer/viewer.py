@@ -432,6 +432,9 @@ class Run:
             "vllm.kv_profiling.summary"
         ):
             return None, "no saved summary document"
+        if saved.get("transport_interpretation") != SUMMARY.TRANSPORT_INTERPRETATION:
+            return None, ("saved under another transport interpretation: "
+                          "rebuilding with the current one")  # fmt: skip
         if saved.get("run_id") != self.run_id:
             return None, "run id differs"
         sources = saved.get("sources") or []
@@ -471,12 +474,20 @@ class Run:
         out.update(self.calibration_hashes)
         return out
 
-    def input_fingerprints(self):
+    def _snapshot_fingerprints(self):
         return {
             "l1": {c.process_id: c.fingerprint for c in self.captures
                    if c.layer == "l1" and not c.problems},
+            "l2": {c.process_id: c.fingerprint for c in self.captures
+                   if c.layer == "l2" and not c.problems},
+            "evidence": dict(sorted(self.evidence_fingerprints.items())),
             "sidecars": self._input_sidecar_fingerprints(),
         }
+
+    def input_fingerprints(self):
+        """The inputs' fingerprints as this run's summary was built from them
+        (taken once, at build), never re-read from disk."""
+        return self._fingerprints
 
     def build(self):
         captures, skipped = discover(self.dir)
@@ -530,7 +541,14 @@ class Run:
         self.aliases = PERFETTO._clock_aliases(
             [c.meta for c in captures], self.group
         )
-        # The summary gets L1 files and the named mapping files only.
+        # The summary gets the L1 files, the L2 collector captures, the
+        # transport evidence documents and the named mapping files.
+        self._discover_evidence()
+        # One snapshot: the fingerprints a saved summary is checked against,
+        # and the ones served with this summary, are those of the inputs it
+        # is built from (evidence hashed from the very bytes loaded).
+        self._fingerprints = self._snapshot_fingerprints()
+        l2 = [c for c in captures if c.layer == "l2"]
         mapping_paths = self.calibration_files
         self.summary_source = None
         saved_path = self.dir / "summary.json"
@@ -549,9 +567,11 @@ class Run:
         if saved is None:
             try:
                 saved = SUMMARY.summarize(
-                    [c.path for c in l1],
+                    [c.path for c in l1 + l2],
                     calibration=mapping_paths or None,
                     reference_clock=self.reference_clock,
+                    ucx_protocols=self.ucx_docs or None,
+                    libfabric_providers=self.fi_docs or None,
                 )
                 self.summary_source = (
                     {"source": "rebuilt", "detail": saved_reason}
@@ -796,7 +816,6 @@ class Run:
         """
         self.rows = {"l2": [], "l3": []}
         self.l1_rows = {}  # process_id -> (rows, {sequence: line}, meta, decoder)
-        self.ucx_docs = []
         for capture in self.captures:
             if capture.layer == "l1":
                 self._read_l1(capture)
@@ -817,14 +836,41 @@ class Run:
                     rows.append((line_no, row))
             capture.rows = rows
             self.rows[capture.layer].append(capture)
-        for doc_path in sorted(self.dir.rglob("ucx-protocols/**/*.json")):
-            try:
-                self.ucx_docs.append({
-                    "path": str(doc_path),
-                    "document": json.loads(doc_path.read_text()),
-                })
-            except (OSError, ValueError) as error:
-                self._problem("ucx_document", f"{doc_path}: {error}")
+
+    def _discover_evidence(self):
+        """The run's transport evidence documents: ``ucx-protocols/`` (UCX
+        protocol tables) and ``libfabric-providers/`` (LIBFABRIC rail
+        records), each read once, hashed from those bytes and checked by the
+        summary's own shape check. One that cannot be read or checked is a
+        problem and stays an input as an unreadable stand-in (its content
+        unknown, so it withholds every proof it could cover), never fatal."""
+        self.ucx_docs, self.fi_docs, self.evidence_fingerprints = [], [], {}
+        for pattern, check, source, target, kind in (
+            ("ucx-protocols/**/*.json", SUMMARY.ucx_protocols_document,
+             "UCX_PROTO_INFO", self.ucx_docs, "ucx_document"),
+            ("libfabric-providers/**/*.json", SUMMARY.libfabric_providers_document,
+             "NIXL_LIBFABRIC_LOG", self.fi_docs, "libfabric_document"),
+        ):  # fmt: skip
+            for doc_path in sorted(self.dir.rglob(pattern)):
+                name = str(doc_path.relative_to(self.dir))
+                try:
+                    data = doc_path.read_bytes()
+                except OSError as error:
+                    self.evidence_fingerprints[name] = (
+                        f"unreadable: {type(error).__name__}")
+                    self._problem(kind, f"{doc_path}: {error}")
+                    target.append(SUMMARY.unreadable_document(source, doc_path, error))
+                    continue
+                self.evidence_fingerprints[name] = hashlib.sha256(data).hexdigest()
+                try:
+                    target.append(check(json.loads(data), str(doc_path)))
+                except (ValueError, TypeError) as error:
+                    # the shape check names the file and the failing field
+                    detail = str(error)
+                    if not detail.startswith(str(doc_path)):
+                        detail = f"{doc_path}: {detail}"
+                    self._problem(kind, detail)
+                    target.append(SUMMARY.unreadable_document(source, doc_path, error))
 
     def _read_l1(self, capture):
         meta, events, decoder, raw_rows, missing = PERFETTO._load(capture.path)
@@ -2760,6 +2806,53 @@ class Run:
 
 
     # ------------------------------------------------------------- payloads
+    def transport_view(self):
+        """Each worker's transport as the summary resolved it from every
+        evidence input present: its entries (candidates, effective value,
+        observations, the READ proof or why none) and the key its READs are
+        aggregated under; the evidence that matched no worker, with the
+        reason; and how many inputs of each kind were given."""
+        read_key = {source: key
+                    for key, bucket in self.summary["aggregates"]["transfers"].items()
+                    for source in bucket["sources"]}  # fmt: skip
+        contexts = {c.process_id: c.context for c in self.captures}
+        observed = self.summary.get("transport_observed") or []
+        workers = []
+        for source in self.summary.get("sources", []):
+            if source.get("role") != "worker":
+                continue
+            context = contexts.get(source["process_id"]) or {}
+            workers.append({
+                "source": source["source"],
+                "process_id": source["process_id"],
+                "engine": (self.registry.get(source.get("engine_id")) or {}).get(
+                    "label", source.get("engine_id")),
+                "rank": context.get("rank"),
+                "kv_role": source.get("kv_role"),
+                "entries": source.get("transport") or [],
+                # the pull connector's READs, a push producer's WRITE batches
+                "operation": source.get("transfer_operation"),
+                "transfer_key": read_key.get(source["source"]),
+                # each evidence row attributed to it, as measured, with the
+                # collector target or document it came from
+                "observations": [
+                    {"text": SUMMARY.observation_text(row),
+                     **{k: v for k, v in row.items()
+                        if k not in ("intervals", "ranges")}}
+                    for row in observed if row.get("source") == source["source"]],
+            })  # fmt: skip
+        evidence = self.summary.get("transport_evidence") or []
+        return {
+            "workers": workers,
+            "diagnostics": [item for item in evidence if item.get("reason")],
+            "attributed": sum(1 for item in evidence if not item.get("reason")),
+            "inputs": {
+                "collectors": len([c for c in self.captures if c.layer == "l2"]),
+                "ucx_protocols": len(self.ucx_docs),
+                "libfabric_providers": len(self.fi_docs),
+            },
+        }
+
     def features(self):
         """Where each request-timeline field comes from in this run."""
         if not getattr(self, "timelines", None):
@@ -2816,6 +2909,7 @@ class Run:
             "l3": bool(self.rows["l3"]),
             "ebpf": self.ebpf.get("coverage") != "missing",
             "ucx_protocols": bool(self.ucx_docs),
+            "libfabric_providers": bool(self.fi_docs),
             "client_bench": bool(list(self.dir.rglob("bench.log"))),
         }
         absent = [
@@ -2836,6 +2930,7 @@ class Run:
             "summary_source": self.summary_source,
             "problems": self.problems + self.summary.get("problems", []),
             "not_available": self.summary.get("not_available", []),
+            "transport": self.transport_view(),
             "features": self.features(),
             "absent_sources": absent,
             "thread_strips_truncated": self.thread_strips_truncated,
@@ -2943,7 +3038,8 @@ class Run:
                                 "boot_id", "net_namespace", "pid_namespace")
                 },
             })
-        return {"configs": configs, "ucx_protocols": self.ucx_docs}
+        return {"configs": configs, "ucx_protocols": self.ucx_docs,
+                "libfabric_providers": self.fi_docs}
 
     def api_capture(self, process_id):
         capture = self._capture_by_process(process_id)

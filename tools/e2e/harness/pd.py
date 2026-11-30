@@ -911,6 +911,10 @@ def uses_ucx(server: Server) -> bool:
     return server.connector == "nixl" and server.nixl_backend == "ucx"
 
 
+def uses_libfabric(server: Server) -> bool:
+    return server.connector == "nixl" and server.nixl_backend == "libfabric"
+
+
 def uses_tent(server: Server) -> bool:
     return server.connector != "nixl" or server.nixl_backend == "mooncake"
 
@@ -1060,6 +1064,7 @@ def server_command(run: Run, role: str, kv_addresses: list[str], port: int = SER
 
     _check_backend(run.server)
     ucx = uses_ucx(run.server)
+    libfabric = uses_libfabric(run.server)
     non_tent = not uses_tent(run.server)
     kv_address = kv_addresses[0]
     side = getattr(run, role)
@@ -1133,6 +1138,13 @@ def server_command(run: Run, role: str, kv_addresses: list[str], port: int = SER
         # (on stdout, a block-buffered stream, both happen).
         **({"UCX_PROTO_INFO": "y", "UCX_LOG_FILE": "stderr"}
            if run.profiler is not None and ucx else {}),
+        # A profiled LIBFABRIC server logs NIXL's rail manager (its rails, the
+        # provider it chose, the agent's self-connection) and libfabric's own
+        # provider opens; parsed after the run into libfabric-providers/
+        # (vllm/kv_profiling/libfabric_providers.py).
+        **({"NIXL_LOG_LEVEL": "INFO", "FI_LOG_LEVEL": "info", "FI_LOG_PROV": "core",
+            "FI_LOG_SUBSYS": "core"}
+           if run.profiler is not None and libfabric else {}),
         # TENT's metrics, read from inside the node.
         "TENT_METRICS_HTTP_HOST": "127.0.0.1",
         "TENT_METRICS_HTTP_PORT": str(TENT_METRICS_PORT),
@@ -1504,6 +1516,8 @@ def execute(run: Run, output: Path | None = None) -> dict:
                 _collect_profiles(run, container, output, profile_id)
                 if uses_ucx(run.server):
                     ucx_protocols(run, container, output, profile_id)
+                if uses_libfabric(run.server):
+                    libfabric_providers(run, container, output)
             if run.workload.measure:
                 # From the servers' own step logs, the samplers' files and (profiled)
                 # the writers' manifests: setup, workload and shutdown apart.
@@ -5023,6 +5037,54 @@ def _collect_profiles(run: Run, container: dict[str, str], output: Path, profile
             shell.run(["docker", "cp", f"{container[node]}:{PROFILES}/.", str(local)], check=False)
 
 
+def _final_log(container: str, role: str, node: str, output: Path) -> tuple[Path, bool]:
+    """A server's log copied again after the orderly stop
+    (``logs/<role>/<node>/<role>.final.log``), and whether that copy was taken;
+    when it fails, the copy taken before the stop."""
+    logs = output / "logs" / role / node
+    log = logs / f"{role}.final.log"
+    logs.mkdir(parents=True, exist_ok=True)
+    log.unlink(missing_ok=True)
+    try:
+        shell.run(["docker", "cp", f"{container}:{WORK}/logs/{role}.log", str(log)])
+        copied = log.is_file()
+    except Exception:  # best effort (failed or timed out): the earlier copy is parsed
+        copied = False
+    return (log, True) if copied else (logs / f"{role}.log", False)
+
+
+def _load_parser(name: str):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, REPOSITORY / "vllm" / "kv_profiling" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def libfabric_providers(run: Run, container: dict[str, str], output: Path) -> None:
+    """Each profiled LIBFABRIC server's rail records (NIXL's rail manager and
+    libfabric's provider opens, matched per agent), parsed from its log copied
+    after the orderly stop into ``libfabric-providers/<role>/<node>.json``. A
+    log without records or diagnostics (its logging overridden) is recorded as
+    unavailable, and a node whose log cannot be read or parsed never keeps the
+    other nodes from being written."""
+    parser = _load_parser("libfabric_providers")
+    for role, side in (("prefill", run.prefill), ("decode", run.decode)):
+        for node in side.nodes:
+            log, copied = _final_log(container[node], role, node, output)
+            target = output / "libfabric-providers" / role / f"{node}.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                result = parser.summarize([log])
+                if not result["records"] and not result["unparsed"]:
+                    result["unavailable"] = "no LIBFABRIC rail record in the server log"
+            except Exception as error:  # this node only; never the run's other nodes
+                result = {"unavailable": f"{type(error).__name__}: {error}"}
+            result["log"] = {"path": str(log.relative_to(output)), "after_stop": copied}
+            target.write_text(json.dumps(result, indent=2) + "\n")
+
+
 def ucx_protocols(run: Run, container: dict[str, str], output: Path, profile_id: str | None) -> None:
     """Each profiled UCX server's protocol selection tables, parsed from its
     log into ``ucx-protocols/<role>/<node>.json`` and joined by PID to the
@@ -5033,25 +5095,10 @@ def ucx_protocols(run: Run, container: dict[str, str], output: Path, profile_id:
     UCX that prints none) is recorded as unavailable, and a node whose log
     cannot be read or parsed never keeps the other nodes from being written."""
 
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "ucx_protocols", REPOSITORY / "vllm" / "kv_profiling" / "ucx_protocols.py")
-    parser = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(parser)
+    parser = _load_parser("ucx_protocols")
     for role, side in (("prefill", run.prefill), ("decode", run.decode)):
         for node in side.nodes:
-            logs = output / "logs" / role / node
-            log = logs / f"{role}.final.log"
-            logs.mkdir(parents=True, exist_ok=True)
-            log.unlink(missing_ok=True)
-            try:
-                shell.run(["docker", "cp", f"{container[node]}:{WORK}/logs/{role}.log", str(log)])
-                copied = log.is_file()
-            except Exception:  # best effort (failed or timed out): the earlier copy is parsed
-                copied = False
-            if not copied:
-                log = logs / f"{role}.log"  # the copy taken before the stop
+            log, copied = _final_log(container[node], role, node, output)
             target = output / "ucx-protocols" / role / f"{node}.json"
             target.parent.mkdir(parents=True, exist_ok=True)
             try:

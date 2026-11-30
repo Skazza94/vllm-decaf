@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from uuid import uuid4
@@ -3258,6 +3259,42 @@ def test_gaps_confined_to_other_workers_do_not_block_the_proof(recorders, tmp_pa
     summary, entry, _ = ucx_read_pair(recorders, tmp_path / "f", [proven_range("tcp")],
                                       extra=unjoined("decode0"))  # fmt: skip
     assert "joined to no single recorder" in entry["read_proof_missing"]
+
+    def unnamed(recorder):
+        # a table of its host and PID whose join names no recorder process
+        def extra(document):
+            endpoint = {**document["endpoint_configurations"][0],
+                        "recorder": recorder}  # fmt: skip
+            return [{**document, "endpoint_configurations": [endpoint]}]
+        return extra
+
+    for index, recorder in enumerate(({}, {"process_id": None, "run_id": None})):
+        summary, entry, _ = ucx_read_pair(recorders, tmp_path / f"n{index}",
+                                          [proven_range("tcp")],
+                                          extra=unnamed(recorder))  # fmt: skip
+        assert _read_keys(summary) == ["UCX/unknown"], recorder
+        assert "joined to no single recorder" in entry["read_proof_missing"]
+        assert any(a.get("reason") == "its recorder names no process"
+                   for a in summary["transport_evidence"])  # fmt: skip
+
+    def named_without_run(drop):
+        # a supplemental table that names this very worker: proven only when
+        # its run is verified (an identical copy is harmless)
+        def extra(document):
+            endpoint = document["endpoint_configurations"][0]
+            recorder = {k: v for k, v in endpoint["recorder"].items() if k != drop}
+            return [{**document,
+                     "endpoint_configurations": [{**endpoint, "recorder": recorder}]}]
+        return extra
+
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "r0", [proven_range("tcp")],
+                                      extra=named_without_run(None))  # fmt: skip
+    assert _read_keys(summary) == ["UCX/tcp (process-proven)"], entry.get(
+        "read_proof_missing")
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "r1", [proven_range("tcp")],
+                                      extra=named_without_run("run_id"))  # fmt: skip
+    assert _read_keys(summary) == ["UCX/unknown"]
+    assert "run cannot be verified" in entry["read_proof_missing"]
     unavailable = {"schema": 1, "source": "UCX_PROTO_INFO", "unavailable": "x"}
     summary, entry, _ = ucx_read_pair(recorders, tmp_path / "c", [proven_range("tcp")],
                                       extra=lambda d: [unavailable])  # fmt: skip
@@ -3328,3 +3365,110 @@ def test_libfabric_evidence_is_combined_whatever_the_input_order(
                                     transfer=True)  # fmt: skip
     assert sorted(summary["aggregates"]["transfers"]) == ["LIBFABRIC/unknown"]
     assert "could be this worker's" in entry["read_proof_missing"]
+
+
+def test_the_table_sizes_its_columns_to_their_widest_value():
+    """Wide latencies never run into the next column: every cell keeps two
+    spaces from its neighbours, whatever its width."""
+    from vllm.kv_profiling.summary import _columns
+
+    lines = _columns(["key", "p50 ns", "p95 ns", "note"],
+                     [["a", "1,234,567,890,123", "9", "x"],
+                      ["much-longer-key", "1", "98,765,432,109,876", "y"]])  # fmt: skip
+    cells = [[c for c in line.split("  ") if c] for line in lines]
+    assert all(len(row) == 4 for row in cells), lines
+    assert len({len(line.rstrip().rsplit("  ", 1)[0]) for line in lines}) == 1
+
+
+def test_the_table_lists_each_workers_transport_and_read_key(recorders, tmp_path):
+    from vllm.kv_profiling.summary import _table
+
+    summary, _, _ = ucx_read_pair(recorders, tmp_path, [proven_range("tcp")])
+    text = _table(summary)
+    (consumer,) = [line for line in text.splitlines() if "kv_consumer" in line]
+    assert "UCX/tcp (process-proven)" in consumer
+    assert "proven: ucx_protocol_tables" in consumer
+    (producer,) = [line for line in text.splitlines() if "kv_producer" in line]
+    assert producer.split()[4:7] == ["tcp", "tcp,self", "-"]
+    summary, _, _ = ucx_read_pair(recorders, tmp_path / "b", [proven_range("tcp")],
+                                  producer="tcp,sm,self")  # fmt: skip
+    (consumer,) = [line for line in _table(summary).splitlines()
+                   if "kv_consumer" in line]  # fmt: skip
+    assert "UCX/unknown" in consumer and "does not allow only tcp" in consumer
+
+
+def test_an_unreadable_evidence_document_withholds_the_proofs_it_could_cover(
+    recorders, tmp_path
+):
+    """Its content unknown, a stand-in could be any node's document: no UCX or
+    LIBFABRIC READ is proven beside it."""
+    from vllm.kv_profiling.summary import unreadable_document
+
+    standin = unreadable_document("UCX_PROTO_INFO", "x.json", ValueError("cut"))
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "u",
+                                      [proven_range("tcp")],
+                                      extra=lambda _: [standin["document"]])
+    assert _read_keys(summary) == ["UCX/unknown"]
+    assert "unavailable" in entry["read_proof_missing"]
+    standin = unreadable_document("NIXL_LIBFABRIC_LOG", "y.json", ValueError("cut"))
+    summary, (entry,) = fi_evidence(
+        recorders, tmp_path / "f", [],
+        documents=[fi_document([fi_record("agent-0")]), standin["document"]],
+        transfer=True)  # fmt: skip
+    assert sorted(summary["aggregates"]["transfers"]) == ["LIBFABRIC/unknown"]
+    assert "could not be read" in entry["read_proof_missing"]
+
+
+@pytest.mark.parametrize("loader, document, field", [
+    ("load_ucx_protocols", {"source": "UCX_PROTO_INFO",
+                            "endpoint_configurations": [None]},
+     "document.endpoint_configurations[0] is not an object"),
+    # a field the proofs read, deep in the document
+    ("load_ucx_protocols", {"source": "UCX_PROTO_INFO",
+                            "endpoint_configurations": [{"operations": [
+                                {"ranges": [{"start": 0, "lanes": [None]}]}]}]},
+     "operations[0].ranges[0].lanes[0] is not an object"),
+    ("load_ucx_protocols", {"source": "UCX_PROTO_INFO",
+                            "unparsed_examples": [{"pid": "82"}]},
+     "unparsed_examples[0].pid is str, not int or NoneType"),
+    ("load_ucx_protocols", {"source": "UCX_PROTO_INFO", "endpoint_configurations": [
+        {"recorder": {"process_id": ["p"]}}]},
+     "endpoint_configurations[0].recorder.process_id is list"),
+    ("load_libfabric_providers", {"source": "NIXL_LIBFABRIC_LOG",
+                                  "records": [{"opened": "tcp"}]},
+     "records[0].opened is not a list"),
+    ("load_libfabric_providers", {"source": "NIXL_LIBFABRIC_LOG", "records": [
+        {"opened": [{"provider": ["tcp"]}]}]},
+     "records[0].opened[0].provider is list, not str or NoneType"),
+    ("load_libfabric_providers", {"source": "NIXL_LIBFABRIC_LOG",
+                                  "records": [{"rails": True}]},
+     "records[0].rails is bool"),
+])  # fmt: skip
+def test_an_evidence_document_of_the_wrong_shape_is_refused_by_field(
+    tmp_path, loader, document, field
+):
+    """Every field the summary reads is checked, however deep: a malformed one
+    is refused by its path, never half-read."""
+    from vllm.kv_profiling import summary as module
+
+    path = tmp_path / "doc.json"
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match=re.escape(field)):
+        getattr(module, loader)(path)
+
+
+def test_each_observation_names_what_was_measured_and_where():
+    from vllm.kv_profiling.summary import observation_text
+
+    assert observation_text({
+        "basis": "tent_byte_deltas", "transport": "hp_tcp",
+        "target": "prefill-dp0-tp0", "read_bytes": None,
+        "write_bytes": 330301440.0, "collector": "0123456789"}) == (
+        "hp_tcp on target prefill-dp0-tp0: read - B, written 330,301,440 B "
+        "(collector 01234567)")  # fmt: skip
+    assert "(d.json)" in observation_text({
+        "basis": "ucx_protocol_tables", "locality": "inter-node", "ep_config": 1,
+        "operation": "remote memory read", "kinds": ["tcp"], "document": "d.json"})
+    assert "opened tcp,tcp" in observation_text({
+        "basis": "libfabric_open_log", "manager_provider": "tcp", "rails": 2,
+        "opened": [{"provider": "tcp"}, {"provider": "tcp"}], "document": "f.json"})

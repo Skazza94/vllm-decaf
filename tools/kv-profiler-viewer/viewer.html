@@ -83,13 +83,21 @@ details.cfg { position: relative; }
     <label class="lbl" for="runsel">run</label><select id="runsel"></select>
     <button type="button" id="all">whole run</button>
     <button type="button" id="cfgbtn" aria-pressed="false">config</button>
+    <button type="button" id="trbtn" aria-pressed="false">transport</button>
     <div class="spacer"></div>
     <div class="kv" id="runkv"></div>
   </div>
   <section class="panel" id="cfgpanel" hidden>
-    <div class="ph"><h2>Configuration · UCX selection</h2>
+    <div class="ph"><h2>Configuration · transport documents</h2>
       <div class="spacer"></div><span class="lbl" id="cfgnote"></span></div>
     <div class="cfg-body" id="cfgbody"></div>
+  </section>
+
+  <section class="panel" id="trpanel" hidden>
+    <div class="ph"><h2>Transport evidence</h2>
+      <div class="spacer"></div><span class="lbl" id="trnote"></span></div>
+    <div class="tablewrap"><table id="trtbl"></table></div>
+    <div class="cfg-body" id="trdiag"></div>
   </section>
 
   <section class="panel">
@@ -156,31 +164,98 @@ async function boot() {
     const panel = $("cfgpanel");
     panel.hidden = !panel.hidden;
     e.currentTarget.setAttribute("aria-pressed", String(!panel.hidden));
-    if (!panel.hidden && !$("cfgbody").textContent) {
-      const cfg = await api("/api/config?" + qs());
-      const parts = [];
-      for (const c of cfg.configs) {
-        parts.push(`── capture ${c.layer} ${c.process_id || ""} (${esc(c.role || "")})`);
-        parts.push(JSON.stringify(c.metadata_config ?? c.metadata?.config ?? null, null, 1));
-      }
-      for (const doc of cfg.ucx_protocols) {
-        parts.push(`── ucx-protocols ${esc(doc.path)}`);
-        parts.push(JSON.stringify(doc.document, null, 1));
-      }
-      if (!cfg.ucx_protocols.length) parts.push("── UCX protocol selection: not captured");
-      $("cfgbody").textContent = parts.join("\n");
-      $("cfgnote").textContent = "saved snapshots, redacted by the recorder; rendered as text";
-    }
+    if (!panel.hidden) await config();
+  });
+  $("trbtn").addEventListener("click", e => {
+    const panel = $("trpanel");
+    panel.hidden = !panel.hidden;
+    e.currentTarget.setAttribute("aria-pressed", String(!panel.hidden));
+    if (!panel.hidden) transport();
   });
   await load();
 }
 
+// Each worker's transport as the summary resolved it from the run's evidence
+// inputs (L2 collector captures, ucx-protocols/, libfabric-providers/): the
+// declared candidates, the value its library reported, what its own evidence
+// observed, and the key its READs are aggregated under (with why when nothing
+// is proven); then the evidence that matched no worker, with the reason.
+function transport() {
+  const t = META.transport;
+  const list = v => v == null ? "any" : v.length ? v.join(",") : "none";
+  const effective = e => e.effective ? ("value" in e.effective ? e.effective.value
+    : "unknown: " + e.effective.unknown) : (e.effective_filter ?? "—");
+  const note = e => e.read_proof ? "proven: " + e.read_proof.basis.join(" + ")
+    : (e.read_proof_missing || e.observation || "");
+  const rows = [];
+  for (const w of t.workers) for (const e of w.entries) rows.push(
+    `<tr><td class="l">${esc(w.engine)}${w.rank == null ? "" : " r" + esc(w.rank)}</td>` +
+    `<td class="l">${esc(w.kv_role || "")}</td><td class="l">${esc(e.backend || "")}</td>` +
+    `<td class="l">${esc(list(e.candidates))}</td><td class="l">${esc(effective(e))}</td>` +
+    `<td class="l">${esc(e.observed == null ? "—" : list(e.observed))}</td>` +
+    `<td class="l">${esc(w.transfer_key ? w.operation : "—")}</td>` +
+    `<td class="l">${esc(w.transfer_key || "—")}</td><td>${w.observations.length}</td>` +
+    `<td class="l">${esc(note(e))}</td></tr>`);
+  $("trtbl").innerHTML = `<thead><tr><th class="l">worker</th><th class="l">kv_role</th>` +
+    `<th class="l">backend</th><th class="l">candidates</th><th class="l">effective</th>` +
+    `<th class="l">observed</th><th class="l">op</th><th class="l">transfer key</th>` +
+    `<th>evidence rows</th>` +
+    `<th class="l">proof / observation</th></tr></thead><tbody>${rows.join("")}</tbody>`;
+  const i = t.inputs;
+  $("trnote").textContent = `inputs: ${i.collectors} collector capture(s), ` +
+    `${i.ucx_protocols} ucx-protocols, ${i.libfabric_providers} libfabric-providers · ` +
+    `${t.attributed} attributed, ${t.diagnostics.length} diagnostic(s)`;
+  const seen = t.workers.flatMap(w => w.observations.map(o =>
+    `   ${w.engine}${w.rank == null ? "" : " r" + w.rank} (worker process): ${o.text}`));
+  $("trdiag").textContent = ["── observations per worker (process scope)"]
+    .concat(seen.length ? seen : ["   none"])
+    .concat(["── evidence that matched no worker"])
+    .concat(t.diagnostics.length
+      ? t.diagnostics.map(d => `   ${d.evidence || "evidence"} ${d.document || ""}: ${d.reason}`)
+      : ["   none"]).join("\n");
+}
+
+
+// The selected run's saved snapshots and transport documents, fetched for that
+// run (CFG_RUN) and fetched again when another run is selected.
+let CFG_RUN = null;
+async function config() {
+  if (CFG_RUN === RUN && $("cfgbody").textContent) return;
+  const run = RUN;
+  const cfg = await api("/api/config?" + qs());
+  if (run !== RUN) return;  // another run was selected meanwhile
+  const parts = [];
+  for (const c of cfg.configs) {
+    parts.push(`── capture ${c.layer} ${c.process_id || ""} (${esc(c.role || "")})`);
+    parts.push(JSON.stringify(c.metadata_config ?? c.metadata?.config ?? null, null, 1));
+  }
+  for (const doc of cfg.ucx_protocols) {
+    parts.push(`── ucx-protocols ${esc(doc.path)}`);
+    parts.push(JSON.stringify(doc.document, null, 1));
+  }
+  if (!cfg.ucx_protocols.length) parts.push("── UCX protocol selection: not captured");
+  for (const doc of cfg.libfabric_providers) {
+    parts.push(`── libfabric-providers ${esc(doc.path)}`);
+    parts.push(JSON.stringify(doc.document, null, 1));
+  }
+  $("cfgbody").textContent = parts.join("\n");
+  $("cfgnote").textContent = "saved snapshots, redacted by the recorder; rendered as text";
+  CFG_RUN = run;
+}
+
 async function load() {
-  META = await api("/api/run?" + qs());
-  D = await api("/api/data?" + qs());
+  // one captured run: its metadata and data are applied together, and only if
+  // that run is still the one selected when both have arrived
+  const run = RUN;
+  const [meta, data] = await Promise.all([api("/api/run?" + qs()), api("/api/data?" + qs())]);
+  if (run !== RUN) return;
+  META = meta; D = data;
   view = [D.window.t0, D.window.t1];
   sel = null; pairSel = null;
   runkv(); pairs(); draw(); table();
+  if (!$("trpanel").hidden) transport();
+  $("cfgbody").textContent = "";
+  if (!$("cfgpanel").hidden) await config();
   $("lannote").textContent =
     "wheel: zoom · drag: pan · click a dot: select its request · " +
     "dots: " + D.dot_label + " · GB/s: " + D.gbs_label;

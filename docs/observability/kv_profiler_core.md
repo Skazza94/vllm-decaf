@@ -288,6 +288,15 @@ conventions.
   /profiles/run --output summary.json [--calibration calibration-0.json ...]
 ```
 
+Besides the document, it prints a table, each column sized to its widest value:
+the transfer aggregates and the handshakes per key, then one row per worker with
+its backend, declared candidates, the effective value its library reported,
+what its own evidence observed, the operation (`READ` or `WRITE`) and key its
+transfers are aggregated under, and the proof's basis or the reason none holds.
+Each evidence row attributed to a worker follows as one line naming what was
+measured and where it came from, then a count of the attributed and unmatched
+transport evidence.
+
 `--output` is required. Directories are searched for `events.jsonl`, each
 classified by its first record (only an empty line is skipped, as the readers
 skip it): an L3 endpoint observer's capture, or one whose first record is
@@ -475,9 +484,29 @@ the quality of the producer or frontend capture they use.
 
 It serves on `127.0.0.1:8321` by default, with no authentication: binding
 `--host` to another address exposes the runs' captures to whoever can reach it.
-It reads UCX protocol tables from `ucx-protocols/**/*.json` under each run
-directory (the parser's output, as the e2e harness saves it); without them the
-page says UCX protocol selection was not captured.
+It builds the run's summary with every transport evidence input found under the
+run directory: the L2 collector captures, the UCX protocol tables in
+`ucx-protocols/**/*.json` and the LIBFABRIC rail records in
+`libfabric-providers/**/*.json` (the parsers' output, as the e2e harness saves
+it). Each document is read once, hashed from those bytes and checked for the
+shape the summary reads. One that cannot be read (truncated, of the wrong
+shape, a dangling link) is reported as a problem and stays an input as an
+unreadable stand-in: its content unknown, it withholds every READ proof it
+could cover, and the page still loads. The fingerprints served with the
+summary are those taken when it was built. A saved `summary.json` is reused
+only when they match the inputs' (the L1 and collector captures', the evidence
+documents' and the sidecars') as found when the run is opened. The
+**transport** panel lists each worker's entries: the declared candidates, the
+effective value its library reported, what its own evidence observed, and the
+operation (`READ` for the pull connector, `WRITE` for a push producer's
+batches) and key its transfers are aggregated under (`process-proven` or the
+declared key), with the proof's basis or the reason none holds. Below it, each
+worker's observations as measured, at process scope, with the collector target
+or document they came from (for TENT, the transport label and the bytes read
+and written), and the evidence that matched no worker, with the reason. The
+panel also counts the inputs of each kind the run had. The **config** panel
+shows the documents themselves; without UCX tables it says UCX protocol
+selection was not captured.
 
 With data parallelism each scheduler of an instance calibrates its own clock
 against every peer. Schedulers of one clock domain read one clock, so any of
@@ -621,7 +650,8 @@ launch and copied after the orderly stop (`after_stop` false when only the
 earlier copy could be read).
 
 The viewer shows a run's tables when their output is saved under the run directory's
-`ucx-protocols/` (the e2e harness writes `ucx-protocols/<role>/<node>.json`).
+`ucx-protocols/` (the e2e harness writes `ucx-protocols/<role>/<node>.json`),
+and builds its summary with them.
 
 The parser groups each table by its log prefix (time, host, PID and UCX thread,
 kept as printed, e.g. `a` for UCX's async thread), so several processes can share
@@ -786,7 +816,11 @@ self-connection) and `FI_LOG_LEVEL=info` with `FI_LOG_PROV=core
 FI_LOG_SUBSYS=core` (libfabric logs each fabric it opened and the provider that
 opened it, about 45 lines at startup). Parse each node's log on its own with
 `python vllm/kv_profiling/libfabric_providers.py <log> --output <file>` and give
-the documents to the summary with `--libfabric-providers`:
+the documents to the summary with `--libfabric-providers`. The e2e harness
+enables that logging for a profiled LIBFABRIC server (a run's own setting wins)
+and writes `libfabric-providers/<role>/<node>.json` from each server's log copied
+after the orderly stop (`log.after_stop` false when only the earlier copy could
+be read; `unavailable` when the log has no record):
 
 - **Records.** One per agent, on the thread that created it (abseil's thread
   ID, libfabric's process ID: the same for the main thread), within one process
@@ -872,8 +906,9 @@ can choose among its enabled transports per transfer. Any
       it lists every error. Every other document counts, whether or not it
       holds one of the worker's tables: unavailable, skipping recorders, an
       unparsed table of its PID (or of no PID) on its host (or an unknown
-      one), or a table of its PID on its host joined to no single recorder,
-      each leaves the key unchanged. A gap confined to another node's or
+      one), a table of its PID on its host joined to no single recorder (or
+      to one that names no process), or a table naming this worker whose run
+      cannot be verified, each leaves the key unchanged. A gap confined to another node's or
       another PID's tables does not.
 
   The protocol decides whose lane carries the bytes (UCX 1.22):

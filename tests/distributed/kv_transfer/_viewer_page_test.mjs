@@ -76,7 +76,16 @@ globalThis.document = {
 };
 globalThis.window = { addEventListener() {}, devicePixelRatio: 1 };
 globalThis.innerWidth = 1600;
+const fetched = globalThis.fetched = [];
 globalThis.fetch = async (path) => {
+  fetched.push(path);
+  // run 1 answers late, and its metadata is told apart by its run_dir
+  if (path.includes("run=1")) {
+    await new Promise(r => setTimeout(r, 40));
+    if (path.startsWith("/api/run")) {
+      return { ok: true, json: async () => ({ ...payload.run, run_dir: "second-run" }) };
+    }
+  }
   const body = path.startsWith("/api/run") ? payload.run
     : path.startsWith("/api/data") ? payload.data
     : path.startsWith("/api/config") ? payload.config
@@ -98,6 +107,27 @@ try {
   const driver = `
     ;await new Promise(r => setTimeout(r, 50));
     report.booted = document.getElementById("runkv").innerHTML.length > 0;
+    // the transport panel lists each worker with its READ key
+    report.transportRows =
+      (document.getElementById("trtbl").innerHTML.match(/<tr><td/g) || []).length;
+    report.transportNote = document.getElementById("trnote").textContent;
+    report.transportObservations = document.getElementById("trdiag").textContent;
+    // the config panel is keyed by the selected run: switching runs fetches
+    // that run's configuration again
+    const configFetches = () => globalThis.fetched.filter(p => p.startsWith("/api/config"));
+    report.configFetchedFirst = configFetches().some(p => p.includes("run=0"));
+    document.getElementById("runsel").listeners.change[0]({ target: { value: "1" } });
+    await new Promise(r => setTimeout(r, 150));
+    report.configRefetched = configFetches().some(p => p.includes("run=1"));
+    report.secondRunShown = META.run_dir === "second-run";
+    document.getElementById("runsel").listeners.change[0]({ target: { value: "0" } });
+    await new Promise(r => setTimeout(r, 50));
+    // a late answer for a run no longer selected is never applied: select run
+    // 1, then run 0 again before run 1 answers
+    document.getElementById("runsel").listeners.change[0]({ target: { value: "1" } });
+    document.getElementById("runsel").listeners.change[0]({ target: { value: "0" } });
+    await new Promise(r => setTimeout(r, 150));
+    report.lateAnswerIgnored = META.run_dir !== "second-run" && RUN === 0;
     report.tableRendered =
       (document.getElementById("tbl").innerHTML.match(/<tr data-k=/g) || [])
         .length;

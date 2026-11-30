@@ -361,7 +361,8 @@ def test_failed_calibration_peer_stays_unaligned(viewer_module, tmp_path):
 
 def test_per_layer_loading_and_problems(viewer_module, tmp_path):
     run_dir = write_l1_transfer_fixture(tmp_path / "m1")
-    # an observer and a collector capture the summary must not see
+    # an observer capture the summary must not see, and a collector capture
+    # it reads as TENT evidence
     obs_meta = {
         "schema": 1, "probe_schema": 1, "type": "metadata", "run_id": _LAST["run_id"],
         "process_id": "proc-obs", "clock_id": "clock-obs",
@@ -460,7 +461,7 @@ def test_per_layer_loading_and_problems(viewer_module, tmp_path):
     write_capture(run_dir / "coll" / "events.jsonl", coll_rows)
     app = viewer_module.ViewerApp([str(run_dir)])
     run = app.run(0)
-    # the summary only saw the four L1 captures
+    # the four L1 captures are the summary's sources; the collector is evidence
     assert len(run.summary["sources"]) == 4
     assert len(run.rows["l3"]) == 1 and len(run.rows["l2"]) == 1
     data = run.api_data()
@@ -515,6 +516,174 @@ def test_absent_sources_and_features(viewer_module, tmp_path):
     data = run.api_data()
     assert data["requests"][0]["kvwait" if "kvwait" in data["requests"][0]
                                else "not_recorded"]
+
+
+def test_transport_evidence_reaches_the_summary_and_the_transport_view(
+    viewer_module, tmp_path, monkeypatch
+):
+    """The run's ucx-protocols/ and libfabric-providers/ documents and its L2
+    collector captures are the summary's inputs; the transport view lists the
+    workers and the unmatched evidence; a document that does not load is a
+    problem, never fatal."""
+    run_dir = write_l1_transfer_fixture(tmp_path / "ev", request="req-ev")
+    for kind, source in (("ucx-protocols", "UCX_PROTO_INFO"),
+                         ("libfabric-providers", "NIXL_LIBFABRIC_LOG")):  # fmt: skip
+        (run_dir / kind / "decode").mkdir(parents=True)
+        (run_dir / kind / "decode" / "decode0.json").write_text(json.dumps(
+            {"schema": 1, "source": source, "unavailable": "no table in the log"}))
+    (run_dir / "ucx-protocols" / "decode" / "broken.json").write_text("[1]")
+    seen = {}
+    real = viewer_module.SUMMARY.summarize
+
+    def spy(paths, **options):
+        seen.update(paths=[str(p) for p in paths], **options)
+        return real(paths, **options)
+
+    monkeypatch.setattr(viewer_module.SUMMARY, "summarize", spy)
+    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    # each document as loaded, once: the summary reads no file again
+    names = [Path(d["path"]) for d in seen["ucx_protocols"]]
+    # the broken document stays an input, as an unreadable stand-in
+    assert [name.name for name in names] == ["broken.json", "decode0.json"]
+    assert seen["ucx_protocols"][0]["document"]["unreadable"] is True
+    names = [Path(d["path"]) for d in seen["libfabric_providers"]]
+    assert [name.parent.parent.name for name in names] == ["libfabric-providers"]
+    assert any(p["kind"] == "ucx_document" and "broken.json" in str(p)
+               for p in run.problems)  # fmt: skip
+    view = run.api_run()["transport"]
+    assert view["inputs"] == {"collectors": 0, "ucx_protocols": 2,
+                              "libfabric_providers": 1}  # fmt: skip
+    assert {d["evidence"] for d in view["diagnostics"]} == {
+        "ucx_protocol_tables", "libfabric_open_log"}  # fmt: skip
+    assert all("not covered" in d["reason"] for d in view["diagnostics"])
+    (worker,) = view["workers"]
+    assert worker["transfer_key"] and worker["entries"]
+    assert worker["operation"] == "READ"
+    assert "libfabric_providers" not in run.api_run()["absent_sources"]
+
+
+def test_a_changed_evidence_document_forces_a_rebuild(viewer_module, tmp_path):
+    run_dir = write_l1_transfer_fixture(tmp_path / "fp", request="req-fp")
+    document = run_dir / "ucx-protocols" / "decode" / "decode0.json"
+    document.parent.mkdir(parents=True)
+    document.write_text(json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
+                                    "unavailable": "first"}))  # fmt: skip
+    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    saved = {**run.summary,
+             "viewer_input_fingerprints": run.api_run()["input_fingerprints"]}
+    (run_dir / "summary.json").write_text(json.dumps(saved, default=str))
+    again = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    assert again.summary_source["source"] == "saved"
+    document.write_text(json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
+                                    "unavailable": "second"}))  # fmt: skip
+    changed = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    assert changed.summary_source["source"] == "rebuilt"
+    assert "changed" in changed.summary_source["detail"]
+
+
+_WRONG_SHAPE = ('{"schema": 1, "source": "UCX_PROTO_INFO", '
+                '"endpoint_configurations": [null]}')
+_NESTED = json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
+                      "endpoint_configurations": [{"operations": [
+                          {"ranges": [{"start": 0, "lanes": [None]}]}]}]})  # fmt: skip
+
+
+@pytest.mark.parametrize("content",
+                         ['{"schema": 1, "source"', _WRONG_SHAPE, _NESTED, None])
+def test_an_unreadable_evidence_document_stays_an_input_of_unknown_content(
+    viewer_module, tmp_path, monkeypatch, content
+):
+    """Truncated, of the wrong shape, or a dangling link: the run still loads,
+    the document is reported, and it reaches the summary as an unreadable
+    stand-in (which withholds every proof it could cover) rather than being
+    dropped; its fingerprint says it was unreadable."""
+    run_dir = write_l1_transfer_fixture(tmp_path / "bad", request="req-bad")
+    path = run_dir / "ucx-protocols" / "decode" / "decode0.json"
+    path.parent.mkdir(parents=True)
+    if content is None:
+        path.symlink_to(run_dir / "missing.json")
+    else:
+        path.write_text(content)
+    seen = {}
+    real = viewer_module.SUMMARY.summarize
+
+    def spy(paths, **options):
+        seen.update(options)
+        return real(paths, **options)
+
+    monkeypatch.setattr(viewer_module.SUMMARY, "summarize", spy)
+    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    meta = run.api_run()
+    assert any(p["kind"] == "ucx_document" for p in run.problems)
+    (standin,) = seen["ucx_protocols"]
+    assert standin["document"]["unreadable"] is True
+    (diagnostic,) = meta["transport"]["diagnostics"]
+    assert "unreadable" in diagnostic["reason"]
+    fingerprint = meta["input_fingerprints"]["evidence"][
+        "ucx-protocols/decode/decode0.json"]  # fmt: skip
+    assert (fingerprint.startswith("unreadable") if content is None
+            else len(fingerprint) == 64)  # fmt: skip
+
+
+def test_a_libfabric_document_with_a_malformed_field_is_an_unreadable_input(
+    viewer_module, tmp_path
+):
+    run_dir = write_l1_transfer_fixture(tmp_path / "fi", request="req-fi")
+    path = run_dir / "libfabric-providers" / "decode" / "decode0.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"schema": 1, "source": "NIXL_LIBFABRIC_LOG",
+                                "records": [{"opened": [{"provider": ["tcp"]}]}]}))
+    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    (problem,) = [p for p in run.problems if p["kind"] == "libfabric_document"]
+    assert "records[0].opened[0].provider" in str(problem)
+    (diagnostic,) = run.api_run()["transport"]["diagnostics"]
+    assert "unreadable" in diagnostic["reason"]
+
+
+def test_a_summary_saved_under_another_transport_interpretation_is_rebuilt(
+    viewer_module, tmp_path
+):
+    run_dir = write_l1_transfer_fixture(tmp_path / "ver", request="req-ver")
+    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    fingerprints = run.api_run()["input_fingerprints"]
+    for version in (None, viewer_module.SUMMARY.TRANSPORT_INTERPRETATION - 1):
+        saved = {**run.summary, "viewer_input_fingerprints": fingerprints,
+                 "transport_interpretation": version}  # fmt: skip
+        (run_dir / "summary.json").write_text(json.dumps(saved, default=str))
+        again = viewer_module.ViewerApp([str(run_dir)]).run(0)
+        assert again.summary_source["source"] == "rebuilt"
+        assert "transport interpretation" in again.summary_source["detail"]
+
+
+def test_the_served_fingerprints_are_those_the_summary_was_built_from(
+    viewer_module, tmp_path
+):
+    """A document changed after the run loaded does not change the
+    fingerprints served with its summary (so a saved copy never pairs new
+    inputs with an old result); reopening rebuilds."""
+    run_dir = write_l1_transfer_fixture(tmp_path / "snap", request="req-snap")
+    document = run_dir / "ucx-protocols" / "decode" / "decode0.json"
+    document.parent.mkdir(parents=True)
+    document.write_text(json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
+                                    "unavailable": "first"}))  # fmt: skip
+    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    before = run.api_run()["input_fingerprints"]
+    document.write_text(json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
+                                    "unavailable": "second"}))  # fmt: skip
+    assert run.api_run()["input_fingerprints"] == before
+    (run_dir / "summary.json").write_text(json.dumps(
+        {**run.summary, "viewer_input_fingerprints": before}, default=str))
+    again = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    assert again.summary_source["source"] == "rebuilt"
+
+
+def test_a_push_producers_transfers_are_shown_as_write_batches(viewer_module):
+    import tempfile
+
+    base, _ = write_mooncake_fixture(Path(tempfile.mkdtemp()))
+    run = viewer_module.ViewerApp([str(base)]).run(0)
+    keyed = [w for w in run.api_run()["transport"]["workers"] if w["transfer_key"]]
+    assert keyed and all(w["operation"] == "WRITE" for w in keyed)
 
 
 def test_saved_summary_verified_then_used(viewer_module, tmp_path):
@@ -743,6 +912,12 @@ def test_page_click_handlers(viewer_module, l1_run):
     assert report["recordCollapsed"] is True
     assert report["tableRendered"] >= 1
     assert report["noJsError"] is True
+    workers = run.api_run()["transport"]["workers"]
+    assert report["transportRows"] == sum(len(w["entries"]) for w in workers) >= 1
+    assert report["transportNote"].startswith("inputs: ")
+    assert "observations per worker (process scope)" in report["transportObservations"]
+    assert report["configFetchedFirst"] and report["configRefetched"]
+    assert report["secondRunShown"] and report["lateAnswerIgnored"]
     # equal-duration operations select by transport key, drawing the
     # clicked operation's own acceptance instant
     assert report["equalDurationDots"] >= 2
