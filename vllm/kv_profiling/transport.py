@@ -103,23 +103,33 @@ def _engine_config_items(engine_config, environment):
     return items
 
 
-def _ucp_config_tls(items=()):
-    """UCX_TLS as UCX itself gives it in this process: its configuration reader
-    (environment, then its ucx.conf files with their sections, then its
-    default), then ``items`` applied through ucp_config_modify in order, as
-    NIXL applies them (UCX resolves the names, wildcards included); asked
-    through the libucp already loaded. (None, reason) when UCX is not loaded
-    here or cannot be asked."""
+_UCX_VALUES = ("UCX_TLS", "UCX_PROTO_INFO", "UCX_LOG_FILE")
+
+
+def _ucx_config(items=()):
+    """UCX_TLS, UCX_PROTO_INFO and UCX_LOG_FILE as UCX itself gives them in this
+    process: its configuration reader (environment, then its ucx.conf files
+    with their sections, then its default), then ``items`` applied through
+    ucp_config_modify in order, as NIXL applies them (UCX resolves the names,
+    wildcards included), and its global options; asked through the libucp and
+    libucs already loaded. UCX prints a value into a bounded buffer and cuts
+    it silently, so the bound is measured on a scratch configuration (a long
+    UCX_TLS printed back) and a value reaching it is listed in
+    ``"_truncated"``. (None, reason) when UCX is not loaded here or cannot be
+    asked."""
     import ctypes
 
     try:
         with open("/proc/self/maps") as maps:
-            path = next((fields[-1] for fields in (line.split() for line in maps)
-                         if len(fields) >= 6 and "/libucp.so" in fields[-1]),
-                        None)  # fmt: skip
-        if path is None:
+            paths = [fields[-1] for fields in (line.split() for line in maps)
+                     if len(fields) >= 6]  # fmt: skip
+        path = next((p for p in paths if "/libucp.so" in p), None)
+        ucs_path = next((p for p in paths if "/libucs.so" in p), None)
+        if path is None or ucs_path is None:
             return None, "UCX is not loaded in this process"
         ucp = ctypes.CDLL(path, mode=os.RTLD_NOLOAD)
+        ucs = ctypes.CDLL(ucs_path, mode=os.RTLD_NOLOAD)
+        ucs.ucs_global_opts_print.argtypes = [ctypes.c_void_p, ctypes.c_int]
         libc = ctypes.CDLL(None)
         libc.open_memstream.restype = ctypes.c_void_p
         libc.open_memstream.argtypes = [ctypes.POINTER(ctypes.c_void_p),
@@ -133,6 +143,18 @@ def _ucp_config_tls(items=()):
         ucp.ucp_config_release.argtypes = [ctypes.c_void_p]
         ucp.ucp_config_modify.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
                                           ctypes.c_char_p]  # fmt: skip
+
+        def printed(write):
+            buffer, size = ctypes.c_void_p(), ctypes.c_size_t()
+            stream = libc.open_memstream(ctypes.byref(buffer), ctypes.byref(size))
+            if not stream:
+                raise OSError("no memory stream for UCX's configuration")
+            write(stream)
+            libc.fclose(stream)
+            text = ctypes.string_at(buffer, size.value).decode("utf-8", "replace")
+            libc.free(buffer)
+            return text
+
         config = ctypes.c_void_p()
         status = ucp.ucp_config_read(None, None, ctypes.byref(config))
         if status != 0:
@@ -140,56 +162,90 @@ def _ucp_config_tls(items=()):
         try:
             for key, value in items:  # a rejected item is skipped, as NIXL does
                 ucp.ucp_config_modify(config, key.encode(), value.encode())
-            buffer, size = ctypes.c_void_p(), ctypes.c_size_t()
-            stream = libc.open_memstream(ctypes.byref(buffer), ctypes.byref(size))
-            if not stream:
-                return None, "no memory stream for UCX's configuration"
-            ucp.ucp_config_print(config, stream, None, 1)  # UCS_CONFIG_PRINT_CONFIG
-            libc.fclose(stream)
-            text = ctypes.string_at(buffer, size.value).decode("utf-8", "replace")
-            libc.free(buffer)
+            # 1: UCS_CONFIG_PRINT_CONFIG
+            text = printed(lambda stream: ucp.ucp_config_print(config, stream,
+                                                               None, 1))  # fmt: skip
+        finally:
+            ucp.ucp_config_release(config)
+        text += printed(lambda stream: ucs.ucs_global_opts_print(stream, 1))
+        status = ucp.ucp_config_read(None, None, ctypes.byref(config))
+        if status != 0:
+            return None, f"UCX's ucp_config_read failed ({status})"
+        try:
+            ucp.ucp_config_modify(config, b"TLS", b"x" * 4096)
+            scratch = printed(lambda stream: ucp.ucp_config_print(config, stream,
+                                                                  None, 1))  # fmt: skip
         finally:
             ucp.ucp_config_release(config)
     except (OSError, AttributeError, UnicodeError) as error:
         return None, f"UCX's configuration cannot be read: {type(error).__name__}"
+    values = {}
     for line in text.splitlines():
-        if line.startswith("UCX_TLS="):
-            return line[len("UCX_TLS="):], None
-    return None, "UCX's configuration names no UCX_TLS"
+        name, equals, value = line.partition("=")
+        if equals and name in _UCX_VALUES:
+            values.setdefault(name, value)
+    if "UCX_TLS" not in values:
+        return None, "UCX's configuration names no UCX_TLS"
+    bound = next((len(line) - len("UCX_TLS=") for line in scratch.splitlines()
+                  if line.startswith("UCX_TLS=")), 0)  # fmt: skip
+    values["_truncated"] = sorted(name for name, value in values.items()
+                                  if len(value) >= bound)  # fmt: skip
+    values["_bound"] = bound
+    return values, None
 
 
-def ucx_effective_tls(environment, engine_config=None) -> dict[str, Any]:
-    """The UCX_TLS NIXL's UCX context starts with, as UCX itself resolves it:
-    its configuration (environment, ucx.conf files, default), then the
-    backend's engine_config items NIXL applies; unknown, with the reason, when
-    UCX cannot be asked or the engine_config cannot be read (an exception)."""
+def ucx_effective(environment, engine_config=None):
+    """The UCX_TLS NIXL's UCX context starts with, as UCX itself resolves it
+    (its configuration: environment, ucx.conf files, default; then the
+    backend's engine_config items NIXL applies), and UCX's protocol logging
+    (UCX_PROTO_INFO, UCX_LOG_FILE). Each is unknown, with the reason, when UCX
+    cannot be asked or the engine_config cannot be read (an exception)."""
     if environment is not os.environ:  # UCX reads only this process's
-        return {"unknown": "the environment given is not this process's"}
+        unknown = {"unknown": "the environment given is not this process's"}
+        return unknown, unknown
     if isinstance(engine_config, BaseException):
-        return {"unknown": "the UCX backend's engine_config cannot be read: "
-                           f"{type(engine_config).__name__}"}  # fmt: skip
+        unknown = {"unknown": "the UCX backend's engine_config cannot be read: "
+                              f"{type(engine_config).__name__}"}  # fmt: skip
+        return unknown, unknown
     items = _engine_config_items(engine_config, environment)
-    value, reason = _ucp_config_tls(items)
-    if value is None:
-        return {"unknown": reason}
+    values, reason = _ucx_config(items)
+    if values is None:
+        return {"unknown": reason}, {"unknown": reason}
+    truncated = values.get("_truncated") or []
+
+    def cut(name):
+        return {"unknown": f"UCX printed {name} cut at its print bound: the full "
+                           "value is not known"}  # fmt: skip
     if items:
         origin = "UCX's configuration, then NIXL's engine_config"
     elif "UCX_TLS" in environment:
         origin = "environment"
     else:
         origin = "UCX's configuration (its files, else its default)"
-    return {"value": value, "origin": origin}
+    logging = {"proto_info": values.get("UCX_PROTO_INFO"),
+               "log_file": values.get("UCX_LOG_FILE")}  # fmt: skip
+    for name in ("UCX_PROTO_INFO", "UCX_LOG_FILE"):
+        if name in truncated:
+            logging = cut(name)
+    if "UCX_TLS" in truncated:
+        return cut("UCX_TLS"), logging
+    # the bound the value was checked against: it was printed in full
+    return {"value": values["UCX_TLS"], "origin": origin,
+            "print_bound": values.get("_bound")}, logging
 
 
 def ucx(environment, engine_config=None) -> dict[str, Any]:
     """UCX selects among the transports its effective UCX_TLS allows, at
     runtime; that UCX_TLS is UCX's own, not only the environment's (its
     configuration files can set it). When it cannot be known the candidates
-    come from the environment, marked so: no contradiction is claimed."""
-    effective = ucx_effective_tls(environment, engine_config)
+    come from the environment, marked so: no contradiction is claimed. The
+    entry also records UCX's protocol logging, which the summary needs before
+    it trusts UCX's protocol tables to cover the worker."""
+    effective, logging = ucx_effective(environment, engine_config)
     entry = _ucx_entry(effective.get("value") if "value" in effective
                        else environment.get("UCX_TLS"))  # fmt: skip
     entry["effective"] = {key: _bounded(value) for key, value in effective.items()}
+    entry["logging"] = {key: _bounded(value) for key, value in logging.items()}
     return entry
 
 

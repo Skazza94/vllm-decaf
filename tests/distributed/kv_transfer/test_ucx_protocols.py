@@ -12,6 +12,8 @@ The fixtures are tables as UCX 1.22 renders them (``UCX_PROTO_INFO=y`` and
 import itertools
 import json
 
+import pytest
+
 from vllm.kv_profiling import ucx_protocols
 
 
@@ -318,3 +320,37 @@ def test_a_recorder_without_a_context_is_skipped_not_a_join_candidate(tmp_path):
     assert result["recorders_skipped"] == 1
     assert (entry["recorder"]["process_id"], entry["recorder_candidates"]) == (
         "proc-1", 1)  # fmt: skip
+
+
+@pytest.mark.parametrize("config, complete", [
+    ("tcp/data0", True),
+    ("50% on rc/dev0:1 and 50% on rc/dev1:1", True),
+    ("rc/dev0:1 50% on path0 and 50% on path1", True),
+    # a part that names no lane: only TCP would be kept
+    ("50% on tcp/data1 and 50% on opaque", False),
+    ("50% on tcp/a and 40% on tcp/b", False),
+    ("no lane", False),
+])  # fmt: skip
+def test_a_range_says_whether_its_lanes_were_fully_decoded(config, complete):
+    found: list = []
+    ucx_protocols.lanes(config, found)
+    assert found == [complete]
+
+
+def test_the_document_records_its_logs_and_the_stated_coverage(tmp_path):
+    log = tmp_path / "server.log"
+    log.write_text("")
+    document = ucx_protocols.summarize([log], coverage={"from_launch": True})
+    assert document["logs"] == [str(log)]
+    assert document["coverage"] == {"from_launch": True, "after_stop": False}
+
+
+def test_a_parse_error_keeps_the_host_it_was_printed_on():
+    """A malformed table's diagnostic names its host as well as its PID, so a
+    document merging several nodes' logs still scopes the gap."""
+    lines = ["[1.000000] [decode0:82   :0]   +---+",
+             "[1.000000] [decode0:82   :0]   | broken |"]  # fmt: skip
+    result = ucx_protocols.parse_lines(lines)
+    assert result["unparsed"] == 1
+    assert {k: result["unparsed_examples"][0][k] for k in ("host", "pid")} == {
+        "host": "decode0", "pid": 82}  # fmt: skip

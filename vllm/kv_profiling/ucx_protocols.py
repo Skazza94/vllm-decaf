@@ -71,14 +71,17 @@ def _range(text: str) -> tuple[int, int | None]:
     return start, _size(last) if separator else start
 
 
-def lanes(config: str) -> list[dict]:
+def lanes(config: str, complete: list | None = None) -> list[dict]:
     """The lanes a protocol's configuration names, with the share of the bytes
     each carries (percent; 100 for a single lane, None where UCX gives none).
 
     UCX prints ``tcp/eth0``, ``50% on rc/dev0:1 and 50% on rc/dev1:1``, or, for
     lanes of one device on several paths, ``rc/dev0:1 50% on path0 and 50% on
-    path1``. A configuration without a ``transport/device`` lane gives []."""
+    path1``. A configuration without a ``transport/device`` lane gives [].
+    ``complete``, when given, receives whether every part of the configuration
+    decoded into a lane and the shares cover all the bytes (100%)."""
     words = config.split()
+    undecoded = 0
     base = None
     if len(words) > 1 and _RESOURCE.match(words[0]) and "% on " in config:
         base, config = words[0], config[len(words[0]) :].strip()
@@ -86,12 +89,14 @@ def lanes(config: str) -> list[dict]:
     for part in re.split(r", | and ", config):
         match = _SHARE.fullmatch(part.strip())
         if match is None:
+            undecoded += 1
             continue
         lane, share = match.group("lane"), match.group("share")
         if base is not None and re.fullmatch(r"path\d+", lane):
             lane = f"{base}/{lane}"
         resource = _RESOURCE.match(lane)
         if resource is None:
+            undecoded += 1
             continue
         path = resource.group("path")
         found.append(
@@ -104,6 +109,10 @@ def lanes(config: str) -> list[dict]:
         )
     if len(found) == 1 and found[0]["share_percent"] is None:
         found[0]["share_percent"] = 100
+    if complete is not None:
+        shares = [lane["share_percent"] for lane in found]
+        complete.append(bool(found) and not undecoded and None not in shares
+                        and sum(shares) == 100)  # fmt: skip
     return found
 
 
@@ -148,6 +157,8 @@ def parse_table(lines: list[str]) -> dict:
         start, end = _range(cells[0])
         description = cells[1]
         estimated = description.startswith("(?) ")
+        complete: list = []
+        decoded = lanes(cells[2], complete)
         ranges.append(
             {
                 "start": start,
@@ -155,7 +166,8 @@ def parse_table(lines: list[str]) -> dict:
                 "description": description[4:] if estimated else description,
                 "estimated": estimated,
                 "config": cells[2],
-                "lanes": lanes(cells[2]),
+                "lanes": decoded,
+                "lanes_complete": complete[0],
                 "selections": count,
             }
         )
@@ -213,7 +225,7 @@ def parse_lines(lines) -> dict:
         block = blocks[key]
         starts = [i for i in range(len(block) - 3) if _opens_table(block, i)]
         if starts and starts[0] > 0:
-            errors.append({"time_s": float(time_s), "pid": int(pid),
+            errors.append({"time_s": float(time_s), "host": host, "pid": int(pid),
                            "reason": "table lines outside a table frame"})  # fmt: skip
         for index, first in enumerate(starts or [0]):
             last = starts[index + 1] if index + 1 < len(starts) else len(block)
@@ -224,12 +236,12 @@ def parse_lines(lines) -> dict:
                 except TrailingLines as trailing:
                     table = parse_table(segment[: trailing.consumed])
                     errors.append(
-                        {"time_s": float(time_s), "pid": int(pid),
+                        {"time_s": float(time_s), "host": host, "pid": int(pid),
                          "reason": "lines after a table's frame"}
                     )  # fmt: skip
             except (TableError, ValueError, IndexError) as error:
-                errors.append({"time_s": float(time_s), "pid": int(pid),
-                               "reason": str(error)})  # fmt: skip
+                errors.append({"time_s": float(time_s), "host": host,
+                               "pid": int(pid), "reason": str(error)})  # fmt: skip
                 continue
             tables.append(
                 {
@@ -284,7 +296,7 @@ def _recorders(profiles: Path, run_id: str | None) -> tuple[dict, list]:
     return found, skipped
 
 
-def summarize(logs, profiles=None, run_id=None) -> dict:
+def summarize(logs, profiles=None, run_id=None, coverage=None) -> dict:
     """The tables of each log, grouped by the fields UCX prints: process, UCX
     context, locality and endpoint configuration. UCX numbers ``cfg#N`` per
     UCP worker and does not print the worker, so a grouping may hold several
@@ -294,7 +306,10 @@ def summarize(logs, profiles=None, run_id=None) -> dict:
     ``profiles``, each process is joined by PID to the recorder it ran (in
     ``run_id`` when given); a PID that matches more than one recorder stays
     unjoined, with the candidates counted, and malformed metadata entries are
-    skipped and listed."""
+    skipped and listed. ``coverage`` is what the caller states about the logs
+    (``from_launch``: each holds its process's whole output from launch;
+    ``after_stop``: copied after the processes stopped), recorded as given:
+    the parser cannot see it."""
     tables, unparsed, examples = [], 0, []
     for log in logs:
         with open(log, errors="replace") as stream:
@@ -348,6 +363,9 @@ def summarize(logs, profiles=None, run_id=None) -> dict:
         "schema": SCHEMA,
         "source": "UCX_PROTO_INFO",
         "run_id": run_id,
+        "logs": [str(log) for log in logs],
+        "coverage": {"from_launch": bool((coverage or {}).get("from_launch")),
+                     "after_stop": bool((coverage or {}).get("after_stop"))},
         "worker_identity": "unresolved: UCX does not print the UCP worker",
         "endpoint_configurations": list(endpoints.values()),
         "recorders_skipped": len(skipped),
@@ -364,8 +382,16 @@ def main(argv=None) -> int:
     parser.add_argument("--profiles", help="the node's profiler output directory")
     parser.add_argument("--run-id", help="join only recorders of this profiler run")
     parser.add_argument("--output", help="JSON file (default: standard output)")
+    parser.add_argument("--from-launch", action="store_true",
+                        help="state that each log holds its process's whole "
+                        "output from launch")  # fmt: skip
+    parser.add_argument("--after-stop", action="store_true",
+                        help="state that each log was copied after its "
+                        "processes stopped")  # fmt: skip
     args = parser.parse_args(argv)
-    result = summarize(args.logs, args.profiles, args.run_id)
+    result = summarize(args.logs, args.profiles, args.run_id,
+                       {"from_launch": args.from_launch,
+                        "after_stop": args.after_stop})  # fmt: skip
     text = json.dumps(result, indent=2) + "\n"
     if args.output:
         Path(args.output).write_text(text)

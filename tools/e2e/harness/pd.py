@@ -5055,7 +5055,9 @@ def ucx_protocols(run: Run, container: dict[str, str], output: Path, profile_id:
             target = output / "ucx-protocols" / role / f"{node}.json"
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
-                result = parser.summarize([log], output / "profiles" / role / node, profile_id)
+                # the server's stdout and stderr, redirected at its launch
+                result = parser.summarize([log], output / "profiles" / role / node, profile_id,
+                                          {"from_launch": True, "after_stop": copied})
                 if not result["tables"]:
                     result["unavailable"] = "no UCX_PROTO_INFO table in the server log"
             except Exception as error:  # this node only; never the run's other nodes

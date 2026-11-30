@@ -2181,20 +2181,25 @@ def test_the_effective_ucx_tls_and_its_unknown_case(monkeypatch):
     from vllm.kv_profiling import transport
 
     monkeypatch.delenv("UCX_TLS", raising=False)
-    monkeypatch.setattr(transport, "_ucp_config_tls",
-                        lambda items=(): ("rc,self", None))  # fmt: skip
+    printed = {"UCX_TLS": "rc,self", "UCX_PROTO_INFO": "y", "UCX_LOG_FILE": "stderr",
+               "_bound": 126}  # fmt: skip
+    monkeypatch.setattr(transport, "_ucx_config",
+                        lambda items=(): (printed, None))  # fmt: skip
     (entry,) = transport.derive(["UCX"], "nixl")
     assert entry["candidates"] == ["rdma"]
+    # the bound the value was checked against: it was printed in full
     assert entry["effective"] == {
-        "value": "rc,self",
+        "value": "rc,self", "print_bound": 126,
         "origin": "UCX's configuration (its files, else its default)"}  # fmt: skip
+    # UCX's protocol logging, recorded for the summary's coverage check
+    assert entry["logging"] == {"proto_info": "y", "log_file": "stderr"}
     applied = []
 
-    def ucp_config_tls(items=()):
+    def ucx_config(items=()):
         applied.append(list(items))
-        return "tcp", None
+        return {"UCX_TLS": "tcp"}, None
 
-    monkeypatch.setattr(transport, "_ucp_config_tls", ucp_config_tls)
+    monkeypatch.setattr(transport, "_ucx_config", ucx_config)
     monkeypatch.setenv("UCX_TLS", "rc")
     engine = {"ucx_engine_config": "RCACHE_ENABLE=n,TLS=tcp,self,TL?=x"}
     (entry,) = transport.derive(["UCX"], "nixl", extra=engine)
@@ -2208,14 +2213,32 @@ def test_the_effective_ucx_tls_and_its_unknown_case(monkeypatch):
     unreadable = {"ucx_engine_config": RuntimeError("x")}
     (entry,) = transport.derive(["UCX"], "nixl", extra=unreadable)
     assert (entry["candidates"], "unknown" in entry["effective"]) == (["rdma"], True)
+    assert "unknown" in entry["logging"]
     (entry,) = transport.derive(["UCX"], "nixl", {"UCX_TLS": "tcp,self"})
     assert entry["candidates"] == ["tcp"]
     assert entry["effective"] == {
         "unknown": "the environment given is not this process's"}  # fmt: skip
     monkeypatch.delenv("UCX_TLS")
     missing = (None, "UCX is not loaded in this process")
-    monkeypatch.setattr(transport, "_ucp_config_tls",
+    monkeypatch.setattr(transport, "_ucx_config",
                         lambda items=(): missing)  # fmt: skip
     (entry,) = transport.derive(["UCX"], "nixl")
     assert entry["candidates"] is None
     assert entry["effective"] == {"unknown": "UCX is not loaded in this process"}
+
+
+def test_a_value_at_ucxs_print_bound_is_unknown(monkeypatch):
+    """UCX cuts a printed value at its print bound without saying so: a
+    UCX_TLS (or a logging value) reaching it is not known in full."""
+    from vllm.kv_profiling import transport
+
+    monkeypatch.delenv("UCX_TLS", raising=False)
+    printed = {"UCX_TLS": "tcp," * 31 + "tc", "UCX_PROTO_INFO": "y",
+               "UCX_LOG_FILE": "stderr", "_truncated": ["UCX_TLS"]}  # fmt: skip
+    monkeypatch.setattr(transport, "_ucx_config", lambda items=(): (printed, None))
+    (entry,) = transport.derive(["UCX"], "nixl")
+    assert "print bound" in entry["effective"]["unknown"]
+    assert entry["logging"] == {"proto_info": "y", "log_file": "stderr"}
+    printed = {**printed, "_truncated": ["UCX_LOG_FILE"]}
+    (entry,) = transport.derive(["UCX"], "nixl")
+    assert "value" in entry["effective"] and "unknown" in entry["logging"]

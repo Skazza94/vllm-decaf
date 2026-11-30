@@ -2301,10 +2301,10 @@ def test_the_ucx_engine_config_reaches_only_the_derivation(
     from vllm.kv_profiling import transport
 
     monkeypatch.delenv("UCX_TLS", raising=False)
-    def ucp_config_tls(items=()):
-        return dict(items).get("TLS", "all"), None
+    def ucx_config(items=()):
+        return {"UCX_TLS": dict(items).get("TLS", "all")}, None
 
-    monkeypatch.setattr(transport, "_ucp_config_tls", ucp_config_tls)
+    monkeypatch.setattr(transport, "_ucx_config", ucx_config)
     extra = {**_profiler_extra(tmp_path), "backends": ["UCX"]}
     p = attach_nixl(_kv_config(extra), "worker", engine_id="e", rank=0,
                     context={"backends": ["UCX"]},
@@ -2315,3 +2315,15 @@ def test_the_ucx_engine_config_reaches_only_the_derivation(
     assert effective in entry["effective"]
     if effective == "value":
         assert entry["candidates"] == ["tcp"]
+
+
+def test_a_ucx_tls_longer_than_ucx_prints_is_unknown(tmp_path):
+    """A valid UCX_TLS longer than UCX prints (its last entry, sysv, cut off):
+    the effective value is unknown, never the printed prefix."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("UCX_")}
+    env.update(HOME=str(tmp_path), UCX_TLS=",".join(["tcp"] * 34) + ",sysv")
+    out = subprocess.run([sys.executable, "-c", _UCX_DERIVE], cwd=tmp_path, env=env,
+                         capture_output=True, text=True, timeout=120)  # fmt: skip
+    assert out.returncode == 0, out.stderr[-2000:]
+    entry = json.loads(out.stdout.strip().splitlines()[-1])
+    assert "print bound" in entry["effective"]["unknown"]

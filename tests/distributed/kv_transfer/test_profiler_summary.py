@@ -1576,13 +1576,15 @@ def write_batch(
     ok=True,
     complete=True,
     no_write=False,
+    peer="consumer:1",
 ):
-    """One Mooncake write batch of members ``{request: (bytes, descriptors)}``."""
+    """One Mooncake write batch of members ``{request: (bytes, descriptors)}``
+    (a NIXL READ from ``peer``, an engine, rank 0, the same way)."""
     record(
         *fields(
             EventKind.TRANSFER_BIND,
             handle=handle,
-            peer="consumer:1",
+            peer=peer,
             aux0=declared if declared is not None else len(shares),
             subject=0,
         )
@@ -2300,7 +2302,8 @@ def ucx_evidence(recorders, tmp_path, operations, *, locality="inter-node",
     documents (written as given)."""
     context = {"role": "worker", "kv_role": kv_role, "engine_id": "engine-d",
                "backend": ["UCX"], "transport": [entry], "rank": 0,
-               "tp_rank": 0, "dp_rank": 0, "nixl_agent": AGENT}  # fmt: skip
+               "tp_rank": 0, "dp_rank": 0, "nixl_agent": AGENT,
+               "connector": "nixl"}  # fmt: skip
     recorder = recorders(context=context)
     assert recorder.wait_ready()
     if transfer:
@@ -2559,7 +2562,7 @@ def fi_evidence(recorders, tmp_path, records, *, kv_roles=("kv_consumer",),
         context = {"role": "worker", "kv_role": kv_role, "engine_id": f"e-{index}",
                    "backend": ["LIBFABRIC"], "transport": [entry or fi_entry()],
                    "rank": 0, "tp_rank": 0, "dp_rank": 0,
-                   "nixl_agent": f"agent-{index}"}  # fmt: skip
+                   "nixl_agent": f"agent-{index}", "connector": "nixl"}  # fmt: skip
         recorder = recorders(run_id=run_id, context=context)
         assert recorder.wait_ready()
         if transfer:
@@ -2585,7 +2588,8 @@ def test_a_libfabric_workers_opened_provider_confirms_its_transport(
     recorders, tmp_path
 ):
     """Producer and consumer alike: libfabric opened tcp on every rail of the
-    worker's main thread, the manager chose tcp; transfers stay as declared."""
+    worker's main thread, the manager chose tcp; only the consumer's READs
+    become process-proven, the producer's records keep the declared key."""
     summary, entries = fi_evidence(
         recorders, tmp_path, [fi_record("agent-0"), fi_record("agent-1")],
         kv_roles=("kv_producer", "kv_consumer"), transfer=True)  # fmt: skip
@@ -2593,7 +2597,8 @@ def test_a_libfabric_workers_opened_provider_confirms_its_transport(
     assert all(e["provider"] == "tcp" and e["opened_providers"] == ["tcp"]
                and e["effective_filter"] == "tcp" for e in entries)  # fmt: skip
     assert {r["basis"] for r in summary["transport_observed"]} == {"libfabric_open_log"}
-    assert list(summary["aggregates"]["transfers"]) == ["LIBFABRIC/unknown"]
+    assert sorted(summary["aggregates"]["transfers"]) == [
+        "LIBFABRIC/tcp (process-proven)", "LIBFABRIC/unknown"]  # fmt: skip
     assert not [p for p in kinds_of(summary) if "provider" in p or "outside" in p]
 
 
@@ -2991,3 +2996,335 @@ def test_a_ucx_contradiction_needs_the_effective_ucx_tls(
                                      entry=entry)  # fmt: skip
     assert resolved["observed"] == ["rdma"]
     assert ("transport_outside_configuration" in kinds_of(summary)) is alert
+
+
+# ------------------------------------------------- process-proven READ keys
+_PRINTING = {"proto_info": "y", "log_file": "stderr"}
+_COVERED = {"logs": ["decode.log"], "recorders_skipped": 0, "unparsed": 0,
+            "unparsed_examples": [],
+            "coverage": {"from_launch": True, "after_stop": True}}  # fmt: skip
+
+
+def proven_range(*lanes, description="software emulation", complete=True,
+                 start=0, end=None):  # fmt: skip
+    return {**ucx_range(*lanes, start=start, end=end), "description": description,
+            "lanes_complete": complete}  # fmt: skip
+
+
+def ucx_entry(value="tcp,self", logging=_PRINTING):
+    candidates = sorted({"tcp": "tcp", "rc": "rdma"}[t] for t in value.split(",")
+                        if t in ("tcp", "rc"))  # fmt: skip
+    return {"backend": "UCX", "candidates": candidates or None,
+            "reason": "UCX selects at runtime",
+            "source": {"name": "UCX_TLS", "value": value},
+            "effective": {"value": value, "origin": "environment",
+                          "print_bound": 126},
+            "logging": dict(logging)}  # fmt: skip
+
+
+def ucx_read_pair(recorders, tmp_path, ranges, *, consumer=None,
+                  producer="tcp,self", produced=True, kv_role="kv_consumer",
+                  change=None, extra=None, agent="agent-p",
+                  producer_effective=None):  # fmt: skip
+    """A UCX consumer (NIXL agent ``AGENT``) that handshook with producer
+    engine ``engine-p`` rank 0 (agent ``agent-p``) and READ one block from it,
+    the producer's recorder (its effective UCX_TLS ``producer``; left out when
+    not ``produced``), and a covered ucx_protocols document whose consumer GET
+    table holds ``ranges``, updated by ``change(document, consumer_meta)``;
+    ``extra(document)`` gives more documents."""
+    run_id = str(uuid4())
+    outputs, metas = [], {}
+    roles = [("consumer", kv_role)] + ([("producer", "kv_producer")] if produced
+                                      else [])  # fmt: skip
+    for name, role in roles:
+        context = {"role": "worker", "kv_role": role, "connector": "nixl",
+                   "engine_id": "engine-d" if name == "consumer" else "engine-p",
+                   "backend": ["UCX"], "rank": 0, "tp_rank": 0, "dp_rank": 0,
+                   "nixl_agent": AGENT if name == "consumer" else "agent-p",
+                   "transport": [consumer or ucx_entry() if name == "consumer"
+                                 else {**ucx_entry(producer), **(
+                                     {"effective": producer_effective}
+                                     if producer_effective else {})}]}  # fmt: skip
+        recorder = recorders(run_id=run_id, context=context)
+        assert recorder.wait_ready()
+        if name == "consumer":
+            recorder.record(*fields(EventKind.HANDSHAKE_BEGIN, peer="engine-p"))
+            recorder.record(*fields(EventKind.HANDSHAKE_END, peer="engine-p",
+                                    subject=0, handoff=agent))  # fmt: skip
+            write_batch(recorder.record, 0x10, {"r-1": (4096, 1)}, peer="engine-p")
+        recorder.close()
+        adapter_summary(recorder)
+        outputs.append(recorder.output_dir)
+        metas[name] = json.loads((recorder.output_dir / "events.jsonl")
+                                 .read_text().splitlines()[0])  # fmt: skip
+    meta = metas["consumer"]
+    written = {
+        "schema": 1, "source": "UCX_PROTO_INFO", "run_id": run_id, **_COVERED,
+        "endpoint_configurations": [{
+            "host": "decode0", "pid": meta["pid"],
+            "recorder": {"run_id": run_id, "process_id": meta["process_id"],
+                         "role": "worker", "rank": 0, "engine_id": "engine-d"},
+            "recorder_candidates": 1, "context": AGENT[:31], "ep_config": 1,
+            "locality": "inter-node", "worker_collision_detected": True,
+            "operations": [ucx_operation(*ranges)],
+        }],
+    }  # fmt: skip
+    if change:
+        change(written, meta)
+    paths = []
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    for index, item in enumerate([written, *(extra(written) if extra else [])]):
+        path = tmp_path / f"ucx{index}.json"
+        path.write_text(json.dumps(item))
+        paths.append(str(path))
+    summary = summarize(outputs, ucx_protocols=paths)
+    entry = summary["sources"][0]["transport"][0]
+    return summary, entry, metas
+
+
+def _read_keys(summary):
+    return sorted(summary["aggregates"]["transfers"])
+
+
+@pytest.mark.parametrize("agent", ["agent-p", b"agent-p"])  # NIXL hands bytes
+def test_an_emulated_tcp_get_is_proven_by_the_tables_and_its_producer(
+    recorders, tmp_path, agent
+):
+    """Software-emulated GETs on TCP, and the one producer read from allows
+    only TCP between processes: the READ is keyed process-proven, the
+    handshake keeps the declared key, and the READ counts once."""
+    summary, entry, metas = ucx_read_pair(recorders, tmp_path, [proven_range("tcp")],
+                                          agent=agent)  # fmt: skip
+    assert _read_keys(summary) == ["UCX/tcp (process-proven)"], entry.get(
+        "read_proof_missing")
+    proof = entry["read_proof"]
+    assert proof["kind"] == "tcp" and proof["tables"] == 1
+    assert proof["producers"] == [metas["producer"]["process_id"]]
+    assert proof["basis"] == ["ucx_protocol_tables", "producers' effective UCX_TLS"]
+    assert sorted(summary["aggregates"]["handshakes"]) == ["UCX/unknown"]
+    (bucket,) = summary["aggregates"]["transfers"].values()
+    assert bucket["count"] == len(summary["transfers"]) == 1
+
+
+def test_an_rma_read_is_proven_by_the_readers_own_lane(recorders, tmp_path):
+    """A zero-copy or copy-out GET reads on the consumer's lane: its producer's
+    configuration does not matter (here it allows every transport)."""
+    ranges = [proven_range("rc_mlx5", description="copy-out", end=8176),
+              proven_range("rc_mlx5", description="zero-copy", start=8177)]  # fmt: skip
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path, ranges,
+                                      consumer=ucx_entry("rc,self"),
+                                      producer="all")  # fmt: skip
+    assert _read_keys(summary) == ["UCX/rdma (process-proven)"]
+    assert entry["read_proof"]["basis"] == ["ucx_protocol_tables"]
+
+
+@pytest.mark.parametrize("ranges, options, reason", [
+    # a partly decoded lane list ("50% on tcp/data1 and 50% on opaque")
+    ([proven_range("tcp", complete=False)], {}, "not fully decoded"),
+    ([proven_range("tcp", "rc_mlx5")], {"consumer": ucx_entry("tcp,rc,self")},
+     "not exactly one network lane kind"),
+    ([proven_range("tcp", "sysv")], {}, "not exactly one network lane kind"),
+    ([proven_range("tcp", description="rendezvous")], {}, "unclassified"),
+    ([proven_range("tcp")], {"consumer": ucx_entry(logging={
+        "proto_info": "used", "log_file": "stderr"})}, "UCX_PROTO_INFO=used"),
+    ([proven_range("tcp")], {"consumer": ucx_entry(logging={
+        "proto_info": "*get*", "log_file": "stderr"})}, "does not print every"),
+    ([proven_range("tcp")], {"consumer": ucx_entry(logging={
+        "proto_info": "y", "log_file": ""})}, "not stderr"),
+    ([proven_range("tcp")], {"consumer": {**ucx_entry(), "logging": {
+        "unknown": "UCX is not loaded in this process"}}}, "logging is unknown"),
+    # the producer could answer on shared memory
+    ([proven_range("tcp")], {"producer": "tcp,sm,self"}, "does not allow only"),
+    ([proven_range("tcp")], {"producer": "all"}, "does not allow only"),
+    ([proven_range("tcp")], {"produced": False}, "not one input worker"),
+    # a known configuration that excludes what the tables show
+    ([proven_range("tcp")], {"consumer": ucx_entry("rc,self")}, "contradicts"),
+    # a lane accounts only for its range's sizes: a cut table, a gap, an overlap
+    ([proven_range("tcp", end=31)], {}, "do not cover every GET size"),
+    ([proven_range("tcp", end=31), proven_range("tcp", start=64)], {},
+     "do not cover every GET size"),
+    ([proven_range("tcp", end=64), proven_range("tcp", start=32)], {},
+     "do not cover every GET size"),
+    # the producer's UCX_TLS printed cut at UCX's print bound
+    ([proven_range("tcp")], {"producer_effective": {"unknown": "UCX printed "
+     "UCX_TLS cut at its print bound: the full value is not known"}},
+     "not known to be complete"),
+    # a producer recorded before the bound was checked: a 126-character prefix
+    # of a list whose cut tail enabled sysv
+    ([proven_range("tcp")], {"producer_effective": {
+        "value": ",".join(["tcp"] * 32)[:126], "origin": "environment"}},
+     "not known to be complete"),
+    ([proven_range("tcp")], {"producer_effective": {
+        "value": ",".join(["tcp"] * 32)[:126], "origin": "environment",
+        "print_bound": 126}}, "not known to be complete"),
+])  # fmt: skip
+def test_inconclusive_ucx_evidence_keeps_the_read_key(
+    recorders, tmp_path, ranges, options, reason
+):
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path, ranges, **options)
+    assert _read_keys(summary) == ["UCX/unknown"]
+    assert "read_proof" not in entry and reason in entry["read_proof_missing"]
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"coverage": {"from_launch": True, "after_stop": False}}, "through the stop"),
+    ({"coverage": {"from_launch": False, "after_stop": True}}, "through the stop"),
+    ({"logs": ["a.log", "b.log"]}, "merges 2 logs"),
+    ({"recorders_skipped": 1}, "skipped recorders"),
+    # more unparsed tables than examples: one could be this worker's
+    ({"unparsed": 33}, "unparsed tables"),
+])  # fmt: skip
+def test_a_document_that_may_miss_the_workers_tables_keeps_the_read_key(
+    recorders, tmp_path, change, reason
+):
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "a", [proven_range("tcp")])
+    assert _read_keys(summary) == ["UCX/tcp (process-proven)"]
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "b", [proven_range("tcp")],
+                                      change=lambda d, _: d.update(change))  # fmt: skip
+    assert _read_keys(summary) == ["UCX/unknown"]
+    assert reason in entry["read_proof_missing"]
+
+
+def test_gaps_confined_to_other_workers_do_not_block_the_proof(recorders, tmp_path):
+    """An unparsed table of another PID, and another node's partial document,
+    cannot be this worker's: the proof holds. A document of no known node,
+    unavailable, could be: the key stays."""
+    def other_pid(document, meta):
+        document.update(unparsed=1, unparsed_examples=[
+            {"host": "decode0", "pid": meta["pid"] + 1, "reason": "x"}])  # fmt: skip
+
+    def other_node(document):
+        endpoint = {**document["endpoint_configurations"][0], "host": "prefill0",
+                    "recorder": None, "recorder_candidates": 0, "pid": 1}  # fmt: skip
+        return [{**document, "endpoint_configurations": [endpoint],
+                 "recorders_skipped": 3, "unparsed_examples": [
+                     {"host": "prefill0", "pid": 1, "reason": "x"}]}]  # fmt: skip
+
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "b", [proven_range("tcp")],
+                                      change=other_pid, extra=other_node)  # fmt: skip
+    assert _read_keys(summary) == ["UCX/tcp (process-proven)"], entry.get(
+        "read_proof_missing")
+    def same_host_gap(document):
+        # a supplemental document of the worker's node and PID, contributing no
+        # attributed table, with one GET table left unparsed
+        pid = document["endpoint_configurations"][0]["pid"]
+        return [{**document, "endpoint_configurations": [{
+            **document["endpoint_configurations"][0], "pid": pid + 1,
+            "recorder": None, "recorder_candidates": 0}], "unparsed": 1,
+            "unparsed_examples": [{"pid": pid, "reason": "not closed"}]}]  # fmt: skip
+
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "d", [proven_range("tcp")],
+                                      extra=same_host_gap)  # fmt: skip
+    assert "unparsed tables" in entry["read_proof_missing"]
+
+    def combined(host):
+        # one document of two logs: another node's parsed table, and this
+        # worker's PID's GET left unparsed on ``host`` (None: not printed)
+        def extra(document):
+            pid = document["endpoint_configurations"][0]["pid"]
+            endpoint = {**document["endpoint_configurations"][0],
+                        "host": "prefill0", "pid": pid + 7, "recorder": None,
+                        "recorder_candidates": 0}  # fmt: skip
+            return [{**document, "endpoint_configurations": [endpoint],
+                     "logs": ["prefill.log", "decode.log"], "unparsed": 1,
+                     "unparsed_examples": [{"host": host, "pid": pid,
+                                            "reason": "not closed"}]}]  # fmt: skip
+        return extra
+
+    for host in ("decode0", None):
+        summary, entry, _ = ucx_read_pair(recorders, tmp_path / f"g{host}",
+                                          [proven_range("tcp")],
+                                          extra=combined(host))  # fmt: skip
+        assert "unparsed tables" in entry["read_proof_missing"], host
+    # the same PID's error on another node leaves the proof
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "h", [proven_range("tcp")],
+                                      extra=combined("prefill0"))  # fmt: skip
+    assert _read_keys(summary) == ["UCX/tcp (process-proven)"], entry.get(
+        "read_proof_missing")
+
+    def unjoined(host):
+        def extra(document):
+            endpoint = {**document["endpoint_configurations"][0], "host": host,
+                        "recorder": None, "recorder_candidates": 0}  # fmt: skip
+            return [{**document, "endpoint_configurations": [endpoint]}]
+        return extra
+
+    # an unjoined table of the same numeric PID on another node is not this
+    # worker's; on its own node it could be
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "e", [proven_range("tcp")],
+                                      extra=unjoined("prefill0"))  # fmt: skip
+    assert _read_keys(summary) == ["UCX/tcp (process-proven)"], entry.get(
+        "read_proof_missing")
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "f", [proven_range("tcp")],
+                                      extra=unjoined("decode0"))  # fmt: skip
+    assert "joined to no single recorder" in entry["read_proof_missing"]
+    unavailable = {"schema": 1, "source": "UCX_PROTO_INFO", "unavailable": "x"}
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "c", [proven_range("tcp")],
+                                      extra=lambda d: [unavailable])  # fmt: skip
+    assert "unavailable" in entry["read_proof_missing"]
+
+
+def test_a_producer_only_worker_and_absent_evidence_are_left_as_declared(
+    recorders, tmp_path
+):
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path, [proven_range("tcp")],
+                                      kv_role="kv_producer")  # fmt: skip
+    assert "read_proof" not in entry and "read_proof_missing" not in entry
+
+
+def test_libfabric_rails_opened_by_one_provider_prove_the_read_key(
+    recorders, tmp_path
+):
+    """Every declared rail opened once on its fabric by the manager's core
+    provider: the consumer's READs are process-proven; the producer, which
+    posts none, keeps its key."""
+    summary, entries = fi_evidence(
+        recorders, tmp_path, [fi_record("agent-0", opened=("tcp", "tcp")),
+                              fi_record("agent-1")],
+        kv_roles=("kv_consumer", "kv_producer"), transfer=True)  # fmt: skip
+    assert entries[0]["read_proof"] == {
+        "kind": "tcp", "basis": ["libfabric_open_log"],
+        "documents": [entries[0]["read_proof"]["documents"][0]], "rails": 2,
+        "provider": "tcp"}  # fmt: skip
+    assert "read_proof" not in entries[1]
+    assert sorted(summary["aggregates"]["transfers"]) == [
+        "LIBFABRIC/tcp (process-proven)", "LIBFABRIC/unknown"]  # fmt: skip
+    assert sorted(summary["aggregates"]["handshakes"]) in ([], ["LIBFABRIC/unknown"])
+
+
+@pytest.mark.parametrize("record, document, reason", [
+    # two declared rails, one opening logged
+    (dict(opened=("tcp",), rails=2), {}, "opening(s) for 2 declared rail(s)"),
+    # libfabric opened tcp against an exclusion-only filter
+    (dict(effective="^tcp"), {}, "contradicts it: provider_outside_filter"),
+    (dict(manager="verbs"), {}, "contradicts it: libfabric_provider_disagreement"),
+    (dict(), {"unparsed": 1}, "not paired or failed"),
+])  # fmt: skip
+def test_inconclusive_libfabric_evidence_keeps_the_read_key(
+    recorders, tmp_path, record, document, reason
+):
+    written = {**fi_document([fi_record("agent-0", **record)]), **document}
+    summary, (entry,) = fi_evidence(recorders, tmp_path, [], documents=[written],
+                                    transfer=True)  # fmt: skip
+    assert sorted(summary["aggregates"]["transfers"]) == ["LIBFABRIC/unknown"]
+    assert reason in entry["read_proof_missing"]
+
+
+@pytest.mark.parametrize("partial_first", [False, True])
+def test_libfabric_evidence_is_combined_whatever_the_input_order(
+    recorders, tmp_path, partial_first
+):
+    """A clean document and a copy of its records with two unpaired sequences
+    of the same threads: in either order, the gaps could be the worker's."""
+    clean = fi_document([fi_record("agent-0", tid=os.getpid())])
+    cut = "the log ends before the agent's self-connection"
+    partial = {**fi_document([fi_record("agent-0", tid=os.getpid())]),
+               "unparsed": 2, "unparsed_examples": [
+                   {"log": "x.log", "tid": os.getpid(), "line": None, "reason": cut},
+                   {"log": "x.log", "tid": os.getpid() + 1, "line": None,
+                    "reason": cut}]}  # fmt: skip
+    documents = [partial, clean] if partial_first else [clean, partial]
+    summary, (entry,) = fi_evidence(recorders, tmp_path, [], documents=documents,
+                                    transfer=True)  # fmt: skip
+    assert sorted(summary["aggregates"]["transfers"]) == ["LIBFABRIC/unknown"]
+    assert "could be this worker's" in entry["read_proof_missing"]

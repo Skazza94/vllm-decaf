@@ -300,8 +300,12 @@ rejected. The summary reports, per process
 and per transfer, the handshake, prepared-to-posted and posted-to-completed
 durations (with transfer throughput and NIXL's own integer microseconds),
 per-request handoffs, releases and failures, and per-backend/per-transport
-percentiles, keyed by each process's declared transport (see "Transport
-derivation"); TCP and RDMA are always separate keys. A request completes only
+percentiles. Handshakes are keyed by each process's declared transport, and
+READs by the same key unless the process's own evidence proves one transport
+for every path they take (`<backend>/<kind> (process-proven)`, see
+"Process-proven READ keys"). A derived process without that proof is
+`<backend>/unknown`, so TCP and RDMA are separate keys only when configured
+(older captures) or process-proven. A request completes only
 when every one of its transfers completed and no required failure was
 recorded: receive-finished and senders-done are terminal notifications,
 recorded with their times but never establishing success, and only an
@@ -605,8 +609,16 @@ other processes' output or lost when a process exits.
 
 ```console
 .venv/bin/python -m vllm.kv_profiling.ucx_protocols server.log \
-  [--profiles /profiles] [--run-id RUN] [--output ucx.json]
+  [--profiles /profiles] [--run-id RUN] [--output ucx.json] \
+  [--from-launch] [--after-stop]
 ```
+
+`--from-launch` and `--after-stop` state what the parser cannot see: that each
+log holds its process's whole output from launch, and that it was copied after
+the processes stopped. The document records them as `coverage`, with the
+parsed `logs`. The e2e harness states both for a server log redirected at
+launch and copied after the orderly stop (`after_stop` false when only the
+earlier copy could be read).
 
 The viewer shows a run's tables when their output is saved under the run directory's
 `ucx-protocols/` (the e2e harness writes `ucx-protocols/<role>/<node>.json`).
@@ -624,7 +636,9 @@ with two localities, or one operation selected twice); its absence does not
 mean one worker.
 Each range has its `start` and `end` in bytes (`null` for unbounded), the
 protocol `description` (`estimated` when UCX marks it `(?)`), the raw `config`,
-and the parsed `lanes` (`transport`, `device`, `path`, `share_percent`).
+and the parsed `lanes` (`transport`, `device`, `path`, `share_percent`), with
+`lanes_complete` false when a part of the configuration names no lane or the
+shares do not cover all the bytes (`50% on tcp/eth0 and 50% on opaque`).
 `--profiles` joins each PID to the recorder that process ran (role, rank,
 engine), restricted to one profiler run with `--run-id`. A PID that matches
 more than one recorder (a PID reused across runs) stays unjoined, with
@@ -674,7 +688,8 @@ opening.
 
 The summary keys transfers and handshakes by the declared entries, never by
 counters: a worker's counters show what it moved over each transport, not which
-path a given transfer took, so derived processes are keyed `<backend>/unknown`.
+path a given transfer took, so derived processes are keyed `<backend>/unknown`
+(a consumer's READs excepted when proven, see "Process-proven READ keys").
 What a TENT worker moved is reported apart, from its own byte counters as the L2
 collector recorded them (give the collector's captures to the summary with the
 recorders'):
@@ -752,8 +767,8 @@ per-range selection counts) and each node's log was parsed with
   so a network kind is known only when every range includes it. An
   unclassified-only selection says its transport is unclassified.
 - **Scope.** The worker process: UCX numbers endpoint configurations per UCP
-  worker without naming it, and a table names no peer or transfer, so
-  transfers stay keyed as declared. `transport_observed` lists each table with
+  worker without naming it, and a table names no peer or transfer, so a table
+  alone keys no transfer (see "Process-proven READ keys"). `transport_observed` lists each table with
   its locality, endpoint configuration, ranges, lanes and kinds (or why it is
   unresolved); the entry gets `observed` and `observation` as above (and
   `unclassified_lanes` when any), a producer (which issues no read) none.
@@ -810,10 +825,79 @@ the documents to the summary with `--libfabric-providers`:
   own matching (case-insensitive names; a `^` list excludes what it names,
   another list keeps only what it names); a list with a layered or utility name
   is not decided. Producers and consumers both create rails, so both report;
-  transfers stay keyed as declared.
+  only a consumer's READs can become process-proven (below).
 - **Inputs.** Identical documents fold into one; unpaired or failed sequences
   are reported as partial coverage and an `unavailable` record as a coverage
   gap.
+
+### Process-proven READ keys
+
+A NIXL pull worker in the consumer role (or both roles), with one derived UCX
+or LIBFABRIC backend, has its READs keyed `<backend>/<kind> (process-proven)`
+when its own evidence, given to the summary, proves one network kind for every
+path a READ can take. The entry then records `read_proof` (kind, basis,
+documents, and what was checked). When that backend's evidence was given but
+proves nothing, the entry records `read_proof_missing` with the reason, and the
+key stays. Its handshakes keep the declared key: a handshake includes NIXL's
+ZeroMQ/TCP metadata exchange and remote-agent setup, not only the KV
+transport. Producer-only workers, several backends, TENT and the classic
+Mooncake engine keep their keys: byte counters are process totals, and TENT
+can choose among its enabled transports per transfer. Any
+`transport_outside_configuration`, `provider_outside_filter` or
+`libfabric_provider_disagreement` for the worker leaves the key unchanged.
+
+- **UCX.** Every `ucp_get*` table attributed to the worker (as above,
+  `intra-node` included, `self` excluded) must show, in every applicable range,
+  fully decoded lanes (`lanes_complete`) of exactly one network kind, the same
+  for all ranges, and no local or unclassified lane. Its ranges must cover
+  every message size from 0 to unbounded, without gap or overlap: a lane
+  accounts only for its range's sizes. With `UCX_PROTO_INFO` UCX
+  prints a configuration's table when it first selects a GET protocol, before
+  the read runs, so the tables are the configurations the worker's reads used.
+  Coverage must hold too:
+    - the worker recorded UCX's own `UCX_PROTO_INFO` as printing every selection
+      (`y`; `used`, printed only as each UCP worker is destroyed, and a filter
+      pattern are inconclusive) and `UCX_LOG_FILE=stderr` (unbuffered, never
+      rotated). The worker reads both from UCX at attach, with `UCX_TLS`, as
+      `logging`. UCX prints a value into a bounded buffer and cuts it
+      silently; the worker measures that bound in-process, records a value
+      reaching it as unknown, and records the bound (`print_bound`) with a
+      value printed in full;
+    - every document holding its tables parsed one log, stated `from_launch` and
+      `after_stop`, skipped no recorder, and left no unparsed table of its PID
+      (more unparsed tables than listed examples counts as one);
+    - no other input could cover the worker. A document is another node's
+      only when every host it names, its tables' and its parse errors' (the
+      parser keeps each error's host), is known and none is the worker's, and
+      it lists every error. Every other document counts, whether or not it
+      holds one of the worker's tables: unavailable, skipping recorders, an
+      unparsed table of its PID (or of no PID) on its host (or an unknown
+      one), or a table of its PID on its host joined to no single recorder,
+      each leaves the key unchanged. A gap confined to another node's or
+      another PID's tables does not.
+
+  The protocol decides whose lane carries the bytes (UCX 1.22):
+    - `zero-copy` and `copy-out` are RMA reads on the worker's own lane;
+    - `software emulation` sends a request on that lane, and the responder sends
+      the bytes back on its own endpoint. Then every peer the worker read from
+      must match, through the NIXL agent its completed handshake names, exactly
+      one input worker of that engine and rank, whose effective `UCX_TLS` is
+      known complete (recorded with a `print_bound` it stays under, so a
+      producer recorded before the bound was checked never counts) and allows
+      only that kind between processes (`self` aside: no shared memory, no
+      `all`, no exclusion).
+    - Any other protocol is inconclusive.
+- **LIBFABRIC.** One rail record of the worker's agent on its main thread,
+  libfabric's logging on, a positive rail count, every declared rail's fabric
+  opened exactly once, and every opening a classified core provider agreeing
+  with the rail manager. No input may leave a rail sequence of the worker's
+  thread (or of no thread) unpaired or failed, whatever the input order; more
+  failed sequences than listed examples count as such. NIXL posts every
+  transfer on the agent's rails, and an endpoint is bound to the provider it
+  opened with.
+
+These hold only for complete logs: a table or record lost without a parse or
+coverage marker would go unseen.
 
 Each summary source lists its entries under `transport`. A capture from before
 the derivation carries a manual label: it is kept and keyed as configured (for

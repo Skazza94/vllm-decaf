@@ -425,7 +425,9 @@ def _ucx_range(item):
     return {
         "start": item.get("start"), "end": item.get("end"),
         "selections": item.get("selections"), "description": item.get("description"),
-        "lanes": item.get("lanes"), "network": sorted(classes["network"]),
+        "lanes": item.get("lanes"),
+        "lanes_complete": item.get("lanes_complete") is True,
+        "network": sorted(classes["network"]),
         "local": classes["local"], "unclassified": classes["unclassified"],
     }  # fmt: skip
 
@@ -568,6 +570,7 @@ def _ucx_observations(sources, documents, run_id, problems):
                     "backend": "UCX",
                     "document": item["path"],
                     "pid": endpoint.get("pid"),
+                    "host": endpoint.get("host"),
                     "locality": locality,
                     "ep_config": endpoint.get("ep_config"),
                     "worker_collision_detected": endpoint.get(
@@ -750,7 +753,7 @@ def _libfabric_observations(sources, documents, problems):
                 "document": path, "agent": agent,
                 **{key: record.get(key) for key in (
                     "log", "tid", "manager_provider", "rails", "rail_fabrics",
-                    "opened", "effective_filter")},
+                    "opened", "effective_filter", "libfabric_logging")},
                 "kinds": kinds, "unresolved": unresolved,
             }  # fmt: skip
             rows.append(row)
@@ -808,6 +811,266 @@ def _libfabric_observations(sources, documents, problems):
                     f"FI_PROVIDER is {effective!r}",
                 })  # fmt: skip
     return attributions, rows
+
+
+# UCX's GET protocols (v1.22 rma/get_offload.c, get_am.c): an RMA read on the
+# reader's own lane, or a request answered by the responder on its endpoint.
+_UCX_GET_DIRECT = ("zero-copy", "copy-out")
+_UCX_GET_EMULATED = "software emulation"
+_UCX_PRINT_ALL = ("y", "yes", "on", "1")  # UCX_PROTO_INFO as UCX reads a bool
+_CONTRADICTIONS = ("transport_outside_configuration", "provider_outside_filter",
+                   "libfabric_provider_disagreement")  # fmt: skip
+
+
+def _agent_name(value):
+    """A NIXL agent name as recorded: text, or bytes (NIXL hands remote agent
+    names over as bytes) decoded when they are UTF-8; else as recorded."""
+    if isinstance(value, dict) and "bytes_hex" in value:
+        try:
+            return bytes.fromhex(value["bytes_hex"]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return value["bytes_hex"]
+    return value
+
+
+def _ucx_interprocess(value):
+    """The network kinds a UCX_TLS value lets one process reach another with,
+    None when it allows more than network transports (a local inter-process
+    transport, all, an exclusion or an unclassified name)."""
+    if not isinstance(value, str) or value.strip() in ("", "all") or (
+        value.startswith("^")
+    ):
+        return None
+    kinds = set()
+    for token in filter(None, (t.strip() for t in value.split(","))):
+        name = token.split(":")[0]
+        if name == "self":  # within the process only
+            continue
+        kind = ucx_lane_class(name)
+        if kind not in ("tcp", "rdma"):
+            return None
+        kinds.add(kind)
+    return kinds
+
+
+def _ucx_documents_cover(source, rows, documents):
+    """Why UCX's tables may not cover every KV read of the worker, None when
+    they do. Every input that could hold this worker's tables counts, whether
+    or not it contributed one: a document is another node's only when every
+    host it names (its tables' and its parse errors') is known and none is a
+    host of the worker's tables, and every error is listed. None of the others
+    may be unavailable, skip recorders, leave a table of the worker's PID
+    unparsed (on its host, or on an unknown one), or hold a table of its PID
+    on its host joined to no single recorder; and each document holding its
+    tables parsed one log, stated held from launch through the stop."""
+    pid = rows[0]["pid"]
+    hosts = {row["host"] for row in rows}
+    used = {row["document"] for row in rows}
+    for item in documents:
+        document, path = item["document"], item["path"]
+        endpoints = document.get("endpoint_configurations") or []
+        examples = document.get("unparsed_examples") or []
+        named = [e.get("host") for e in endpoints] + [x.get("host") for x in examples]
+        listed = (document.get("unparsed") or 0) <= len(examples)
+        if named and listed and None not in named and not hosts & set(named):
+            continue  # another node's document: its gaps are not this worker's
+        if "unavailable" in document:
+            return f"{path} could cover this worker but is unavailable"
+        if document.get("recorders_skipped"):
+            return f"{path} skipped recorders that could be this worker's"
+        if not listed or any(
+            example.get("pid") in (pid, None)
+            and example.get("host") in (*hosts, None)
+            for example in examples
+        ):
+            return f"{path} has unparsed tables that could be this worker's"
+        if any(e.get("pid") == pid and e.get("host") in hosts
+               and e.get("recorder") is None for e in endpoints):  # fmt: skip
+            return f"{path} has a table of PID {pid} joined to no single recorder"
+        if path not in used:
+            continue
+        coverage = document.get("coverage") or {}
+        if len(document.get("logs") or []) != 1:
+            return f"{path} merges {len(document.get('logs') or [])} logs"
+        if not (coverage.get("from_launch") and coverage.get("after_stop")):
+            return (f"{path} is not stated to hold its log from launch through "
+                    "the stop")  # fmt: skip
+    return None
+
+
+def _covers_every_size(ranges):
+    """Whether a table's ranges cover every message size, 0 to unbounded, with
+    no gap or overlap: a lane accounts only for the sizes of its range."""
+    ordered = sorted(ranges, key=lambda item: item["start"] or 0)
+    expected = 0
+    for item in ordered:
+        if item["start"] != expected or expected is None:
+            return False
+        expected = None if item["end"] is None else item["end"] + 1
+    return bool(ordered) and expected is None
+
+
+def _ucx_read_proof(source, entry, rows, documents, sources):
+    """The one network kind every KV read of a UCX worker takes, from its own
+    GET tables (and, for software-emulated GETs, its producers' UCX_TLS), or
+    why none is proven."""
+    if "logging" not in entry:
+        return None, "the worker recorded no UCX logging settings"
+    logging = entry["logging"]
+    mode = str(logging.get("proto_info") or "").lower()
+    if "unknown" in logging:
+        return None, f"UCX's logging is unknown: {logging['unknown']}"
+    if mode == "used":
+        return None, ("UCX_PROTO_INFO=used prints a table only as each UCP "
+                      "worker is destroyed, which the log does not show for "
+                      "every worker")  # fmt: skip
+    if mode not in _UCX_PRINT_ALL:
+        return None, (f"UCX_PROTO_INFO={logging.get('proto_info')!r} does not "
+                      "print every protocol selection")  # fmt: skip
+    if logging.get("log_file") != "stderr":
+        return None, (f"UCX logs to {logging.get('log_file')!r}, a buffered or "
+                      "rotated stream, not stderr")  # fmt: skip
+    if not rows:
+        return None, "no ucp_get* table attributed to this worker"
+    reason = _ucx_documents_cover(source, rows, documents)
+    if reason:
+        return None, reason
+    kinds, emulated = set(), False
+    for row in rows:
+        if row.get("selection_counts"):
+            return None, "a counted table under UCX_PROTO_INFO=y"
+        if not _covers_every_size(row["ranges"]):
+            return None, (f"{row['operation']}: its ranges do not cover every "
+                          "GET size")  # fmt: skip
+        for item in row["ranges"]:
+            span = f"{row['operation']} {item['start']}..{item['end']}"
+            if not item["lanes_complete"]:
+                return None, f"{span}: its lanes are not fully decoded"
+            if item["local"] or item["unclassified"] or len(item["network"]) != 1:
+                return None, f"{span}: not exactly one network lane kind"
+            if item["description"] == _UCX_GET_EMULATED:
+                emulated = True
+            elif item["description"] not in _UCX_GET_DIRECT:
+                return None, f"{span}: protocol {item['description']!r} unclassified"
+            kinds.update(item["network"])
+    if len(kinds) != 1:
+        return None, f"its GET tables select {sorted(kinds)}"
+    (kind,) = kinds
+    proof = {"kind": kind, "basis": ["ucx_protocol_tables"],
+             "documents": sorted({row["document"] for row in rows}),
+             "tables": len(rows), "logging": logging, "coverage": "stated from "
+             "launch through the stop, every table of the process parsed"}  # fmt: skip
+    if not emulated:
+        return proof, None
+    # The responder sends an emulated GET's bytes on its own endpoint: every
+    # producer read from must be one input worker allowing only that kind.
+    peers = {(t["peer"], t["source_rank"]) for t in source.transfers}
+    if not peers or any(peer is None for peer, _ in peers):
+        return None, "a READ names no peer"
+    producers = []
+    for peer, rank in sorted(peers, key=str):
+        agents = {end.get("agent") for h in source.handshakes
+                  if h["peer"] == peer and h["state"] == "completed"
+                  for end in h["ends"] if end["subject"] == rank}  # fmt: skip
+        if len(agents) != 1 or None in agents:
+            return None, f"peer {peer} rank {rank}: no single NIXL agent handshaken"
+        (agent,) = agents
+        matched = [s for s in sources if s.role == "worker"
+                   and s.context.get("nixl_agent") == agent]  # fmt: skip
+        if len(matched) != 1 or matched[0].engine_id != peer or (
+            matched[0].context.get("rank") != rank
+        ):
+            return None, f"peer {peer} rank {rank}: not one input worker"
+        (other,) = [e for e in matched[0].transport_entries
+                    if e.get("backend") == "UCX"] or [None]  # fmt: skip
+        effective = (other or {}).get("effective") or {}
+        bound = effective.get("print_bound")
+        value = effective.get("value")
+        if not (isinstance(bound, int) and isinstance(value, str)
+                and len(value) < bound):  # fmt: skip
+            return None, (f"peer {peer} rank {rank}: its effective UCX_TLS is not "
+                          "known to be complete (no print bound recorded, or "
+                          "reaching it)")  # fmt: skip
+        if _ucx_interprocess(effective.get("value")) != {kind}:
+            return None, (f"peer {peer} rank {rank}: its UCX_TLS "
+                          f"{effective.get('value', 'unknown')!r} does not allow "
+                          f"only {kind} between processes")  # fmt: skip
+        producers.append(matched[0].meta["process_id"])
+    proof["basis"].append("producers' effective UCX_TLS")
+    proof["producers"] = producers
+    return proof, None
+
+
+def _libfabric_read_proof(entry, rows, documents):
+    """The one network kind every rail of a LIBFABRIC worker opened, or why
+    none is proven: one record, libfabric's logging on, every declared rail
+    opened once on its fabric by the rail manager's core provider, and no
+    input (in any order) leaving a sequence of its thread (or of no thread)
+    unpaired or failed."""
+    if len(rows) != 1:
+        return None, "no single rail record names this worker's NIXL agent"
+    (row,) = rows
+    for item in documents:
+        document = item["document"]
+        examples = document.get("unparsed_examples") or []
+        if (document.get("unparsed") or 0) > len(examples) or any(
+            example.get("tid") in (row["tid"], None) for example in examples
+        ):
+            return None, (f"{item['path']} has rail sequences not paired or "
+                          "failed that could be this worker's")  # fmt: skip
+    if row.get("libfabric_logging") is not True:
+        return None, "libfabric's own logging was off"
+    rails, fabrics = row.get("rails"), row.get("rail_fabrics") or []
+    opened = row.get("opened") or []
+    if not isinstance(rails, int) or rails < 1 or len(fabrics) != rails:
+        return None, "no positive rail count matching its rail fabrics"
+    if sorted(o.get("fabric") or "" for o in opened) != sorted(fabrics):
+        return None, f"{len(opened)} opening(s) for {rails} declared rail(s)"
+    if row["unresolved"] or len(row["kinds"]) != 1:
+        return None, row["unresolved"] or f"its rails open {row['kinds']}"
+    return {"kind": row["kinds"][0], "basis": ["libfabric_open_log"],
+            "documents": [row["document"]], "rails": rails,
+            "provider": row["manager_provider"]}, None  # fmt: skip
+
+
+def _proven_reads(sources, documents, ucx_rows, fi_documents, fi_rows,
+                  problems):  # fmt: skip
+    """Key a NIXL pull worker's KV READs by the one transport its own evidence
+    proves for every path they can take (``<kind> (process-proven)``); its
+    handshakes keep the declared key. Only a consumer-capable worker with one
+    derived UCX or LIBFABRIC backend qualifies, only with that backend's
+    evidence given, and never against a contradiction; otherwise the entry
+    records why (``read_proof_missing``) and the key stays."""
+    for source in sources:
+        if source.role != "worker" or source.context.get("connector") != "nixl" or (
+            source.context.get("kv_role") not in ("kv_consumer", "kv_both")
+        ) or len(source.transport_entries) != 1:
+            continue
+        (entry,) = source.transport_entries
+        backend = entry.get("backend")
+        if entry.get("provenance") != "derived" or backend not in ("UCX", "LIBFABRIC"):
+            continue
+        given = documents if backend == "UCX" else fi_documents
+        if not given:
+            continue  # no evidence given: nothing to prove or to explain
+        contradiction = next((p["kind"] for p in problems
+                              if p.get("source") == source.index
+                              and p.get("kind") in _CONTRADICTIONS), None)  # fmt: skip
+        if contradiction:
+            proof, reason = None, f"its evidence contradicts it: {contradiction}"
+        elif backend == "UCX":
+            proof, reason = _ucx_read_proof(
+                source, entry, [r for r in ucx_rows if r["source"] == source.index],
+                documents, sources)  # fmt: skip
+        else:
+            proof, reason = _libfabric_read_proof(
+                entry, [r for r in fi_rows if r["source"] == source.index],
+                fi_documents)  # fmt: skip
+        if proof is None:
+            entry["read_proof_missing"] = reason
+            continue
+        entry["read_proof"] = proof
+        source.read_transport = f"{proof['kind']} (process-proven)"
 
 
 def _measured_sum(intervals, name):
@@ -969,6 +1232,7 @@ class _Source:
         self.engine_id = self.context.get("engine_id")
         self.transport_entries = _declared_transport(self.context, self.events)
         self.transport = _transport_key(self.transport_entries)
+        self.read_transport = self.transport  # READ aggregates; see _proven_reads
         self.unclassified = 0
         self.classified = set()
         self.transfers = []
@@ -1325,7 +1589,8 @@ class _Source:
                 ),
                 "ends": [
                     {"subject": row["subject"], "pp_rank": row["aux0"],
-                     "time_ns": row["time_ns"]}
+                     "time_ns": row["time_ns"],
+                     "agent": _agent_name(self._name(row["handoff_ref"]))}
                     for row in ends
                 ],
                 "subject_note": rank_note,
@@ -2376,7 +2641,7 @@ def _aggregates(sources, transfers):
     buckets = {}
     for item in transfers:
         source = sources[item["source"]]
-        key = f"{_backend(source.meta)}/{source.transport}"
+        key = f"{_backend(source.meta)}/{source.read_transport}"
         bucket = buckets.setdefault(
             key,
             {
@@ -2653,6 +2918,7 @@ def summarize(
         sources, fi_documents, problems)
     attributions += fi_attributions
     observed += fi_rows
+    _proven_reads(sources, documents, ucx_rows, fi_documents, fi_rows, problems)
     alias = _clock_aliases(
         [source.meta for source in sources], group
     )
