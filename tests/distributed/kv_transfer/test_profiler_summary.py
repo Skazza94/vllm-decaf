@@ -3602,3 +3602,174 @@ def test_each_observation_names_what_was_measured_and_where():
     assert "opened tcp,tcp" in observation_text({
         "basis": "libfabric_open_log", "manager_provider": "tcp", "rails": 2,
         "opened": [{"provider": "tcp"}, {"provider": "tcp"}], "document": "f.json"})
+
+
+def test_the_export_moves_its_origin_so_no_event_starts_before_it():
+    """A span read before the document's first record would get a negative
+    timestamp, which Perfetto drops: the origin moves back by the least whole
+    number of ns, every event with it."""
+    from vllm.kv_profiling.perfetto import _shift_to_non_negative
+
+    events = [{"ph": "X", "ts": -1.2345, "dur": 3.0}, {"ph": "i", "ts": 0.0},
+              {"ph": "M", "name": "process_name"}]  # fmt: skip
+    origin, shift = _shift_to_non_negative(events, 10_000)
+    assert (origin, shift) == (10_000 - 1235, 1235)
+    assert min(e["ts"] for e in events if "ts" in e) >= 0
+    assert events[1]["ts"] == pytest.approx(1.235)
+    assert _shift_to_non_negative([{"ph": "i", "ts": 5.0}], 7) == (7, 0)
+
+
+def test_partly_overlapping_spans_move_to_an_overlap_lane_of_their_track():
+    """Spans that nest stay on their track; one that partly overlaps an open
+    span moves to the first lane of that track where it nests, a named
+    track of its own; nothing is dropped."""
+    from vllm.kv_profiling.perfetto import _overlap_lanes
+
+    def span(ts, dur, name):
+        return {"ph": "X", "pid": 1, "tid": 3, "ts": ts, "dur": dur, "name": name}
+
+    events = [span(0, 10, "outer"), span(0, 4, "same start"), span(1, 2, "nested"),
+              span(8, 6, "partial"), span(9, 1, "inside outer"),
+              span(9.5, 6, "third"), span(12, 5, "after outer")]  # fmt: skip
+    assert _overlap_lanes(events) == 2
+    lane = {e["name"]: e["tid"] for e in events if e["ph"] == "X"}
+    assert {lane[n] for n in ("outer", "same start", "nested", "inside outer",
+                              "after outer")} == {3}  # fmt: skip
+    assert len({3, lane["partial"], lane["third"]}) == 3
+    names = [e["args"]["name"] for e in events if e["ph"] == "M"]
+    assert names == ["track 3, overlap lane 1", "track 3, overlap lane 2"]
+    for tid in set(lane.values()):  # every track nests now
+        stack = []
+        for e in sorted((e for e in events if e["ph"] == "X" and e["tid"] == tid),
+                        key=lambda e: (e["ts"], -e["dur"])):  # fmt: skip
+            while stack and stack[-1] <= e["ts"]:
+                stack.pop()
+            assert not stack or e["ts"] + e["dur"] <= stack[-1], e["name"]
+            stack.append(e["ts"] + e["dur"])
+
+
+def _edge_capture(recorders, tmp_path):
+    """One recorded worker capture with the import edge cases: two READs of one
+    request genuinely in flight together, a step whose host span starts before
+    the capture's first record, and two steps sharing an exact boundary. Also
+    a calibration with a small clock drift, which maps those whole-ns
+    boundaries to fractional ns."""
+    from vllm.kv_profiling.clock import ClockGroup, ClockMapping, ClockSample
+
+    context = {"role": "worker", "kv_role": "kv_consumer", "connector": "nixl",
+               "engine_id": "engine-d", "backend": ["UCX"], "rank": 0}  # fmt: skip
+    recorder = recorders(context=context)
+    assert recorder.wait_ready()
+    # a handshake, its times set below (ending where a step begins)
+    recorder.record(*fields(EventKind.HANDSHAKE_BEGIN, peer="engine-p"))
+    recorder.record(*fields(EventKind.HANDSHAKE_END, peer="engine-p", subject=0,
+                            handoff="agent-p"))  # fmt: skip
+    for handle in (0x21, 0x22):  # two READs of "r-1", both posted before either ends
+        recorder.record(*fields(EventKind.TRANSFER_BIND, "r-1", handle=handle,
+                                peer="engine-p", aux0=1))  # fmt: skip
+        recorder.record(*fields(EventKind.PREPARED, "r-1", handle=handle))
+        recorder.record(*fields(EventKind.POST_BEGIN, "r-1", handle=handle,
+                                size=4096, selected=1))  # fmt: skip
+        recorder.record(*fields(EventKind.POST_RETURN, "r-1", handle=handle))
+    for handle in (0x21, 0x22):  # the first completes while the second flies
+        recorder.record(*fields(EventKind.COMPLETE_OBSERVED, "r-1", handle=handle,
+                                size=4096, selected=1, merged=1))  # fmt: skip
+    recorder.close()
+    path = recorder.output_dir / "events.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    meta, events, end = rows[0], rows[1:-1], rows[-1]
+    ends = ("handshake_begin", "handshake_end")
+    handshake = [row for row in events if row.get("kind") in ends]
+    # the export's origin is its earliest event: anchor everything there
+    timed = [row for row in events if row.get("type") == "event"]
+    first = min(row["time_ns"] for row in timed if row not in handshake)
+    last = max(row["time_ns"] for row in timed)
+    # the handshake ends exactly where step 6 begins, a time that projects
+    # to half a ns
+    handshake[0]["time_ns"] = first + 200_000
+    handshake[1]["time_ns"] = first + 1_035_000
+    sequence = max(row.get("sequence", 0) for row in events)
+
+    def step(index, begin, end_ns):
+        return {"schema": 1, "sequence": sequence + index, "time_ns": end_ns,
+                "type": "event", "kind": "step_span", "context": 0,
+                "request_ref": 0, "handoff_ref": 0, "transfer": 0,
+                "peer_ref": 0, "subject": 1, "tid": meta["pid"],
+                "transport": {"kind": "unknown", "backend": None,
+                              "provenance": "caller_reported"},
+                "status": 0, "unbound_handle": False, "step": index,
+                "scope": 1, "begin_ns": begin, "end_ns": end_ns}  # fmt: skip
+
+    steps = [step(1, first - 500_000, first + 100_000),  # starts before the first
+             step(2, last + 10_000_000, last + 11_002_100),
+             step(3, last + 11_002_100, last + 12_004_200),  # adjacent to step 2
+             # adjacent, their boundary projecting to exactly half a ns, where
+             # a float start plus duration would round it the other way
+             step(4, first + 1_111_877, first + 2_035_000),
+             step(5, first + 2_035_000, first + 2_958_123),
+             step(6, first + 1_035_000, first + 1_100_000)]  # handshake's end
+    path.write_text("".join(json.dumps(row) + "\n"
+                            for row in [meta, *events, *steps, end]))  # fmt: skip
+    local = str(uuid4())
+
+    def sample(at, offset):
+        return ClockSample(meta["run_id"], local, meta["clock_id"],
+                           at - offset - 10, at, at, at - offset + 10)  # fmt: skip
+
+    # a rate of exactly 0.9999: first + 2,035,000 ns maps 2,034,796.5 ns on
+    group = ClockGroup(local, {meta["clock_id"]: ClockMapping(
+        sample(first, 0), sample(first + 100_000_000, 10_000))})
+    return path, group
+
+
+def test_an_export_imports_into_perfetto_without_dropped_or_spilled_events(
+    recorders, tmp_path
+):
+    """With Perfetto's trace processor available (PERFETTO_TRACE_PROCESSOR, or
+    trace_processor_shell on the PATH): a capture with an early-starting step,
+    two READs in flight together, and adjacent spans (steps, and a handshake
+    then a step) under a drifting calibration imports with no dropped or
+    spilled event and every span and instant as a slice; adjacent spans keep
+    their track and meet exactly, the overlapping READ moves to a lane."""
+    processor = os.environ.get("PERFETTO_TRACE_PROCESSOR") or shutil.which(
+        "trace_processor_shell")
+    if not processor:
+        pytest.skip("Perfetto's trace processor is not available")
+    import subprocess
+
+    from vllm.kv_profiling import perfetto
+
+    path, group = _edge_capture(recorders, tmp_path)
+    (document,) = perfetto.export_traces([str(path)], str(tmp_path / "out"),
+                                         group).values()  # fmt: skip
+    exported = json.loads(Path(document).read_text())
+    query = tmp_path / "check.sql"
+    query.write_text(
+        "SELECT (SELECT COALESCE(SUM(value), 0) FROM stats WHERE name = "
+        "'trace_sorter_negative_timestamp_dropped'), (SELECT COALESCE(SUM(value), "
+        "0) FROM stats WHERE name = 'slice_spill_overlapping_complete_event'), "
+        "(SELECT count(*) FROM stats WHERE value > 0 AND severity IN ('error', "
+        "'data_loss')), (SELECT count(*) FROM slice);")  # fmt: skip
+    out = subprocess.run([processor, "-q", str(query), str(document)],
+                         capture_output=True, text=True, timeout=120)  # fmt: skip
+    assert out.returncode == 0, out.stderr[-1000:]
+    dropped, spilled, errors, slices = map(
+        int, out.stdout.strip().splitlines()[-1].split(","))
+    spans = [e for e in exported["traceEvents"] if e.get("ph") == "X"]
+    instants = [e for e in exported["traceEvents"] if e.get("ph") in ("i", "I")]
+    assert (dropped, spilled, errors) == (0, 0, 0)
+    assert slices == len(spans) + len(instants)
+    assert exported["metadata"]["origin_shift_ns"] > 0
+    steps = {e["args"]["step"]: e for e in spans
+             if e["name"] == "step host span (shared batch)"}  # fmt: skip
+    assert sorted(steps) == [1, 2, 3, 4, 5, 6]
+    (handshake,) = [e for e in spans if e["name"] == "handshake"]
+    # adjacent spans meet exactly, on one track: two step pairs, and a
+    # handshake ending where a step begins
+    for one, two in ((steps[2], steps[3]), (steps[4], steps[5]),
+                     (handshake, steps[6])):  # fmt: skip
+        assert round((one["ts"] + one["dur"]) * 1000) == round(two["ts"] * 1000)
+        assert one["tid"] == two["tid"], (one["name"], two["name"])
+    reads = [e for e in spans if e["name"] == "READ until observed DONE"]
+    assert len(reads) == 2 and reads[0]["tid"] != reads[1]["tid"]
+    assert exported["metadata"]["spans_on_overlap_lanes"] >= 1

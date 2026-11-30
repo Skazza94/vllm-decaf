@@ -3,6 +3,7 @@
 """Offline loss-aware export. No transport summaries or live capture."""
 
 import json
+import math
 from pathlib import Path
 
 from .clock import ClockGroup, ClockMapping
@@ -311,22 +312,26 @@ def _step_events(events, pid, tid, ts, row, origin):
     if subject == int(StepSubject.STEP):
         begin, end = row["begin_ns"], row["end_ns"]
         if begin is not None and end is not None and end >= begin:
+            # each endpoint rounded once, from its exact value relative to the
+            # origin, so a step ending where the next begins meets it exactly
             ends = row.get("_projected_ends")
             if ends is not None and None not in ends:
-                start = float((ends[0].time_ns - origin) / 1000)
-                duration = float((ends[1].time_ns - ends[0].time_ns) / 1000)
+                start_ns = round(ends[0].time_ns - origin)
+                end_ns = round(ends[1].time_ns - origin)
             else:
-                start = ts + (begin - row["time_ns"]) / 1000
-                duration = (end - begin) / 1000
+                row_ns = _ns(ts)  # the row's own time, in the process's clock
+                start_ns = row_ns + (begin - row["time_ns"])
+                end_ns = row_ns + (end - row["time_ns"])
             events.append(
                 {
                     "ph": "X",
                     "pid": pid,
                     "tid": tid,
-                    "ts": start,
-                    "dur": duration,
+                    "ts": start_ns / 1000,
+                    "dur": (end_ns - start_ns) / 1000,
                     "name": "step host span (shared batch)",
                     "args": {"step": row["step"], "scope": str(row["scope"])},
+                    "_ns": (start_ns, end_ns),
                 }
             )
     elif subject in (int(StepSubject.WORKER_WINDOW), int(StepSubject.SCHEDULER_WINDOW)):
@@ -345,6 +350,91 @@ def _step_events(events, pid, tid, ts, row, origin):
                 "args": {k: v for k, v in counters.items() if v is not None},
             }
         )
+
+
+def _ns(value):
+    """A trace timestamp or duration (microseconds) in whole nanoseconds."""
+    return round(value * 1000)
+
+
+def _whole_ns(events):
+    """Every timestamp at a whole nanosecond, and each span's start and end
+    rounded once (its duration their difference): Perfetto rounds a span's
+    start and duration to nanoseconds independently, so adjacent spans whose
+    boundary fell between two nanoseconds could otherwise overlap by one. A
+    span's end is taken from its exact endpoints (``_ns``, a step's) or the
+    timestamp of the row that closed it (``_end_ts``), never rebuilt as start
+    plus duration; neither helper key is emitted."""
+    for event in events:
+        ts = event.get("ts")
+        if not isinstance(ts, (int, float)):
+            continue
+        exact = event.pop("_ns", None)  # a span's exact integer endpoints
+        start = exact[0] if exact else _ns(ts)
+        if event.get("ph") == "X":
+            # a span closed by a row ends at that row's own timestamp, so it
+            # rounds as anything starting at that row does
+            end = exact[1] if exact else _ns(event.pop("_end_ts", ts + event["dur"]))
+            event["dur"] = (end - start) / 1000
+        event["ts"] = start / 1000
+
+
+def _shift_to_non_negative(events, origin):
+    """The origin moved back, and every event with it, by the least whole
+    number of nanoseconds that leaves no timestamp negative (a span can start
+    at a reading taken before the document's first record, and Perfetto
+    drops an event whose timestamp is negative). Returns the new origin and
+    the shift in ns (0 when nothing started before it)."""
+    earliest = min((e["ts"] for e in events
+                    if isinstance(e.get("ts"), (int, float))), default=0)  # fmt: skip
+    if origin is None or earliest >= 0:
+        return origin, 0
+    shift_ns = math.ceil(-earliest * 1000 - 1e-6)  # whole ns after _whole_ns
+    for event in events:
+        if isinstance(event.get("ts"), (int, float)):
+            event["ts"] = (_ns(event["ts"]) + shift_ns) / 1000
+    return origin - shift_ns, shift_ns
+
+
+def _overlap_lanes(events):
+    """Spans (``X``) that partly overlap another span on their track, which
+    Perfetto cannot nest, each moved to the first extra lane of that track
+    where it nests: a track of its own (a new tid), named after the original
+    one. Spans that nest stay where they are. Returns how many moved."""
+    tracks = {}
+    for event in events:
+        if event.get("ph") == "X":
+            tracks.setdefault((event["pid"], event["tid"]), []).append(event)
+    taken = [e["tid"] for e in events if isinstance(e.get("tid"), int)]
+    next_tid = max(taken, default=0) + 1
+    moved = 0
+    for (pid, tid), spans in sorted(tracks.items(), key=lambda kv: str(kv[0])):
+        # in whole ns, as Perfetto reads them: start and duration each rounded
+        spans.sort(key=lambda e: (_ns(e["ts"]), -_ns(e["dur"])))
+        lanes = []  # per lane: the stack of open span ends, and its tid
+        for span in spans:
+            start = _ns(span["ts"])
+            end = start + _ns(span["dur"])
+            for lane in lanes:
+                stack = lane["open"]
+                while stack and stack[-1] <= start:
+                    stack.pop()
+                if not stack or end <= stack[-1]:
+                    break
+            else:
+                lane = {"open": [], "tid": tid if not lanes else next_tid}
+                if lanes:
+                    events.append({
+                        "ph": "M", "pid": pid, "tid": next_tid, "name": "thread_name",
+                        "args": {"name": f"track {tid}, overlap lane {len(lanes)}"},
+                    })  # fmt: skip
+                    next_tid += 1
+                lanes.append(lane)
+            lane["open"].append(end)
+            if lane["tid"] != tid:
+                span["tid"] = lane["tid"]
+                moved += 1
+    return moved
 
 
 def _event_name(row, meta=None):
@@ -472,6 +562,7 @@ def _mooncake_intervals(
                     "dur": ts - start,
                     "name": name,
                     "args": args,
+                    "_end_ts": ts,
                 }
             )
 
@@ -674,7 +765,7 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
             if row["kind"] in _COLLECTOR_KINDS:
                 timestamp = projected.time_ns if projected else row["time_ns"]
                 events.extend(
-                    _collector_events(row, pid, (timestamp - origin) / 1000, loss)
+                    _collector_events(row, pid, round(timestamp - origin) / 1000, loss)
                 )
                 continue
             mooncake = _is_mooncake(meta)
@@ -687,7 +778,9 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                 lanes[lane] = len(lanes) + 1
             tid = lanes[lane]
             timestamp = projected.time_ns if projected else row["time_ns"]
-            ts = float((timestamp - origin) / 1000)
+            # rounded to a whole ns from the exact (projected) time, as a
+            # step's endpoints are, so records and spans sharing an instant meet
+            ts = round(timestamp - origin) / 1000
             request = decoder.resolve(request_ref)
             args = {
                 "sequence": str(row["sequence"]),
@@ -821,6 +914,7 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                             "dur": ts - start,
                             "name": "handshake",
                             "args": args,
+                            "_end_ts": ts,
                         }
                     )
             key = pid, row["transfer"]
@@ -849,6 +943,7 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                                     else "prepared to posted"
                                 ),
                                 "args": args,
+                                "_end_ts": ts,
                             }
                         )
                 pending[key] = ts, row["kind"]
@@ -865,6 +960,7 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                         "dur": ts - start,
                         "name": "READ until observed DONE",
                         "args": args,
+                        "_end_ts": ts,
                     }
                 )
         flows = 0
@@ -894,6 +990,9 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                         "ts": fts,
                     }
                 )
+        _whole_ns(events)
+        origin, shift_ns = _shift_to_non_negative(events, origin)
+        moved = _overlap_lanes(events)
         if evidence:
             # Each process's evidence once, as a process-scoped instant (an
             # event Perfetto's importer keeps with its arguments, which a
@@ -928,6 +1027,10 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
                     "exact_recorded_handoff_ids" if flows else "none_matched"
                 ),
                 "flows_omitted_ambiguous": omitted,
+                # how far the origin moved back so that no event starts
+                # before it, and how many spans moved to an overlap lane
+                "origin_shift_ns": shift_ns,
+                "spans_on_overlap_lanes": moved,
                 "transport_evidence": evidence_status or (
                     {"requested": True, "applied": "yes"} if evidence is not None
                     else {"requested": False}),

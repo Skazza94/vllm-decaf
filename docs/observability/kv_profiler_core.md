@@ -261,6 +261,30 @@ consumer's scheduler saves (its `calibration.json` is the peer list naming them)
 and optionally `--reference-clock UUID`. Aligned processes share **one origin after clock
 mapping**; individually zeroing processes would erase real delays.
 
+Every exported span and instant imports into Perfetto (flows: see below):
+
+- **Whole nanoseconds.** Timestamps are whole nanoseconds, each rounded once
+  from its exact (projected) value relative to the origin. That applies to
+  every record's time, a step's recorded or projected endpoints, and a span's
+  end (the time of the record that closed it). A span's duration is the
+  difference of its rounded endpoints. Adjacent spans that
+  share a boundary therefore meet exactly, even where Perfetto rounds start
+  and duration apart.
+- **No negative timestamps.** A span can start at a reading taken before the
+  document's first record (a step's host span). The origin then moves back by
+  the least whole number of nanoseconds that leaves no event before it, and
+  every event moves with it, recorded as `origin_shift_ns` in the metadata.
+  Perfetto drops an event whose timestamp is negative.
+- **Overlapping spans.** Spans of concurrent operations on one track (several
+  READs of one request in flight, a write call overlapping its batch and a
+  step) cannot nest there. A span that would partly overlap an open one moves
+  to the first overlap lane of its track where it nests, a track of its own
+  named `track N, overlap lane K`. Spans that nest stay where they are, and the
+  metadata counts the moved ones (`spans_on_overlap_lanes`).
+
+The cross-process handoff arrows (`kv_handoff` flows) are in the JSON, but
+Perfetto's importer does not bind them yet (tracked separately).
+
 To carry the transport evidence, give the documents with `--ucx-protocols` and
 `--libfabric-providers` (repeated), or `--transport-evidence` when the only
 evidence is the collector captures passed among the traces. The exporter then
