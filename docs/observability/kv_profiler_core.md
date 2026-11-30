@@ -261,6 +261,31 @@ consumer's scheduler saves (its `calibration.json` is the peer list naming them)
 and optionally `--reference-clock UUID`. Aligned processes share **one origin after clock
 mapping**; individually zeroing processes would erase real delays.
 
+To carry the transport evidence, give the documents with `--ucx-protocols` and
+`--libfabric-providers` (repeated), or `--transport-evidence` when the only
+evidence is the collector captures passed among the traces. The exporter then
+runs the summary over the same inputs:
+
+- **Process.** Each process gets one process-scoped instant, `worker transport
+  evidence`, at its earliest timestamp in the document (Perfetto keeps its
+  arguments, unlike a `process_name` metadata event's). Its
+  `transport_evidence` is marked as process scope (what the worker's traffic or
+  setup showed, not any one event's path). It holds, per backend, the
+  effective value, what the evidence observed and the READ proof or why none
+  holds. It also holds each evidence row attributed to the process, as
+  measured: for TENT the transport label, collector target and bytes read and
+  written; else the document.
+- **Transfers.** Only the process's transfer events, and the transfer spans
+  they close (a READ, or a push producer's write call and batch), carry
+  `transport.transfer`: the operation and the key its transfers are aggregated
+  under (`process-proven` or the declared key). Handshakes, steps and every
+  other event keep their recorded transport.
+- **Status.** Each document's metadata `transport_evidence` says whether
+  evidence was requested, what was supplied (collector captures, UCX and
+  LIBFABRIC documents) and whether it was applied. With no evidence input, or
+  no recorder to attribute it to (collector captures alone), the export goes
+  on as without it and says why it was not applied.
+
 The exporter retains raw ns, generations, calibration samples, uncertainty,
 unknown IDs and losses in args/metadata. Per-process capture status and exact
 footer counters remain in metadata even when every event was dropped. The
@@ -939,7 +964,9 @@ the derivation carries a manual label: it is kept and keyed as configured (for
 example `UCX/tcp (configured)`); a recorder with neither (a frontend) has no
 entry. Trace export adds each process's entries (candidates, reason, source) to
 every event's recorded transport, marked `derived`, or the old label, marked
-`configured`.
+`configured`; with evidence given, the transfer key on transfer events only
+(the process-scope evidence on the process's `worker transport evidence`
+instant).
 
 ## NIXL adapter (L1)
 

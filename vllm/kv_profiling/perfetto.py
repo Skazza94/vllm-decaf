@@ -94,10 +94,61 @@ def _clock_aliases(metas, group):
     return alias
 
 
-def _tagged_transport(transport, meta):
+_EVIDENCE_KEYS = ("backend", "effective", "observed", "observation", "provider",
+                  "opened_providers", "effective_filter", "read_proof",
+                  "read_proof_missing")  # fmt: skip
+_TRANSFER_KINDS = frozenset(("transfer_bind", "prepared", "post_begin", "post_return",
+                             "complete_observed", "transfer_retire"))  # fmt: skip
+
+
+def process_evidence(summary) -> dict:
+    """Each recorder process's transport as a summary resolved it from the
+    evidence given to it, by process ID: per backend entry its observations
+    and READ proof, and each evidence row attributed to it as measured (for
+    TENT the transport label, collector target and bytes read and written;
+    else the document), all at process scope; and the operation and key its
+    transfers are aggregated under."""
+    from .summary import observation_text
+
+    keys = {source: key
+            for key, bucket in summary["aggregates"]["transfers"].items()
+            for source in bucket["sources"]}  # fmt: skip
+    observed = summary.get("transport_observed") or []
+    return {
+        source["process_id"]: {
+            "scope": "worker process, not any one event's path",
+            "operation": source.get("transfer_operation")
+            if source["source"] in keys else None,
+            "transfer_key": keys.get(source["source"]),
+            "backends": [{key: entry[key] for key in _EVIDENCE_KEYS if key in entry}
+                         for entry in source["transport"] or []],
+            "observations": [
+                {"text": observation_text(row),
+                 **{k: v for k, v in row.items() if k not in ("intervals", "ranges")}}
+                for row in observed if row.get("source") == source["source"]],
+        }  # fmt: skip
+        for source in summary["sources"]
+    }
+
+
+def _transfer_tag(evidence, row):
+    """The key a process's transfers are aggregated under, with their
+    operation (READ, or a push producer's WRITE), on that process's transfer
+    events only (and so on the spans they close); None on any other event."""
+    transfer = row.get("kind") in _TRANSFER_KINDS or (
+        row.get("kind") == "failed" and row.get("transfer"))
+    if transfer and evidence.get("transfer_key"):
+        return {"operation": evidence["operation"], "key": evidence["transfer_key"]}
+    return None
+
+
+def _tagged_transport(transport, meta, evidence=None, row=None):
     """The event's recorded transport, with the process's per-backend
     derivation (candidates, reason, source), or, for a capture from before
-    the derivation, its manual label as configured; never as observed."""
+    the derivation, its manual label as configured; never as observed. With
+    ``evidence`` (``process_evidence`` of this process), a transfer event
+    also carries its transfer key (``_transfer_tag``); the process-scope
+    evidence itself is the process's "worker transport evidence" instant."""
     if "probe_schema" in meta:
         return transport
     context = meta.get("context") or {}
@@ -111,6 +162,9 @@ def _tagged_transport(transport, meta):
                 for entry in derived
             ],
             "provenance": "derived",
+            **({"transfer": tag}
+               if evidence is not None
+               and (tag := _transfer_tag(evidence, row or {})) else {}),
         }  # fmt: skip
     backend = context.get("backend")
     if not backend:
@@ -457,11 +511,17 @@ def _mooncake_intervals(
         batches.pop(key, None)
 
 
-def export_traces(paths, output_dir: str, group: ClockGroup | None = None):
+def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
+                  evidence: dict | None = None,
+                  evidence_status: dict | None = None):  # fmt: skip
     """Use one origin per aligned group; export unaligned clocks separately.
 
     Modeled time is kept in a different document even when its numbers happen
     to match wall time. No request/connection relationship is inferred.
+    ``evidence`` (``process_evidence``, by process ID) goes once per process
+    as a process-scoped instant, and its transfer key on its transfer events
+    (``transport.transfer``); ``evidence_status`` says in each document's
+    metadata what was requested and supplied.
     """
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -651,7 +711,10 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None):
                 **{name: row.get(name) for name in VALUE_NAMES},
                 **{name: row[name] for name in _TIMELINE_FIELDS if name in row},
                 **_semantics(row, meta),
-                "transport": _tagged_transport(row["transport"], meta),
+                "transport": _tagged_transport(
+                    row["transport"], meta,
+                    None if evidence is None
+                    else evidence.get(meta["process_id"]), row),
                 "loss": loss,
                 "uncertainty_ns": projected.uncertainty_ns if projected else None,
                 "drift_known": projected.drift_known if projected else False,
@@ -831,6 +894,28 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None):
                         "ts": fts,
                     }
                 )
+        if evidence:
+            # Each process's evidence once, as a process-scoped instant (an
+            # event Perfetto's importer keeps with its arguments, which a
+            # process_name metadata event's are not), at that process's
+            # earliest timestamp in this document (none negative).
+            first = {}
+            for event in events:
+                ts = event.get("ts")
+                if isinstance(ts, (int, float)) and ts >= 0:
+                    first[event["pid"]] = min(first.get(event["pid"], ts), ts)
+            emitted = set()  # once per process, even when a capture is given twice
+            for capture in captures[bucket]:
+                found = evidence.get(capture["process_id"])
+                pid = processes[capture["process_id"]]
+                if found is None or pid not in first or pid in emitted:
+                    continue
+                emitted.add(pid)
+                events.append({
+                    "ph": "i", "s": "p", "pid": pid, "tid": 0, "ts": first[pid],
+                    "name": "worker transport evidence",
+                    "args": {"transport_evidence": found},
+                })  # fmt: skip
         document = {
             "traceEvents": events,
             "displayTimeUnit": "ms",
@@ -843,6 +928,9 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None):
                     "exact_recorded_handoff_ids" if flows else "none_matched"
                 ),
                 "flows_omitted_ambiguous": omitted,
+                "transport_evidence": evidence_status or (
+                    {"requested": True, "applied": "yes"} if evidence is not None
+                    else {"requested": False}),
             },
         }
         name = f"{bucket[0]}-{len(documents)}.perfetto.json"
@@ -928,6 +1016,21 @@ def main():
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--reference-clock")
     parser.add_argument("--calibration", action="append", default=[])
+    parser.add_argument(
+        "--ucx-protocols", action="append", default=[],
+        help="a ucx_protocols document: the UCX workers' evidence is attached "
+        "to their events",
+    )
+    parser.add_argument(
+        "--libfabric-providers", action="append", default=[],
+        help="a libfabric_providers document: the LIBFABRIC workers' evidence "
+        "is attached to their events",
+    )
+    parser.add_argument(
+        "--transport-evidence", action="store_true",
+        help="attach the summary's transport resolution even without "
+        "documents (collector captures among the traces are evidence)",
+    )
     args = parser.parse_args()
     mappings = [
         ClockMapping.from_json(json.loads(Path(p).read_text()))
@@ -941,7 +1044,27 @@ def main():
         if reference
         else None
     )
-    export_traces(args.traces, args.output_dir, group)
+    evidence, status = None, {"requested": False}
+    if args.ucx_protocols or args.libfabric_providers or args.transport_evidence:
+        from .summary import _is_collector, summarize
+
+        supplied = {
+            "collectors": sum(1 for path in args.traces if _is_collector(Path(path))),
+            "ucx_protocols": len(args.ucx_protocols),
+            "libfabric_providers": len(args.libfabric_providers),
+        }
+        status = {"requested": True, "supplied": supplied}
+        if not any(supplied.values()):
+            status["applied"] = "no: no evidence input was supplied"
+        else:
+            try:
+                evidence = process_evidence(summarize(
+                    args.traces, args.calibration or None, reference,
+                    args.ucx_protocols or None, args.libfabric_providers or None))
+                status["applied"] = "yes"
+            except ValueError as error:  # e.g. no recorder: no worker to annotate
+                status["applied"] = f"no: worker attribution unavailable: {error}"
+    export_traces(args.traces, args.output_dir, group, evidence, status)
 
 
 if __name__ == "__main__":

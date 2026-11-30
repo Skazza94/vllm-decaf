@@ -3397,6 +3397,136 @@ def test_the_table_lists_each_workers_transport_and_read_key(recorders, tmp_path
     assert "UCX/unknown" in consumer and "does not allow only tcp" in consumer
 
 
+def _exported(directory):
+    loaded = [json.loads(path.read_text())
+              for path in sorted(Path(directory).glob("*.perfetto.json"))]  # fmt: skip
+    statuses = [document["metadata"]["transport_evidence"] for document in loaded]
+    assert all(status == statuses[0] for status in statuses)
+    return statuses[0], [e for document in loaded for e in document["traceEvents"]]
+
+
+def test_the_trace_export_keeps_worker_evidence_with_the_process(
+    recorders, tmp_path, monkeypatch
+):
+    """With the summary's resolution, a worker's process-scope evidence is on
+    its process metadata event; only its transfer events, and the transfer
+    spans they close, carry the key and operation its transfers are
+    aggregated under; a handshake keeps its recorded transport. Without it,
+    neither appears."""
+    from vllm.kv_profiling import perfetto
+
+    summary, _, metas = ucx_read_pair(recorders, tmp_path / "run",
+                                      [proven_range("tcp")])  # fmt: skip
+    traces = sorted(str(p) for p in tmp_path.rglob("events.jsonl"))
+    perfetto.export_traces(traces, str(tmp_path / "with"),
+                           evidence=perfetto.process_evidence(summary))  # fmt: skip
+    status, events = _exported(tmp_path / "with")
+    assert status == {"requested": True, "applied": "yes"}
+    proven = {"operation": "READ", "key": "UCX/tcp (process-proven)"}
+    keyed = {e["name"] for e in events
+             if (e.get("args") or {}).get("transport", {}).get("transfer")}  # fmt: skip
+    assert keyed and keyed <= {"transfer_bind", "prepared", "post_begin",
+                               "post_return", "complete_observed",
+                               "transfer_retire", "prepared to posted",
+                               "post call", "READ until observed DONE"}  # fmt: skip
+    (bind,) = [e["args"]["transport"] for e in events if e["name"] == "transfer_bind"]
+    assert bind["transfer"] == proven and bind["provenance"] == "derived"
+    (handshake,) = [e["args"]["transport"] for e in events
+                    if e["name"] == "handshake_begin"]  # fmt: skip
+    assert "transfer" not in handshake
+    consumer = metas["consumer"]["process_id"]
+    # once per process, as a process-scoped instant Perfetto keeps (a
+    # process_name event's arguments are dropped on import)
+    instants = [e for e in events if e.get("name") == "worker transport evidence"]
+    assert all(e["ph"] == "i" and e["s"] == "p" and e["ts"] >= 0 for e in instants)
+    assert not [e for e in events if e.get("ph") == "M"
+                and "transport_evidence" in e["args"]]  # fmt: skip
+    (named,) = [e["args"]["transport_evidence"] for e in instants
+                if e["args"]["transport_evidence"]["transfer_key"]]  # fmt: skip
+    assert named["scope"].startswith("worker process")
+    assert named["transfer_key"] == proven["key"]
+    (backend,) = named["backends"]
+    assert backend["read_proof"]["kind"] == "tcp"
+    assert named["observations"][0]["basis"] == "ucx_protocol_tables"
+    assert consumer in perfetto.process_evidence(summary)
+    # a byte-identical copy of a capture among the inputs: still one instant
+    # per process, so summing what Perfetto imports counts once
+    copy = tmp_path / "copy" / "events.jsonl"
+    copy.parent.mkdir()
+    consumer_trace = next(t for t in traces
+                          if json.loads(Path(t).read_text().splitlines()[0])
+                          ["process_id"] == consumer)  # fmt: skip
+    copy.write_text(Path(consumer_trace).read_text())
+    perfetto.export_traces([*traces, str(copy)], str(tmp_path / "copied"),
+                           evidence=perfetto.process_evidence(summary))  # fmt: skip
+    _, copied = _exported(tmp_path / "copied")
+    per_process = [e["pid"] for e in copied
+                   if e.get("name") == "worker transport evidence"]  # fmt: skip
+    assert len(per_process) == len(set(per_process)) == len(instants)
+    perfetto.export_traces(traces, str(tmp_path / "bare"))
+    status, events = _exported(tmp_path / "bare")
+    assert status == {"requested": False}
+    assert not [e for e in events if "transfer" in (e.get("args") or {}).get(
+        "transport", {}) or "transport_evidence" in (e.get("args") or {})]
+
+
+def test_the_export_cli_says_what_evidence_was_requested_and_applied(
+    recorders, tmp_path, monkeypatch
+):
+    """The documents supplied resolve the key; the flag with no evidence input
+    is requested but not applied; collector captures with no recorder export
+    as before, worker attribution reported unavailable."""
+    from vllm.kv_profiling import perfetto
+
+    ucx_read_pair(recorders, tmp_path / "run", [proven_range("tcp")])
+    traces = sorted(str(p) for p in tmp_path.rglob("events.jsonl"))
+
+    def cli(name, *argv):
+        monkeypatch.setattr("sys.argv", ["perfetto", *argv, "--output-dir",
+                                         str(tmp_path / name)])  # fmt: skip
+        perfetto.main()
+        return _exported(tmp_path / name)
+
+    status, events = cli("docs", *traces, "--ucx-protocols",
+                         str(tmp_path / "run" / "ucx0.json"))  # fmt: skip
+    assert status == {"requested": True, "applied": "yes", "supplied": {
+        "collectors": 0, "ucx_protocols": 1, "libfabric_providers": 0}}  # fmt: skip
+    assert any(e["args"]["transport"].get("transfer") for e in events
+               if e["name"] == "transfer_bind")  # fmt: skip
+    status, events = cli("flag", *traces, "--transport-evidence")
+    assert status["applied"] == "no: no evidence input was supplied"
+    assert not [e for e in events if "transfer" in (e.get("args") or {}).get(
+        "transport", {})]
+    collector = tmp_path / "collector" / "events.jsonl"
+    collector.parent.mkdir()
+    collector.write_text("\n".join(json.dumps(row) for row in [
+        {"type": "metadata", "schema": 1, "run_id": str(uuid4()),
+         "process_id": str(uuid4()), "clock_id": str(uuid4()),
+         "boot_id": "boot-1", "net_namespace": "net:[1]",
+         "context": {"role": "collector", "connector": "nixl"}},
+        {"schema": 1, "type": "end", "complete": True, "samples": 0},
+    ]) + "\n")  # fmt: skip
+    status, events = cli("collector", str(collector), "--transport-evidence")
+    assert status["supplied"]["collectors"] == 1
+    assert status["applied"].startswith("no: worker attribution unavailable")
+    assert events
+
+
+def test_the_exported_process_evidence_keeps_tents_target_and_bytes(
+    recorders, tmp_path
+):
+    from vllm.kv_profiling.perfetto import process_evidence
+
+    summary, _ = tent_evidence(recorders, tmp_path,
+                               series("hp_tcp", [0, 4096, 8192]))  # fmt: skip
+    worker = summary["sources"][0]["process_id"]
+    (observation,) = process_evidence(summary)[worker]["observations"]
+    assert observation["transport"] == "hp_tcp" and observation["target"]
+    assert observation["write_bytes"] == 8192
+    assert "hp_tcp on target" in observation["text"]
+    assert "intervals" not in observation
+
+
 def test_an_unreadable_evidence_document_withholds_the_proofs_it_could_cover(
     recorders, tmp_path
 ):
