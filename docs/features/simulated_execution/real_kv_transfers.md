@@ -13,6 +13,8 @@ See [Simulated Execution](../simulated_execution.md) for the simulator itself.
   `MooncakeConnector`.
 - An explicit `--kv-cache-memory-bytes`: every rank's KV buffers are allocated
   in host memory.
+- CPU KV buffers: the CPU platform and `kv_buffer_device: "cpu"`.
+- The `real` clock.
 - The CPU image (see
   [Running without a GPU](../simulated_execution.md#running-without-a-gpu)),
   with the NIXL plugins and Mooncake's transfer engine it ships.
@@ -444,8 +446,8 @@ address per rank, so each rank can use a NIC of its own.
 | `["LIBFABRIC"]` | The direct `tcp` provider, IPv4 only | `rank_addresses`, even for TP1; the interface UP and RUNNING. |
 
 - For UCX and LIBFABRIC, the selected IPv4 address must identify one
-  non-loopback interface without IPv4 aliases. Use the CPU image built with the
-  corresponding plugins; the harness in `tools/e2e` selects them with
+  non-loopback interface without IPv4 aliases. The CPU image ships the UCX,
+  LIBFABRIC and MOONCAKE plugins; the harness in `tools/e2e` selects them with
   `server.nixl_backend: ucx` or `libfabric`, keeping `mooncake` as its default.
 - **Managed LIBFABRIC** sets provider and interface policy before loading the
   native library. It requires `/opt/libfabric/etc/libfabric.conf` to be absent
@@ -498,9 +500,15 @@ routes, then restart both instances.
 
 ## Logs
 
-Every rank of the last pipeline stage logs its own KV into
-`<log_path>[.dp<i>][.tp<r>]`, for its global DP rank `i` and TP rank `r` when
-not 0.
+With real KV transfers every rank writes its own log, where a compute-only
+simulation has only the output rank write one. The rank's global DP rank `i`
+and TP rank `r`, when not 0, are inserted before the extension: for a
+`log_path` of `steps.jsonl`, DP rank 1's TP rank 1 writes
+`steps.dp1.tp1.jsonl`.
+
+Each log holds the step records and the rank's own KV records below. Under an
+MoE model's data parallelism only DP rank 0's logs hold the joint steps; the
+other ranks log only their own KV.
 
 | Record | Content |
 | --- | --- |

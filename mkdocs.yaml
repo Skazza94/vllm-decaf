@@ -107,6 +107,7 @@ plugins:
         serving/online_serving/decisions.md: models/structured_decisions_models.md
         serving/online_serving/structured_decisions.md: models/structured_decisions_models.md
         training/routed_experts_replay.md: training/routed_experts.md
+        observability/kv_profiler_core.md: observability/kv_profiler/index.md
 
 markdown_extensions:
   - attr_list

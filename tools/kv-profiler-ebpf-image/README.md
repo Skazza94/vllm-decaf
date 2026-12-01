@@ -5,7 +5,8 @@ A frozen build environment for the KV profiler's opt-in eBPF collector
 to a vLLM CPU serving image, and nothing else: no BPF program, daemon,
 bcc/bpftrace, Python dependency, transport or provider. Build the collector's
 artifacts inside it with `tools/kv-profiler-ebpf/build.sh` (see the profiler
-guide, `docs/observability/kv_profiler_core.md`, "Opt-in TCP eBPF events"). The
+guide's endpoint observer page, `docs/observability/kv_profiler/observer.md`,
+"Opt-in TCP eBPF events"). The
 image is for building only: the artifacts it produces run without it, and target
 BTF kernels from 5.15 upward.
 

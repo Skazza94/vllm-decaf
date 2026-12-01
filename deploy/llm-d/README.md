@@ -29,7 +29,7 @@ flowchart LR
 | :--- | :--- |
 | `serving/prefill.yaml` | Prefill pods: vllm-decaf as the KV producer. |
 | `serving/decode.yaml` | Decode pods: llm-d's disaggregation sidecar (unmodified) in front of vllm-decaf as the KV consumer. |
-| `l1/` | The same pods with the [KV transfer profiler](../../docs/observability/kv_profiler_core.md) at L1: see [Profiling](#profiling). |
+| `l1/` | The same pods with the [KV transfer profiler](../../docs/observability/kv_profiler/index.md) at L1: see [Profiling](#profiling). |
 | `profiling/` | L1 plus the profiler's endpoint observer (L3) as a pod sidecar: see [Profiling](#profiling). |
 | `router/` | An optional in-cluster llm-d router (endpoint picker and Envoy) for clusters without llm-d's gateway: see [Without llm-d's gateway](#without-llm-ds-gateway). |
 
@@ -106,7 +106,7 @@ that holds it.
 
 ## Profiling
 
-Two overlays add the [KV transfer profiler](../../docs/observability/kv_profiler_core.md)
+Two overlays add the [KV transfer profiler](../../docs/observability/kv_profiler/index.md)
 to the same pods, in place of `serving`:
 
 | Overlay | What it records |

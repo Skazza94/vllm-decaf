@@ -115,7 +115,7 @@ can still lack data and fail then.
 | Layout | Scope |
 | --- | --- |
 | Tensor parallelism | Within one node: TP 1, 2, 4 or 8. |
-| MoE data-parallel attention with expert parallelism | Each rank of TP 1, 2 or 4, timed as vLLM lays it out (attention on a rank's GPUs, the experts over all of them); up to 8 GPUs, all on one host, launched by one server or a server each by a multi-port supervisor (`--data-parallel-multi-port-external-lb`). Ranks on other hosts are rejected. |
+| MoE data-parallel attention with expert parallelism | Each rank of TP 1, 2, 4 or 8, timed as vLLM lays it out (attention on a rank's GPUs, the experts over all of them); up to 8 modeled GPUs or exactly 16 (two of AISim's 8-GPU nodes), all ranks on one host, launched by one server or a server each by a multi-port supervisor (`--data-parallel-multi-port-external-lb`). Ranks on other hosts are rejected. |
 | Data parallelism of a dense model | Each rank is an independent engine, timed as the tensor-parallel deployment it is (TP 1, 2, 4 or 8, its own GPUs); the ranks are not synchronized, so a step takes its own rank's time. |
 | Decode context parallelism | Within a tensor-parallel group, for the models below. |
 
@@ -153,7 +153,9 @@ Notes:
 - **Not qualified**: GQA models whose layouts need more than eight GPUs
   (Qwen3-8B, MiniMax-M2.5), FP8 KV cache and B200 for GQA; GQA DCP with KV
   transfers, compressed MLA, hybrids, and pipeline, prefill context, data and
-  expert parallelism.
+  expert parallelism. A dense model's data parallelism is admitted by
+  configuration (each rank is timed as the DCP engine it is, as at DP 1), not
+  qualified by a run.
 
 ### Speculative decoding with DCP
 

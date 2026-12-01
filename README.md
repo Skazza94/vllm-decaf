@@ -85,9 +85,15 @@ next scheduling decisions.
   with an indexer, DeepSeek-V4's packed caches, and hybrid models with Mamba2
   or delta-net states.
 - **Parallelism as deployed.** Tensor parallelism (different sizes on prefill
-  and decode included), an MoE model's data-parallel attention with expert
+  and decode included), a dense model's data parallelism (each rank an
+  independent engine), an MoE model's data-parallel attention with expert
   parallelism (one server, or one per rank for an external router; tensor
-  parallelism inside each rank included), and native MTP speculative decoding.
+  parallelism inside each rank included), decode context parallelism for MLA
+  models, and native MTP speculative decoding.
+- **KV transfer profiler.** Each request's handoff, transfers and peer clocks
+  are recorded at the connectors, with optional transport counters and
+  endpoint observations, for offline summaries, Perfetto traces and a request
+  explorer (see the [profiler guide](docs/observability/kv_profiler/index.md)).
 - **Router-ready.** vLLM's metrics and KV events come from the real engine,
   so load-aware and prefix-aware routers see what they would see in
   production. The harness in this repository runs unmodified
@@ -141,8 +147,7 @@ A timing provider prices every step. Select it with `--simulation-config`:
 > **vllm-decaf follows AISim.** A model, GPU, quantization, cache format
 > or parallel layout is supported only if it passes both the simulator's own
 > checks and the `aisimulate` provider: what AISim rejects, vllm-decaf
-> rejects too. With that provider, the server refuses to start instead of
-> guessing a number. The other providers do not consult AISim: they
+> rejects too. The other providers do not consult AISim: they
 > remain for tests and for replaying your own measurements, and a
 > configuration that only runs with them is not a supported one. The
 > reverse does not hold either: not every layout AISim can time is
@@ -162,22 +167,23 @@ docker build -f docker/Dockerfile.aisim -t vllm:cpu-aisim .
 
 It times the **published model** you name (`target_model`) at its published
 precision, on `gpu` `a100`, `h100`, `h200` or `b200`. A model or a layout
-AISim has no data for is refused at startup instead of being guessed.
+AISim has no data for is refused, not guessed: at startup for the shapes it
+probes, otherwise when a step reaches it.
 
 | | Supported |
 | :--- | :--- |
-| **Model families** | Llama, Qwen2/2.5, Qwen3 (dense and MoE), Qwen3-VL (text), Qwen3.5 (dense and MoE), Mixtral, gpt-oss, Gemma4, MiniMax-M2, MiMo-V2-Flash, Llama-3.3-Nemotron-Super, Nemotron-H and Nemotron-3, DeepSeek-V3, DeepSeek-V3.2, DeepSeek-V4, GLM-5, Kimi-K2/K2.5, Kimi-K3 |
-| **Layouts** | Tensor parallelism (1, 2, 4 or 8) on one node; for MoE models, data-parallel attention with expert parallelism, each rank on one GPU or tensor-parallel itself (up to 8 GPUs on one host) |
-| **Speculative decoding** | The native single-module MTP of DeepSeek-V3, DeepSeek-V3.2, GLM-5, DeepSeek-V4 and Qwen3.5 (1 to 5 tokens) |
+| **Model families** | Llama 3.1, Qwen3 (dense and MoE), Qwen3-VL (text), Qwen3.5 (dense and MoE), Mixtral, gpt-oss, Gemma4, MiniMax-M2, MiMo-V2-Flash, Muse-Glimmer, Llama-3.3-Nemotron-Super, Nemotron-H and Nemotron-3, DeepSeek-V3, DeepSeek-V3.2, DeepSeek-V4, GLM-5, Kimi-K2/K2.5, Kimi-K3 |
+| **Layouts** | Tensor parallelism (1, 2, 4 or 8); a dense model's data parallelism (each rank an independent tensor-parallel engine, all ranks launched by one server on one host); for MoE models, data-parallel attention with expert parallelism, each rank on one GPU or tensor-parallel itself (up to 8 modeled GPUs, or exactly 16, all ranks on one host); decode context parallelism for dense MLA, DeepSeek-V3.2 and GLM-5 sparse MLA, and qualified GQA models (see [AISim timing](docs/features/simulated_execution/aisimulate.md)) |
+| **Speculative decoding** | The native single-module MTP of DeepSeek-V3, DeepSeek-V3.2, GLM-5, DeepSeek-V4, Qwen3.5 and Nemotron-H (1 to 5 tokens) |
 
-Anything else is refused at startup: pipeline and context parallelism, EPLB,
-data parallelism of a dense model, and a single instance
-whose ranks are spread over several hosts (wide expert parallelism across
+Anything else is refused at startup: pipeline and prefill context
+parallelism, decode context parallelism outside the scope above, EPLB, and a
+single instance whose ranks are spread over several hosts (wide expert parallelism across
 nodes). Wide EP on one host is the supported data-parallel layout above, and
 separate instances, such as prefill and decode, can sit on different hosts.
 
 Which of the supported models also move real KV, over which connector, is listed in the
-[documentation](docs/features/simulated_execution.md#real-kv-transfers).
+[documentation](docs/features/simulated_execution/real_kv_transfers.md#supported-models).
 
 ## First brew
 
@@ -294,19 +300,16 @@ installing them.
   it, not approximated (see [Timing models](#timing-models)).
 - **Latency is as good as the timing provider.** Scheduling, caching and
   transfers run for real; compute time is an estimate. AISim covers the
-  models, GPUs and single-node layouts listed above, and its own
+  models, GPUs and single-host layouts listed above, and its own
   approximations apply.
-- **Real KV transfers run over TCP or RDMA.** They run on the CPU platform;
-  RDMA needs the RDMA devices in each instance's container, and NIXL's
-  libfabric backend stays TCP-only (NIXL selects no verbs devices for it).
-  Pipeline and context parallelism are not covered.
 - **Per-model scope.** Each cache layout is supported for specific
   connectors and parallel layouts; unsupported combinations are refused at
   startup.
 - **Memory.** Real transfers allocate every rank's KV buffers in host
   memory.
-- **Not simulated.** LoRA adapters, pooling and diffusion models, and
-  speculative decoding other than native MTP with real transfers.
+- **Not simulated.** LoRA adapters and pooling and diffusion models. With
+  AISim or real KV transfers, speculative decoding is native single-module MTP
+  only.
 
 The full list, with every supported model, connector and layout, is in
 [docs/features/simulated_execution.md](docs/features/simulated_execution.md).

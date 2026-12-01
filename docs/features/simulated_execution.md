@@ -183,8 +183,10 @@ print(result.summary())  # as vllm bench serve reports them
 | `virtual` | skipped | free | deterministic runs; underestimates host-bound workloads |
 
 - Predicted `host_s` holds the engine thread under every clock.
-- The non-real clocks need an engine from `make_engine()` (which `simulate()`
-  uses), and a run then takes as long as the engine's host work.
+- The non-real clocks need a single process with one rank and an engine from
+  `make_engine()` (which `simulate()` uses), and a run then takes as long as
+  the engine's host work. Served and multi-rank simulations, and real KV
+  transfers, run on the real clock.
   `make_engine()` and `run()` also drive a real engine on the real clock, to
   produce a reference run.
 - [`vllm bench sweep simulate`](../benchmarking/sweeps.md#simulated-sweep)
@@ -247,17 +249,27 @@ simulation_config={
 Tensor, pipeline, data and context (prefill and decode) parallelism run as
 deployed: one simulated worker per rank builds its shard of the model, so
 per-rank KV capacity is vLLM's own; `--kv-cache-memory-bytes` is per rank. No
-collective runs in a step: every rank derives the same timing from the same
-scheduler output.
+model collective runs in a step: every rank derives the same timing from the
+same scheduler output (under an MoE model's data parallelism the ranks only
+exchange their step descriptors).
+
+The [AISim timing provider](simulated_execution/aisimulate.md) and
+[real KV transfers](simulated_execution/real_kv_transfers.md) narrow this:
+they refuse pipeline and prefill context parallelism, and admit decode context
+parallelism for the models and layouts their pages list.
 
 | Parallelism | Behavior |
 | --- | --- |
-| Pipeline | `device_s` is a step's time through the pipeline, split evenly over the stages, so consecutive microbatches overlap. Steps recorded under pipeline parallelism carry the same through-pipeline time. The last stage's host time includes receiving intermediate tensors, which can bound the step rate under load; fit host time to a recording of the same layout. |
-| Data, dense models | Independent engines; DP rank `i > 0` logs to `<log_path>.dp<i>`. |
+| Pipeline (not with AISim or real KV transfers) | `device_s` is a step's time through the pipeline, split evenly over the stages (the stages are assumed balanced), so consecutive microbatches overlap. Steps recorded under pipeline parallelism carry the same through-pipeline time. The last stage's host time includes receiving intermediate tensors, which can bound the step rate under load; fit host time to a recording of the same layout. |
+| Data, dense models | Independent engines; DP rank `i > 0` logs to its own file, `.dp<i>` inserted before the extension (`steps.dp1.jsonl` for a `log_path` of `steps.jsonl`). |
 | Data, MoE models | DP ranks run in lockstep: wherever the real runner synchronizes them, the ranks gather their step descriptors into one joint step, priced once and logged by DP rank 0, busy or idle; each request keeps its DP rank. Joint steps do not record accepted drafts. |
+| Decode context | Within a tensor-parallel group, as vLLM shards the KV cache; the models and layouts are those of [AISim timing](simulated_execution/aisimulate.md) and [Real KV transfers](simulated_execution/real_kv_transfers.md#decode-context-parallelism). |
 
-Only the output rank (last pipeline stage, first tensor-parallel rank) writes
-the step log. On CUDA hosts each rank binds its own device, using a few MB of
+Without real KV transfers, only the output rank (last pipeline stage, first
+tensor-parallel rank) writes the step log. With them, every rank writes its own
+log with its own KV records (see
+[Logs](simulated_execution/real_kv_transfers.md#logs)). Under an MoE model's
+data parallelism, DP rank 0's log holds the joint steps. On CUDA hosts each rank binds its own device, using a few MB of
 its memory.
 
 ## Real KV transfers
@@ -278,7 +290,7 @@ checked against a pattern the producer wrote.
 | Per-rank addresses, TCP and RDMA | [Transports](simulated_execution/real_kv_transfers.md#transports) |
 | Step-log records | [Logs](simulated_execution/real_kv_transfers.md#logs) |
 
-The [KV transfer profiler](../observability/kv_profiler_core.md) records each
+The [KV transfer profiler](../observability/kv_profiler/index.md) records each
 request's handoff, transfers and peer clocks at the connectors and the endpoints,
 for offline Perfetto export and summaries.
 
@@ -317,8 +329,11 @@ docker build -f docker/Dockerfile.cpu --target vllm-openai \
 - **Block size**: the KV block size must be a multiple of 16, a GPU's
   smallest: pass `--block-size` to match the deployment.
 - **Attention backends**: layers still pick the CPU platform's backends and
-  kernels. `--decode-context-parallel-size` above 1 builds for a dense MLA
-  model only, whose CPU backend keeps vLLM's DCP bookkeeping in a simulation.
+  kernels. `--decode-context-parallel-size` above 1 builds in a simulation, whose
+  CPU backend keeps vLLM's DCP bookkeeping, for dense MLA (also with real NIXL
+  transfers) and, with AISim in one instance, for DSA sparse MLA and the
+  qualified GQA models (see
+  [AISim timing](simulated_execution/aisimulate.md)).
   DSA sparse MLA (DeepSeek-V3.2, GLM-5) builds in a simulation only, keeping
   the GPU deployment's FlashMLA sparse backend for its caches (no kernel
   runs).
@@ -354,15 +369,11 @@ its options. The harness runs over TCP; RDMA runs on real nodes, outside it.
 
 - On CUDA hosts each rank needs its own device (but little of its memory); the
   CPU platform has no such limit.
-- Pipeline stages are assumed balanced.
-- No LoRA, pooling or diffusion models, and speculative decoding without
-  adaptive verification only.
-- KV connectors are the native NIXL pull connector and the Mooncake connector,
-  moving real KV between served instances (see
-  [Real KV transfers](#real-kv-transfers)); no KV offloading and no other
-  connector.
-- The `fast_forward` and `virtual` clocks need a single process with one rank;
-  served and multi-rank simulations run on the real clock.
+- No LoRA, pooling or diffusion models. Speculative decoding runs without
+  adaptive verification; AISim and real KV transfers take native single-module
+  MTP only.
+- No KV offloading, and no KV connector other than those of
+  [Real KV transfers](#real-kv-transfers).
 - Token ids are not meaningful; only their counts are.
 - What AISim cannot time is rejected, not approximated (see
   [AISim timing](simulated_execution/aisimulate.md)).
