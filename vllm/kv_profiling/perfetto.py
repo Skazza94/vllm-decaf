@@ -136,8 +136,13 @@ def _transfer_tag(evidence, row):
     """The key a process's transfers are aggregated under, with their
     operation (READ, or a push producer's WRITE), on that process's transfer
     events only (and so on the spans they close); None on any other event."""
-    transfer = row.get("kind") in _TRANSFER_KINDS or (
-        row.get("kind") == "failed" and row.get("transfer"))
+    kind = row.get("kind")
+    # a completion or failure is a transfer's only when it names one (a
+    # Mooncake receive completion names none)
+    if kind in ("complete_observed", "failed"):
+        transfer = bool(row.get("transfer"))
+    else:
+        transfer = kind in _TRANSFER_KINDS
     if transfer and evidence.get("transfer_key"):
         return {"operation": evidence["operation"], "key": evidence["transfer_key"]}
     return None
@@ -1190,8 +1195,8 @@ def main():
                     args.traces, args.calibration or None, reference,
                     args.ucx_protocols or None, args.libfabric_providers or None))
                 status["applied"] = "yes"
-            except ValueError as error:  # e.g. no recorder: no worker to annotate
-                status["applied"] = f"no: worker attribution unavailable: {error}"
+            except ValueError as error:  # no recorder, or a malformed document
+                status["applied"] = f"no: the summary could not use it: {error}"
     export_traces(args.traces, args.output_dir, group, evidence, status)
 
 

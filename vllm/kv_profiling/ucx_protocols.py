@@ -328,7 +328,11 @@ def summarize(logs, profiles=None, run_id=None, coverage=None) -> dict:
     for table in tables:
         label = (table["host"], table["pid"], table["context"], table["ep_config"])
         key = (*label, table["locality"])
-        candidates = recorders.get(table["pid"], [])
+        # UCP workers belong to the NIXL agent of a worker; with one rank the
+        # worker shares its process with the engine's scheduler recorder.
+        candidates = [
+            r for r in recorders.get(table["pid"], []) if r["role"] == "worker"
+        ]
         entry = endpoints.setdefault(
             key,
             {

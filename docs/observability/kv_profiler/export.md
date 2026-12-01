@@ -18,8 +18,9 @@ The format follows the Chrome Trace Event conventions.
 
 | Option | Meaning |
 |---|---|
+| `--output-dir` | Required: the directory the Perfetto documents are written to |
 | `--calibration` | A saved clock mapping, repeated: the `calibration-N.json` files the consumer's scheduler saves (its `calibration.json` is the peer list naming them) |
-| `--reference-clock UUID` | Optional: the reference clock |
+| `--reference-clock UUID` | Optional: the clock generation (a recorder's `clock_id`) to project onto; by default the first calibration's local generation |
 | `--ucx-protocols` | UCX protocol table documents, repeated; see [Carry the transport evidence](#carry-the-transport-evidence) |
 | `--libfabric-providers` | LIBFABRIC provider documents, repeated |
 | `--transport-evidence` | Carry the transport evidence when the only evidence is the collector captures passed among the traces |

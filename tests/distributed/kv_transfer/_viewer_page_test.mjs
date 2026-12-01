@@ -68,6 +68,10 @@ function fakeElement(id) {
   if (id === "runsel") {
     el.value = "0";
   }
+  // the panels start hidden, as in the page; their buttons open them
+  if (id === "cfgpanel" || id === "trpanel") {
+    el.hidden = true;
+  }
   return el;
 }
 
@@ -107,6 +111,21 @@ try {
   const driver = `
     ;await new Promise(r => setTimeout(r, 50));
     report.booted = document.getElementById("runkv").innerHTML.length > 0;
+    const configFetches = () => globalThis.fetched.filter(p => p.startsWith("/api/config"));
+    // nothing is fetched or rendered for a closed panel; its button opens it
+    report.closedPanelsIdle = configFetches().length === 0
+      && document.getElementById("trtbl").innerHTML === "";
+    const click = async id => {
+      const button = document.getElementById(id);
+      await button.listeners.click[0]({ currentTarget: button });
+    };
+    await click("trbtn");
+    await click("cfgbtn");
+    await new Promise(r => setTimeout(r, 20));
+    report.panelsOpened = !document.getElementById("trpanel").hidden
+      && !document.getElementById("cfgpanel").hidden;
+    // the config panel is plain text: names are shown as written
+    report.configText = document.getElementById("cfgbody").textContent;
     // the transport panel lists each worker with its READ key
     report.transportRows =
       (document.getElementById("trtbl").innerHTML.match(/<tr><td/g) || []).length;
@@ -114,7 +133,6 @@ try {
     report.transportObservations = document.getElementById("trdiag").textContent;
     // the config panel is keyed by the selected run: switching runs fetches
     // that run's configuration again
-    const configFetches = () => globalThis.fetched.filter(p => p.startsWith("/api/config"));
     report.configFetchedFirst = configFetches().some(p => p.includes("run=0"));
     document.getElementById("runsel").listeners.change[0]({ target: { value: "1" } });
     await new Promise(r => setTimeout(r, 150));

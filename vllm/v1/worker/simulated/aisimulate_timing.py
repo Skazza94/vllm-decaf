@@ -530,8 +530,9 @@ class AisimulateTimingProvider:
     inside its tensor-parallel group without data parallelism, with
     vLLM's default merge (`ag_rs`, no Q
     replication). Anything else is refused, as are pipeline and prefill
-    context parallelism, EPLB and speculative decoding other than
-    DeepSeek-V3's or DeepSeek-V4's native single-module MTP. A multimodal
+    context parallelism, EPLB and speculative decoding other than the
+    native single-module MTP of the `MTP_TARGETS` (DeepSeek-V3, DeepSeek-V3.2,
+    GLM-5, DeepSeek-V4, Qwen3.5 and Nemotron-H). A multimodal
     model is timed as its language model, served without multimodal
     inputs."""
 

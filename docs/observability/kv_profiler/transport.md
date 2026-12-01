@@ -1,9 +1,9 @@
 # Transport derivation and evidence
 
-The recorder never labels its events with a transport. Instead, each process
-records which transports its configuration allows, and the offline summary can
-add evidence of what the process actually used. Read this page when you want
-to know whether your KV reads went over TCP or RDMA.
+The recorder never labels its events with a transport. Instead, each scheduler
+and worker recorder records which transports its configuration allows, and the
+offline summary can add evidence of what the process actually used. Read this
+page when you want to know whether your KV transfers went over TCP or RDMA.
 
 The three kinds of evidence each have their own section below:
 
@@ -329,8 +329,10 @@ mean one worker.
   table is counted and loses only itself: the next one is still parsed.
 - A table that does not parse is counted under `unparsed`, with its reason,
   never dropped silently.
-- A PID that matches more than one recorder (a PID reused across runs) stays
-  unjoined, with `recorder_candidates` counting the matches.
+- Only worker recorders are candidates: a single-rank engine's worker shares
+  its process with the scheduler's recorder.
+- A PID that matches more than one worker recorder (a PID reused across runs)
+  stays unjoined, with `recorder_candidates` counting the matches.
 - Unreadable or malformed recorder metadata is skipped and listed
   (`recorders_skipped`), never fatal.
 
@@ -525,7 +527,10 @@ path a READ can take.
 These never become process-proven:
 
 - **Handshakes** keep the declared key: a handshake includes NIXL's ZeroMQ/TCP
-  metadata exchange and remote-agent setup, not only the KV transport.
+  metadata exchange and remote-agent setup, not only the KV transport. A
+  proven key's transfer aggregate therefore has no `handshake_duration_ns`
+  samples; the handshakes stay in `aggregates.handshakes` under the declared
+  key.
 - **Producer-only workers, several backends, TENT and the classic Mooncake
   engine** keep their keys: byte counters are process totals, and TENT can
   choose among its enabled transports per transfer.
@@ -584,7 +589,8 @@ The protocol decides whose lane carries the bytes (UCX 1.22):
 
 - **`zero-copy` and `copy-out`** are RMA reads on the worker's own lane.
 - **`software emulation`** sends a request on that lane, and the responder
-  sends the bytes back on its own endpoint. Then every peer the worker read
+  sends the bytes back on its own endpoint. Then the worker's capture must
+  show no loss (a lost READ could hide a peer), and every peer the worker read
   from must match, through the NIXL agent its completed handshake names,
   exactly one input worker of that engine and rank. That peer's effective
   `UCX_TLS` must be known complete (recorded with a `print_bound` it stays

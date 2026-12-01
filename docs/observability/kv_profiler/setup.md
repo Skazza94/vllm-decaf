@@ -8,7 +8,7 @@ record, the configuration options, and how peer clocks are aligned.
 - Linux tmpfs and GIL-enabled CPython.
 - The native recorder extension, `vllm._kv_profiler`, built into the installed
   `vllm` package (see [Building the native recorder](#building-the-native-recorder)).
-- Room in `shared_dir` for one ring per recording process (see
+- Room in `shared_dir` for one ring per recorder (see
   [Shared memory](#shared-memory)).
 
 ## Building the native recorder
@@ -39,9 +39,10 @@ cmake --install build/kv-profiler
 
 ## Shared memory
 
-Each recording process (every scheduler, worker and API server) allocates its
+Each recorder (every scheduler, worker and API-server frontend) allocates its
 ring in `shared_dir` (`/dev/shm` by default) when the profiler starts: 17.25 MiB
-at the default sizes.
+at the default sizes. One process can hold several: with one rank, the
+engine-core process holds both the scheduler's and the worker's.
 
 Docker's default `/dev/shm` (64 MB) holds three, fewer than a tensor-parallel
 server opens. Give containers a larger one (`docker run --shm-size`) or lower
@@ -67,8 +68,8 @@ built.
 | `flush` | `background` | `background` drains the ring while the run serves; `end` drains only at close (see [Library internals](internals.md)) |
 | `shutdown_timeout_s` | 2 | Each recorder's close deadline, in (0, 10] seconds |
 | `step_window_s` | 1.0 | Length of the step rollup windows, [0, 60] seconds; 0 disables the rollups |
-| `clock` | true | Whether peer clocks are calibrated |
-| `clock_port_offset` | 1000 | Added to the connector's side-channel port to give the clock server's port, 1..65535 |
+| `clock` | true | Whether clock servers start and peers are calibrated |
+| `clock_port_offset` | 1000 | NIXL: added to the connector's side-channel port to give the clock server's port, 1..65535 (Mooncake's clock servers take an ephemeral port) |
 | `clock_samples` | 7 | Exchanges per calibration, 1..32 |
 | `clock_max_peers` | 64 | Bound on the calibrated peer table, 1..256 |
 | `clock_end_budget_s` | 2 | Budget for the end calibration at shutdown, in (0, 10] seconds, capped by `shutdown_timeout_s` |
@@ -77,7 +78,8 @@ built.
 | `context` | `{}` | Caller metadata copied into each recorder's metadata, at most 2 KiB as JSON |
 | `probes` | `{}` | L3 endpoint probes; only at `l3` (see [Endpoint observer](observer.md)) |
 
-The native mapping rejects total ring sizes above 256 MiB.
+The native mapping (ring, identity slots, identity storage and handle slots)
+rejects a total above 256 MiB.
 
 ## Clocks
 

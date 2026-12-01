@@ -11,6 +11,7 @@ more. Only evidence of the transport in use resolves one (see the summary).
 
 import contextlib
 import os
+import re
 import sys
 from typing import Any
 
@@ -106,6 +107,69 @@ def _engine_config_items(engine_config, environment):
 _UCX_VALUES = ("UCX_TLS", "UCX_PROTO_INFO", "UCX_LOG_FILE")
 
 
+_UCX_LIBRARY = re.compile(r"lib(ucp|ucs)(?:-[0-9a-f]+)?\.so(?:\.[0-9.]+)?")
+
+
+def _mapped_ucx(maps_lines):
+    """The UCX libraries in ``/proc/self/maps`` lines, by kind (``ucp``,
+    ``ucs``): each mapped file as (path, deleted). The pathname is everything
+    after the five fixed fields (it may hold spaces); a file unlinked while
+    mapped is marked `` (deleted)`` and still counts as loaded."""
+    found: dict[str, set[tuple[str, bool]]] = {"ucp": set(), "ucs": set()}
+    for line in maps_lines:
+        fields = line.rstrip("\n").split(maxsplit=5)
+        if len(fields) < 6 or not fields[5].startswith("/"):
+            continue
+        path, deleted = fields[5], fields[5].endswith(" (deleted)")
+        if deleted:
+            path = path[: -len(" (deleted)")]
+        match = _UCX_LIBRARY.fullmatch(os.path.basename(path))
+        if match:
+            found[match.group(1)].add((path, deleted))
+    return found
+
+
+def _named(mapped):
+    return sorted(f"{path} (deleted)" if deleted else path for path, deleted in mapped)
+
+
+def _unique_libucp(found):
+    """(path, None) for the one libucp mapped from a file still on disk, else
+    (None, reason): several loaded copies are not guessed between."""
+    if not found["ucp"]:
+        return None, "UCX is not loaded in this process"
+    if len(found["ucp"]) > 1:
+        return None, f"several libucp are loaded: {_named(found['ucp'])}"
+    ((path, deleted),) = found["ucp"]
+    if deleted:
+        return None, f"libucp is mapped from a deleted file: {path}"
+    return path, None
+
+
+def ucx_library(maps_lines):
+    """The one libucp this process mapped: (path, None) or (None, reason)."""
+    return _unique_libucp(_mapped_ucx(maps_lines))
+
+
+def ucx_libraries(maps_lines):
+    """The libucp and libucs this process mapped, from ``/proc/self/maps``
+    lines: (libucp path, libucs path, None), or (None, None, reason). The
+    names match a system install (``libucp.so.0``) and a wheel's bundled copy
+    (``libucp-<hash>.so.0``); libucs must be the one beside libucp, and
+    several loaded installations (deleted mappings included) are not guessed
+    between."""
+    found = _mapped_ucx(maps_lines)
+    ucp, reason = _unique_libucp(found)
+    if reason is not None:
+        return None, None, reason
+    beside = [(path, deleted) for path, deleted in found["ucs"]
+              if os.path.dirname(path) == os.path.dirname(ucp)]  # fmt: skip
+    if len(beside) != 1 or beside[0][1]:
+        return None, None, (f"no single libucs on disk beside {ucp}: "
+                            f"{_named(found['ucs'])}")  # fmt: skip
+    return ucp, beside[0][0], None
+
+
 def _ucx_config(items=()):
     """UCX_TLS, UCX_PROTO_INFO and UCX_LOG_FILE as UCX itself gives them in this
     process: its configuration reader (environment, then its ucx.conf files
@@ -121,12 +185,9 @@ def _ucx_config(items=()):
 
     try:
         with open("/proc/self/maps") as maps:
-            paths = [fields[-1] for fields in (line.split() for line in maps)
-                     if len(fields) >= 6]  # fmt: skip
-        path = next((p for p in paths if "/libucp.so" in p), None)
-        ucs_path = next((p for p in paths if "/libucs.so" in p), None)
-        if path is None or ucs_path is None:
-            return None, "UCX is not loaded in this process"
+            path, ucs_path, reason = ucx_libraries(maps)
+        if reason is not None:
+            return None, reason
         ucp = ctypes.CDLL(path, mode=os.RTLD_NOLOAD)
         ucs = ctypes.CDLL(ucs_path, mode=os.RTLD_NOLOAD)
         ucs.ucs_global_opts_print.argtypes = [ctypes.c_void_p, ctypes.c_int]

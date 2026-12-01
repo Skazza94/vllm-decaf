@@ -880,8 +880,8 @@ def test_real_smoke_run_builds():
 
 
 def test_page_click_handlers(viewer_module, l1_run):
-    """The actual page JS: boot, dot click, record expand — under a minimal
-    DOM stub, exercising the served viewer.html itself."""
+    """The actual page JS: boot, the panel buttons, dot click, record expand
+    — under a minimal DOM stub, exercising the served viewer.html itself."""
     node_src = Path(__file__).with_name("_viewer_page_test.mjs")
     if not node_src.exists():
         pytest.fail("page test harness missing")
@@ -890,10 +890,14 @@ def test_page_click_handlers(viewer_module, l1_run):
         pytest.skip("Node.js is not installed: the page's JavaScript cannot run here")
     page = (VIEWER.parent / "viewer.html").resolve()
     run, _ = l1_run
+    config = run.api_config()
+    # a document path with characters HTML would escape: the panel is text
+    config["ucx_protocols"] = [{"path": "ucx-protocols/a&b<1>.json",
+                                "document": {}}]  # fmt: skip
     payload = {
         "run": run.api_run(),
         "data": run.api_data(),
-        "config": run.api_config(),
+        "config": config,
         "records": run.api_records(
             run.request_rows[0]["key"]["scheduler_process_id"],
             run.request_rows[0]["key"]["request"], 0,
@@ -907,6 +911,9 @@ def test_page_click_handlers(viewer_module, l1_run):
     assert out.returncode == 0, out.stdout + out.stderr
     report = json.loads(out.stdout)
     assert report["booted"] is True
+    assert report["closedPanelsIdle"] and report["panelsOpened"]
+    assert "── ucx-protocols ucx-protocols/a&b<1>.json" in report["configText"]
+    assert "&amp;" not in report["configText"]
     assert report["dotClickSelected"] is True
     assert report["recordExpanded"] is True
     assert report["recordCollapsed"] is True

@@ -1072,7 +1072,11 @@ def _ucx_read_proof(source, entry, rows, documents, sources):
     if not emulated:
         return proof, None
     # The responder sends an emulated GET's bytes on its own endpoint: every
-    # producer read from must be one input worker allowing only that kind.
+    # producer read from must be one input worker allowing only that kind,
+    # and only a capture without loss shows every producer it read from.
+    if source.capture["loss"]:
+        return None, ("an emulated GET needs every producer read from, and the "
+                      "capture shows loss")  # fmt: skip
     peers = {(t["peer"], t["source_rank"]) for t in source.transfers}
     if not peers or any(peer is None for peer, _ in peers):
         return None, "a READ names no peer"
@@ -2778,6 +2782,12 @@ def _aggregates(sources, transfers):
             bucket["bytes_sum"] += item["bytes"]
             bucket["bytes_samples"] += 1
         for metric in _DURATION_KEYS + ("throughput_bytes_per_s",):
+            # a handshake keeps the declared key (it is not only the KV
+            # transport): never aggregated under a process-proven READ key
+            if metric == "handshake_duration_ns" and (
+                source.read_transport != source.transport
+            ):
+                continue
             if item[metric] is not None:
                 bucket[metric].append(item[metric])
     transfer_buckets = {}

@@ -14,7 +14,7 @@ start no profiler helpers and record no events.
 | Level | What it records | How to enable it |
 | --- | --- | --- |
 | L1 | Connector events: handoffs, handshakes, transfers, notifications, failures, request identities, step timelines, peer clocks | `network_profiler.level: l1` on both instances ([connector adapters](connectors.md)) |
-| L2 | Transport counters scraped from each engine's metrics endpoint, outside the serving processes | The separate [transport metrics collector](collector.md), run beside the serving instances with the same run ID |
+| L2 | Transport counters from TENT's `/metrics` or NIXL's telemetry exporter, scraped from outside the serving processes | The separate [transport metrics collector](collector.md), run beside the serving instances with the same run ID |
 | L3 | L1, plus endpoint observations: TCP sockets, network interfaces, RDMA ports and queue pairs, threads, interrupts, optional TCP eBPF events | `network_profiler.level: l3` with a `probes` object, and an external [endpoint observer](observer.md) |
 
 ## Quick start
@@ -26,17 +26,27 @@ start no profiler helpers and record no events.
 
     ```json
     {"kv_connector_extra_config": {"network_profiler": {
-      "level": "l1", "run_id": "<UUID shared by P and D>", "output_dir": "/profiles",
-      "clock_port_offset": 1000}}}
+      "level": "l1", "run_id": "<UUID shared by P and D>", "output_dir": "/profiles"}}}
     ```
 
-3. Serve the workload, then stop the servers. Each recording process writes its
-   own capture under `<output_dir>/<run id>/<process id>/`.
+3. Serve the workload, then stop the servers, giving every recorder time to
+   close. vLLM's default `--shutdown-timeout 0` kills the processes before they
+   do:
+    - set `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` above the profiler's close
+      deadlines, for the engine-core process's recorders (see
+      [Engine shutdown](connectors.md#engine-shutdown));
+    - with several API server processes (data parallelism launches one per DP
+      rank by default), also start the server with a positive
+      `--shutdown-timeout`, for the frontend recorders (see
+      [Shutdown with data parallelism](connectors.md#shutdown-with-data-parallelism)).
+
+    Each recorder writes its own capture under
+    `<output_dir>/<run id>/<process id>/`.
 4. Analyze the captures:
     - `python -m vllm.kv_profiling.summary` for per-request and per-transfer
       tables ([summarizing a run](analysis.md));
-    - `python -m vllm.kv_profiling.perfetto` for a trace to open in Perfetto,
-      and `tools/kv-profiler-viewer` to explore requests in a browser
+    - `python -m vllm.kv_profiling.perfetto` on the captures' `events.jsonl`
+      files, with `--output-dir`, for a trace to open in Perfetto, and `tools/kv-profiler-viewer` to explore requests in a browser
       ([Perfetto export and the request explorer](export.md)).
 
 ## Guide

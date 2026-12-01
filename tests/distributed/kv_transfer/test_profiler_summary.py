@@ -3026,13 +3026,15 @@ def ucx_entry(value="tcp,self", logging=_PRINTING):
 def ucx_read_pair(recorders, tmp_path, ranges, *, consumer=None,
                   producer="tcp,self", produced=True, kv_role="kv_consumer",
                   change=None, extra=None, agent="agent-p",
-                  producer_effective=None):  # fmt: skip
+                  producer_effective=None, lossy=False,
+                  no_documents=False):  # fmt: skip
     """A UCX consumer (NIXL agent ``AGENT``) that handshook with producer
     engine ``engine-p`` rank 0 (agent ``agent-p``) and READ one block from it,
     the producer's recorder (its effective UCX_TLS ``producer``; left out when
     not ``produced``), and a covered ucx_protocols document whose consumer GET
     table holds ``ranges``, updated by ``change(document, consumer_meta)``;
-    ``extra(document)`` gives more documents."""
+    ``extra(document)`` gives more documents; a ``lossy`` consumer capture
+    ends with a dropped record."""
     run_id = str(uuid4())
     outputs, metas = [], {}
     roles = [("consumer", kv_role)] + ([("producer", "kv_producer")] if produced
@@ -3055,6 +3057,14 @@ def ucx_read_pair(recorders, tmp_path, ranges, *, consumer=None,
             write_batch(recorder.record, 0x10, {"r-1": (4096, 1)}, peer="engine-p")
         recorder.close()
         adapter_summary(recorder)
+        if lossy and name == "consumer":
+            events = recorder.output_dir / "events.jsonl"
+            rows = [json.loads(line) for line in events.read_text().splitlines()]
+            for row in rows:
+                if row.get("type") == "end":
+                    row["stats"]["drop_full"] = 1
+                    row["complete"] = False
+            events.write_text("".join(json.dumps(row) + "\n" for row in rows))
         outputs.append(recorder.output_dir)
         metas[name] = json.loads((recorder.output_dir / "events.jsonl")
                                  .read_text().splitlines()[0])  # fmt: skip
@@ -3078,7 +3088,7 @@ def ucx_read_pair(recorders, tmp_path, ranges, *, consumer=None,
         path = tmp_path / f"ucx{index}.json"
         path.write_text(json.dumps(item))
         paths.append(str(path))
-    summary = summarize(outputs, ucx_protocols=paths)
+    summary = summarize(outputs, ucx_protocols=None if no_documents else paths)
     entry = summary["sources"][0]["transport"][0]
     return summary, entry, metas
 
@@ -3093,7 +3103,8 @@ def test_an_emulated_tcp_get_is_proven_by_the_tables_and_its_producer(
 ):
     """Software-emulated GETs on TCP, and the one producer read from allows
     only TCP between processes: the READ is keyed process-proven, the
-    handshake keeps the declared key, and the READ counts once."""
+    handshake keeps the declared key (its duration is not aggregated under the
+    proven one), and the READ counts once."""
     summary, entry, metas = ucx_read_pair(recorders, tmp_path, [proven_range("tcp")],
                                           agent=agent)  # fmt: skip
     assert _read_keys(summary) == ["UCX/tcp (process-proven)"], entry.get(
@@ -3105,6 +3116,26 @@ def test_an_emulated_tcp_get_is_proven_by_the_tables_and_its_producer(
     assert sorted(summary["aggregates"]["handshakes"]) == ["UCX/unknown"]
     (bucket,) = summary["aggregates"]["transfers"].values()
     assert bucket["count"] == len(summary["transfers"]) == 1
+    (transfer,) = summary["transfers"]
+    assert transfer["handshake_duration_ns"] is not None
+    assert bucket["handshake_duration_ns"]["samples"] == 0
+
+
+def test_an_emulated_get_is_not_proven_from_a_capture_with_loss(
+    recorders, tmp_path
+):
+    """An emulated GET's proof checks every producer the worker read from;
+    a capture that lost records could hide one, so it proves nothing."""
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path, [proven_range("tcp")],
+                                      lossy=True)  # fmt: skip
+    assert _read_keys(summary) == ["UCX/unknown"]
+    assert "capture shows loss" in entry["read_proof_missing"]
+    # a GET on the worker's own lane needs no producer: loss does not matter
+    ranges = [proven_range("rc_mlx5", description="zero-copy")]
+    summary, _, _ = ucx_read_pair(recorders, tmp_path / "rma", ranges,
+                                  consumer=ucx_entry("rc,self"),
+                                  lossy=True)  # fmt: skip
+    assert _read_keys(summary) == ["UCX/rdma (process-proven)"]
 
 
 def test_an_rma_read_is_proven_by_the_readers_own_lane(recorders, tmp_path):
@@ -3304,8 +3335,16 @@ def test_gaps_confined_to_other_workers_do_not_block_the_proof(recorders, tmp_pa
 def test_a_producer_only_worker_and_absent_evidence_are_left_as_declared(
     recorders, tmp_path
 ):
+    """A producer-only worker posts no READ, and a consumer given no evidence
+    of its backend has nothing to prove from: both keep their declared key,
+    with no proof and no reason one is missing."""
     summary, entry, _ = ucx_read_pair(recorders, tmp_path, [proven_range("tcp")],
                                       kv_role="kv_producer")  # fmt: skip
+    assert "read_proof" not in entry and "read_proof_missing" not in entry
+    summary, entry, _ = ucx_read_pair(recorders, tmp_path / "absent",
+                                      [proven_range("tcp")],
+                                      no_documents=True)  # fmt: skip
+    assert _read_keys(summary) == ["UCX/unknown"]
     assert "read_proof" not in entry and "read_proof_missing" not in entry
 
 
@@ -3409,7 +3448,8 @@ def test_the_trace_export_keeps_worker_evidence_with_the_process(
     recorders, tmp_path, monkeypatch
 ):
     """With the summary's resolution, a worker's process-scope evidence is on
-    its process metadata event; only its transfer events, and the transfer
+    one process-scoped instant, never on a metadata event; only its transfer
+    events, and the transfer
     spans they close, carry the key and operation its transfers are
     aggregated under; a handshake keeps its recorded transport. Without it,
     neither appears."""
@@ -3470,12 +3510,29 @@ def test_the_trace_export_keeps_worker_evidence_with_the_process(
         "transport", {}) or "transport_evidence" in (e.get("args") or {})]
 
 
+def test_only_events_of_a_transfer_carry_its_transfer_key():
+    """A completion or failure carries the process's transfer key only when it
+    names a transfer: a Mooncake worker that also receives records receive
+    completions without one, and they are not its WRITEs."""
+    from vllm.kv_profiling.perfetto import _transfer_tag
+
+    evidence = {"operation": "WRITE", "transfer_key": "MOONCAKE/tcp"}
+    tag = {"operation": "WRITE", "key": "MOONCAKE/tcp"}
+    for kind in ("transfer_bind", "post_return", "transfer_retire"):
+        assert _transfer_tag(evidence, {"kind": kind, "transfer": 3}) == tag
+    for kind in ("complete_observed", "failed"):
+        assert _transfer_tag(evidence, {"kind": kind, "transfer": 3}) == tag
+        assert _transfer_tag(evidence, {"kind": kind, "transfer": 0}) is None
+    assert _transfer_tag(evidence, {"kind": "handshake_begin"}) is None
+    assert _transfer_tag({"transfer_key": None}, {"kind": "transfer_bind"}) is None
+
+
 def test_the_export_cli_says_what_evidence_was_requested_and_applied(
     recorders, tmp_path, monkeypatch
 ):
     """The documents supplied resolve the key; the flag with no evidence input
     is requested but not applied; collector captures with no recorder export
-    as before, worker attribution reported unavailable."""
+    as before, reported as evidence the summary could not use."""
     from vllm.kv_profiling import perfetto
 
     ucx_read_pair(recorders, tmp_path / "run", [proven_range("tcp")])
@@ -3508,7 +3565,7 @@ def test_the_export_cli_says_what_evidence_was_requested_and_applied(
     ]) + "\n")  # fmt: skip
     status, events = cli("collector", str(collector), "--transport-evidence")
     assert status["supplied"]["collectors"] == 1
-    assert status["applied"].startswith("no: worker attribution unavailable")
+    assert status["applied"].startswith("no: the summary could not use it")
     assert events
 
 

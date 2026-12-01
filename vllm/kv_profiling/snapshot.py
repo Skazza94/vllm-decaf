@@ -127,16 +127,11 @@ def _version(distribution: str) -> str | None:
 def _ucx_version() -> str | None:
     """UCX's own version string, only if this process already loaded libucp
     (loading it here would change the process)."""
+    from .transport import ucx_library
+
     try:
         with open("/proc/self/maps") as maps:
-            path = next(
-                (
-                    line.split()[-1]
-                    for line in maps
-                    if "/libucp.so" in line and line.split()[-1].startswith("/")
-                ),
-                None,
-            )
+            path = ucx_library(maps)[0]
     except OSError:
         return None
     if path is None:

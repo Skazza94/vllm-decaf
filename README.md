@@ -89,7 +89,7 @@ next scheduling decisions.
   independent engine), an MoE model's data-parallel attention with expert
   parallelism (one server, or one per rank for an external router; tensor
   parallelism inside each rank included), decode context parallelism for MLA
-  models, and native MTP speculative decoding.
+  and qualified GQA models, and native MTP speculative decoding.
 - **KV transfer profiler.** Each request's handoff, transfers and peer clocks
   are recorded at the connectors, with optional transport counters and
   endpoint observations, for offline summaries, Perfetto traces and a request
@@ -173,7 +173,7 @@ probes, otherwise when a step reaches it.
 | | Supported |
 | :--- | :--- |
 | **Model families** | Llama 3.1, Qwen3 (dense and MoE), Qwen3-VL (text), Qwen3.5 (dense and MoE), Mixtral, gpt-oss, Gemma4, MiniMax-M2, MiMo-V2-Flash, Muse-Glimmer, Llama-3.3-Nemotron-Super, Nemotron-H and Nemotron-3, DeepSeek-V3, DeepSeek-V3.2, DeepSeek-V4, GLM-5, Kimi-K2/K2.5, Kimi-K3 |
-| **Layouts** | Tensor parallelism (1, 2, 4 or 8); a dense model's data parallelism (each rank an independent tensor-parallel engine, all ranks launched by one server on one host); for MoE models, data-parallel attention with expert parallelism, each rank on one GPU or tensor-parallel itself (up to 8 modeled GPUs, or exactly 16, all ranks on one host); decode context parallelism for dense MLA, DeepSeek-V3.2 and GLM-5 sparse MLA, and qualified GQA models (see [AISim timing](docs/features/simulated_execution/aisimulate.md)) |
+| **Layouts** | Tensor parallelism (1, 2, 4 or 8); a dense model's data parallelism (each rank an independent tensor-parallel engine; with real KV transfers, all ranks launched by one server on one host); for MoE models, data-parallel attention with expert parallelism, each rank on one GPU or tensor-parallel itself (up to 8 modeled GPUs, or exactly 16, all ranks on one host); decode context parallelism for dense MLA, DeepSeek-V3.2 and GLM-5 sparse MLA, and qualified GQA models (see [AISim timing](docs/features/simulated_execution/aisimulate.md)) |
 | **Speculative decoding** | The native single-module MTP of DeepSeek-V3, DeepSeek-V3.2, GLM-5, DeepSeek-V4, Qwen3.5 and Nemotron-H (1 to 5 tokens) |
 
 Anything else is refused at startup: pipeline and prefill context

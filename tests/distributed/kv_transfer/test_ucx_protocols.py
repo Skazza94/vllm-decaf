@@ -150,12 +150,12 @@ def test_the_cli_joins_each_process_to_its_recorder(tmp_path):
 
 
 
-def _write_recorder(root, run, process, pid, rank):
+def _write_recorder(root, run, process, pid, rank, role="worker"):
     directory = root / run / process
     directory.mkdir(parents=True)
     (directory / "events.jsonl").write_text(
         json.dumps({"pid": pid, "run_id": run, "process_id": process,
-                    "context": {"role": "worker", "rank": rank}}) + "\n"  # fmt: skip
+                    "context": {"role": role, "rank": rank}}) + "\n"  # fmt: skip
     )
 
 
@@ -235,6 +235,22 @@ def test_a_reused_pid_joins_only_the_selected_run(tmp_path):
     recorder, _ = joined(profiles=profiles / "older")
     assert recorder["process_id"] == "proc-old"
 
+
+
+def test_a_single_rank_engines_tables_join_its_worker_not_its_scheduler(tmp_path):
+    """With one rank, vLLM's in-process executor runs the worker inside the
+    engine-core process, so the scheduler's recorder shares its PID. UCP
+    workers belong to the worker's NIXL agent: the table joins the worker."""
+    profiles = tmp_path / "profiles"
+    _write_recorder(profiles, "run", "proc-scheduler", 82, 0, role="scheduler")
+    _write_recorder(profiles, "run", "proc-worker", 82, 0)
+    log = tmp_path / "decode.log"
+    _write_log(log, _table(82, "1700000000.7", "vllm inter-node cfg#1", GET,
+                           HEADER, [["0..inf", "zero-copy", "tcp/kv1"]]))  # fmt: skip
+    (entry,) = ucx_protocols.summarize([log], profiles, "run")[
+        "endpoint_configurations"]
+    assert entry["recorder"]["process_id"] == "proc-worker"
+    assert entry["recorder_candidates"] == 1
 
 
 def test_a_table_frame_is_counted_even_when_its_title_does_not_parse():

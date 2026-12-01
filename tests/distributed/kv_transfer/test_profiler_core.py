@@ -2227,6 +2227,47 @@ def test_the_effective_ucx_tls_and_its_unknown_case(monkeypatch):
     assert entry["effective"] == {"unknown": "UCX is not loaded in this process"}
 
 
+def test_ucx_is_found_under_a_system_or_a_wheels_library_names():
+    """UCX's libraries are found whether installed on the system
+    (``libucp.so.0``) or bundled by a wheel under hashed names
+    (``libucp-<hash>.so.0``, as NIXL's PyPI wheel ships them), in a directory
+    whose name holds spaces; libucs must sit beside libucp to read UCX's
+    configuration, and several loaded copies, a deleted one among them, are
+    not guessed between."""
+    from vllm.kv_profiling.transport import ucx_libraries, ucx_library
+
+    def maps(*paths):
+        return [f"7f00-7f10 r-xp 00000000 08:01 {i}                    {path}\n"
+                for i, path in enumerate(paths)] + [
+            "7f20-7f30 rw-p 00000000 00:00 0 \n",
+            "7f40-7f50 r-xp 00000000 08:01 9 /usr/lib/libucpx.so.1\n",
+        ]  # fmt: skip
+
+    system = ("/opt/ucx/lib/libucp.so.0.0.0", "/opt/ucx/lib/libucs.so.0.0.0")
+    assert ucx_libraries(maps(*system)) == (*system, None)
+    wheel = ("/my venv/site-packages/nixl_cu12.libs/libucp-b39b3ed9.so.0.0.0",
+             "/my venv/site-packages/nixl_cu12.libs/libucs-14c218c5.so.0.0.0")
+    assert ucx_libraries(maps(*wheel)) == (*wheel, None)
+    assert ucx_library(maps(*wheel)) == (wheel[0], None)
+    assert ucx_libraries(maps())[2] == "UCX is not loaded in this process"
+    assert ucx_libraries(maps("/usr/lib/libucp.so"))[2].startswith(
+        "no single libucs on disk beside")
+    # two installations loaded: neither is chosen, whatever their order
+    for both in (maps(*wheel, *system), maps(*system, *wheel)):
+        assert ucx_libraries(both)[2].startswith("several libucp are loaded")
+        assert ucx_library(both)[1].startswith("several libucp are loaded")
+    # an installation unlinked while mapped is still loaded
+    deleted = maps(f"{wheel[0]} (deleted)", f"{wheel[1]} (deleted)", *system)
+    assert ucx_libraries(deleted)[2].startswith("several libucp are loaded")
+    alone = maps(f"{system[0]} (deleted)", system[1])
+    assert ucx_library(alone)[1].startswith("libucp is mapped from a deleted")
+    # a split installation: its libucp alone gives the version, but UCX's
+    # configuration needs the libucs beside it
+    split = maps(system[0], "/usr/lib/libucs.so.0")
+    assert ucx_library(split) == (system[0], None)
+    assert ucx_libraries(split)[2].startswith("no single libucs on disk beside")
+
+
 def test_a_value_at_ucxs_print_bound_is_unknown(monkeypatch):
     """UCX cuts a printed value at its print bound without saying so: a
     UCX_TLS (or a logging value) reaching it is not known in full."""

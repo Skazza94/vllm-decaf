@@ -256,7 +256,9 @@ exchange their step descriptors).
 The [AISim timing provider](simulated_execution/aisimulate.md) and
 [real KV transfers](simulated_execution/real_kv_transfers.md) narrow this:
 they refuse pipeline and prefill context parallelism, and admit decode context
-parallelism for the models and layouts their pages list.
+parallelism for the models and layouts their pages list. On the CPU platform,
+decode context parallelism is limited in every simulation (see
+[What the CPU platform keeps](#what-the-cpu-platform-keeps-from-the-gpu-deployment)).
 
 | Parallelism | Behavior |
 | --- | --- |

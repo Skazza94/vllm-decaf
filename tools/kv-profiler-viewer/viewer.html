@@ -226,16 +226,16 @@ async function config() {
   if (run !== RUN) return;  // another run was selected meanwhile
   const parts = [];
   for (const c of cfg.configs) {
-    parts.push(`── capture ${c.layer} ${c.process_id || ""} (${esc(c.role || "")})`);
+    parts.push(`── capture ${c.layer} ${c.process_id || ""} (${c.role || ""})`);
     parts.push(JSON.stringify(c.metadata_config ?? c.metadata?.config ?? null, null, 1));
   }
   for (const doc of cfg.ucx_protocols) {
-    parts.push(`── ucx-protocols ${esc(doc.path)}`);
+    parts.push(`── ucx-protocols ${doc.path}`);
     parts.push(JSON.stringify(doc.document, null, 1));
   }
   if (!cfg.ucx_protocols.length) parts.push("── UCX protocol selection: not captured");
   for (const doc of cfg.libfabric_providers) {
-    parts.push(`── libfabric-providers ${esc(doc.path)}`);
+    parts.push(`── libfabric-providers ${doc.path}`);
     parts.push(JSON.stringify(doc.document, null, 1));
   }
   $("cfgbody").textContent = parts.join("\n");
