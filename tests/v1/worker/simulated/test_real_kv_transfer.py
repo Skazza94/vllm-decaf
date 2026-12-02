@@ -1438,6 +1438,26 @@ def test_packed_layers_resolve_their_own_specs_and_places():
     assert packed_members(plain, {"a": specs["a"]}, ["a"]) == []
 
 
+def test_the_filler_token_is_never_an_end_of_sequence_token(
+    tmp_path_factory, model_dir
+):
+    """Requests without a trace emit the filler token: by default the lowest
+    ID that is not one of the model's end-of-sequence tokens, and one chosen
+    among them is refused (requests would stop after one token)."""
+    from pathlib import Path
+
+    assert engine_config(model_dir).simulation_config.fallback_token_id == 0
+    llama = json.loads((Path(model_dir) / "config.json").read_text())
+    zero = write_model_dir(
+        tmp_path_factory, "tiny-eos-zero", {**llama, "eos_token_id": [0, 1]}
+    )
+    assert engine_config(zero).simulation_config.fallback_token_id == 2
+    chosen = engine_config(zero, simulation={"fallback_token_id": 5})
+    assert chosen.simulation_config.fallback_token_id == 5
+    with pytest.raises(ValueError, match="end-of-sequence token"):
+        engine_config(zero, simulation={"fallback_token_id": 1})
+
+
 def test_simulated_mla_keeps_the_gpu_deployments_settings(mla_model_dir):
     """The CPU platform forces MLA to 16-token blocks, without chunked prefill
     or prefix caching, for its own kernels; a simulation never runs them."""

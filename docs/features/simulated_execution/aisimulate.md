@@ -104,6 +104,14 @@ expert quantized its way. Refused before the model is built:
 - **MiMo-V2-Flash**: the SDK reads its published `hybrid_layer_pattern`
   directly; its sliding layers are marked 1.
 
+### KV cache precision
+
+The KV cache's precision is resolved when the provider is built, before the
+model. A checkpoint that declares its own KV-cache scheme sets the cache dtype
+while its attention layers are built: the provider checks again once the model
+is built and refuses if the cache served is not the one it timed. Pass
+`--kv-cache-dtype` to say which one is meant.
+
 ### Startup check
 
 Startup times one prefill and one decode step, so a target AISim lacks
@@ -235,3 +243,14 @@ target's parallelism and precision), as AISim's MTP depth:
 
 The `timing` record lists such approximations, and names the target, the
 resolved estimator configuration and its data's vLLM version.
+
+Two points about what a step sends AISim:
+
+- **Prefill and decode.** A request prefills until every token it holds is
+  computed. For a request the scheduler preempted that is its prompt and the
+  tokens it had generated: it recomputes them as prefill chunks, then decodes.
+- **`var_prefill_length`** is the variance of the prefilling requests' full
+  lengths, while `sum_prefill_tokens` counts the tokens scheduled in this step
+  (a chunk, under chunked prefill). AISim's published estimators price a step
+  from the token counts and the per-request lengths; only its learned
+  regression reads the variance.

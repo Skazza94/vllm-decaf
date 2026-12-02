@@ -249,6 +249,45 @@ def test_build_step_descriptor_from_scheduler_output():
     (a,) = d3.requests
     assert (a.num_computed_tokens, a.num_cached_tokens, a.is_prefill) == (64, 0, True)
 
+    # Step 4: "c" was preempted after 200 generated tokens and its recompute
+    # is chunked. The chunk past its 300-token prompt is still prefill (it
+    # recomputes generated tokens), never one decode token; it decodes only
+    # once all 500 are computed.
+    so4 = SchedulerOutput.make_empty()
+    so4.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="c",
+            prompt_token_ids=list(range(300)),
+            mm_features=[],
+            sampling_params=SamplingParams(max_tokens=400),
+            pooling_params=None,
+            block_ids=([4, 5, 6],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=list(range(500)),
+        )
+    ]
+    so4.num_scheduled_tokens = {"c": 256}
+    so4.total_num_scheduled_tokens = 256
+    prompt_lens["c"] = 300  # known from its first admission
+    build_step_descriptor(so4, prompt_lens, 4, parallel)
+    assert prompt_lens["c"] == 500
+    for computed, scheduled, prefill in ((256, 200, True), (456, 44, True),
+                                         (500, 1, False)):  # fmt: skip
+        so5 = SchedulerOutput.make_empty()
+        so5.scheduled_cached_reqs = CachedRequestData(
+            req_ids=["c"],
+            new_token_ids=[],
+            new_block_ids=[None],
+            num_computed_tokens=[computed],
+            num_output_tokens=[200],
+        )
+        so5.num_scheduled_tokens = {"c": scheduled}
+        so5.total_num_scheduled_tokens = scheduled
+        step = build_step_descriptor(so5, prompt_lens, 5, parallel)
+        assert step.requests[0].is_prefill is prefill, computed
+        assert step.num_prefill_tokens == (scheduled if prefill else 0)
+
 
 def test_acceptance_rates_from_log(tmp_path):
     def spec_req(req_id: str, drafts: int) -> SimRequestStep:

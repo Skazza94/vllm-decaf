@@ -674,6 +674,8 @@ class AisimulateTimingProvider:
                 "bfloat16 (without DCP)."
             )
         kv_format, kv_mode = self._kv_cache_mode(vllm_config, v4, dsa)
+        # checked again once the model is built (`bind_model`)
+        self._kv_timed = (vllm_config, v4, dsa, kv_format, kv_mode)
         dcp = self._decode_context_parallel(
             vllm_config,
             kv_format,
@@ -1516,6 +1518,21 @@ class AisimulateTimingProvider:
                 "The aisimulate timing provider was configured for online "
                 f"quantization ({self._assumptions['online_quantization']}), but "
                 "no layer of the built model is quantized online."
+            )
+        # The provider resolved the KV cache's precision before the model was
+        # built. A checkpoint that declares its own KV-cache scheme sets the
+        # cache dtype while its attention layers are built: the cache served
+        # is then not the one timed.
+        vllm_config, v4, dsa, kv_format, kv_mode = self._kv_timed
+        served_format, served_mode = self._kv_cache_mode(vllm_config, v4, dsa)
+        if (served_format, served_mode) != (kv_format, kv_mode):
+            raise ValueError(
+                f"The aisimulate timing provider timed a {kv_format} KV cache, "
+                f"but the built model serves {served_format} (its checkpoint "
+                "declares a KV-cache scheme, applied while its layers are "
+                "built): pass --kv-cache-dtype "
+                f"{vllm_config.cache_config.cache_dtype} so the cache timed is "
+                "the one served."
             )
 
     def assumptions(self) -> dict[str, Any]:

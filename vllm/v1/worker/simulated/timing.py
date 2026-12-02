@@ -143,7 +143,9 @@ def build_step_descriptor(
 ) -> StepDescriptor:
     """Describe one scheduled step from the `SchedulerOutput`, as the simulated
     runner and a recording worker both do. `prompt_lens` maps request
-    ids to prompt lengths across steps."""
+    ids across steps to the length each prefills: its prompt, and for a
+    request the scheduler preempted, the tokens it had generated too (it
+    recomputes them all, and decodes only after)."""
     for req_id in scheduler_output.finished_req_ids:
         prompt_lens.pop(req_id, None)
     num_scheduled = scheduler_output.num_scheduled_tokens
@@ -151,11 +153,12 @@ def build_step_descriptor(
     computed: dict[str, int] = {}
     cached_at_admission: dict[str, int] = {}
     for req in scheduler_output.scheduled_new_reqs:
-        # A request the scheduler preempted returns as a new one: its prompt
-        # length is already known, and its hit now is not its first admission's.
+        # A request the scheduler preempted returns as a new one: its hit now
+        # is not its first admission's, and what it prefills is every token it
+        # holds (prompt and output so far), as `prefill_token_ids` gives them.
         if req.req_id not in prompt_lens:
             cached_at_admission[req.req_id] = req.num_computed_tokens
-        prompt_lens[req.req_id] = req.prompt_len
+        prompt_lens[req.req_id] = max(req.prompt_len, len(req.prefill_token_ids))
         computed[req.req_id] = req.num_computed_tokens
     cached = scheduler_output.scheduled_cached_reqs
     for req_id, num_computed in zip(cached.req_ids, cached.num_computed_tokens):

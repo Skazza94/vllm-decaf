@@ -2646,6 +2646,22 @@ def built_model(*methods):
     return model
 
 
+def test_a_kv_cache_dtype_set_while_the_model_is_built_is_not_timed_as_another(
+    fake_aisimulate,
+):
+    """The provider resolves the KV cache's precision before the model is
+    built. A checkpoint declaring its own KV-cache scheme sets the dtype while
+    its attention layers are built (`auto` becomes fp8): the provider then
+    refuses, where it would time a BF16 cache for an FP8 one."""
+    config = engine_config()
+    p = provider(config)
+    p.bind_model(built_model(checkpoint_method()))
+    assert config.cache_config.cache_dtype == "auto"
+    config.cache_config.cache_dtype = "fp8"  # as the attention layers do
+    with pytest.raises(ValueError, match="pass --kv-cache-dtype fp8"):
+        p.bind_model(built_model(checkpoint_method()))
+
+
 def test_layers_quantized_online_are_timed_only_as_configured(fake_aisimulate):
     """`--quantization fp8` on an unquantized checkpoint is timed as that
     precision, the built layers checked against it; layers quantized online

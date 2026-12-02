@@ -121,8 +121,11 @@ class SimulationConfig:
     endpoint, so a consumer's larger block holds the same bytes whether
     pulled, computed or hit. None: each block by its own size."""
 
-    fallback_token_id: int = Field(default=0, ge=0)
-    """Output token of requests without `trace_decode_token_ids`."""
+    fallback_token_id: int | None = Field(default=None, ge=0)
+    """Output token of requests without `trace_decode_token_ids`. None: the
+    lowest token ID that is not one of the model's end-of-sequence tokens (0
+    for most models). An end-of-sequence token is refused: requests that do
+    not ignore it would stop after one token."""
 
     @field_validator("spec_acceptance_rates")
     @classmethod
@@ -187,6 +190,7 @@ class SimulationConfig:
         if not self.simulate_forward:
             return
 
+        self._resolve_fallback_token(vllm_config)
         if not (current_platform.is_cpu() or current_platform.is_cuda_alike()):
             raise ValueError("Simulated forward needs a CUDA-alike or CPU platform.")
         if current_platform.is_cpu() and parallel.decode_context_parallel_size > 1:
@@ -219,6 +223,31 @@ class SimulationConfig:
         for load_config in load_configs:
             load_config.load_format = "dummy"
             load_config.device = "meta"
+
+    def _resolve_fallback_token(self, vllm_config: "VllmConfig") -> None:
+        """The filler token must not end a request: the model's configured
+        end-of-sequence tokens are skipped by the default and refused when
+        chosen."""
+        model = vllm_config.model_config
+        eos: set[int] = set()
+        for source in (
+            getattr(model, "hf_config", None),
+            getattr(model, "hf_text_config", None),
+        ):
+            value = getattr(source, "eos_token_id", None)
+            for token in value if isinstance(value, (list, tuple)) else (value,):
+                if isinstance(token, int) and not isinstance(token, bool):
+                    eos.add(token)
+        if self.fallback_token_id is None:
+            self.fallback_token_id = next(
+                token for token in range(len(eos) + 1) if token not in eos
+            )
+        elif self.fallback_token_id in eos:
+            raise ValueError(
+                f"simulation_config.fallback_token_id {self.fallback_token_id} is "
+                f"an end-of-sequence token of this model ({sorted(eos)}): requests "
+                "that do not ignore it would stop after one token."
+            )
 
     @staticmethod
     def _verify_cpu_prefill_context_parallel(vllm_config: "VllmConfig") -> None:

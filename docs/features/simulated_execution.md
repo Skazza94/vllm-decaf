@@ -86,7 +86,7 @@ out = llm.generate(
 | `spec_acceptance_rates` | none | Draft acceptance per position, or a recorded step log (see [Speculative decoding](#speculative-decoding)). |
 | `kv_pattern_fill`, `kv_pattern_check`, `kv_pattern_grain` | off | Byte checks of [real KV transfers](simulated_execution/real_kv_transfers.md#byte-checks). |
 | `kv_kernel_backend` | none | GPU kernel block rules for [real KV transfers](simulated_execution/real_kv_transfers.md#block-sizes-and-kernel-geometry). |
-| `fallback_token_id` | `0` | Output token of requests without `trace_decode_token_ids`. |
+| `fallback_token_id` | the lowest token ID that is not an end-of-sequence token (`0` for most models) | Output token of requests without `trace_decode_token_ids`. An end-of-sequence token of the model is refused. |
 
 ## Timing providers
 
@@ -143,6 +143,10 @@ vllm serve Qwen/Qwen3-0.6B \
   engine thread from `execute_model` to the end of `sample_tokens`, so it
   includes engine core work between the two calls, such as structured-output
   bitmasks.
+- Under pipeline parallelism a step is timed on the last stage. Under load,
+  when microbatches overlap in the pipeline, that is closer to one stage's
+  interval than to the time through the pipeline: record pipeline layouts at
+  the load they will be replayed at.
 
 ## Offline runs in simulated time
 
@@ -333,7 +337,11 @@ docker build -f docker/Dockerfile.cpu --target vllm-openai \
 - **MLA** keeps its chunked prefill and prefix caching, and its blocks are not
   forced to the CPU MLA kernel's 16 tokens.
 - **Block size**: the KV block size must be a multiple of 16, a GPU's
-  smallest: pass `--block-size` to match the deployment.
+  smallest. Without `--block-size` a simulation starts from 32 tokens, the
+  CPU attention kernel's size, where the GPU platforms start from 64; a hybrid
+  model's attention block is then aligned from that start (800 tokens where a
+  GPU deployment picks 832, for example). Pass `--block-size` to match the
+  deployment being modelled.
 - **Attention backends**: layers still pick the CPU platform's backends and
   kernels. `--decode-context-parallel-size` above 1 builds in a simulation, whose
   CPU backend keeps vLLM's DCP bookkeeping, for dense MLA (also with real NIXL
