@@ -652,6 +652,13 @@ def test_only_a_simulated_instance_with_a_connector_moves_real_kv(
     "simulation, kv_transfer, kwargs, error",
     [
         ({}, {"kv_connector": "NixlPushConnector"}, {}, "one of NixlConnector"),
+        # NixlConnector's transfer_mode push builds the push connector
+        (
+            {},
+            {"kv_connector_extra_config": {"transfer_mode": "push"}},
+            {},
+            "NIXL's pull transfers, not transfer_mode 'push'",
+        ),
         (
             {},
             {"kv_connector_module_path": "my_plugin.connector"},
@@ -1483,6 +1490,71 @@ def test_decode_context_parallelism_on_cpu_builds_alone_and_over_nixl(
         enable_prefix_caching=False,
     ).parallel_config
     assert parallel.decode_context_parallel_size == 2
+
+
+def test_prefill_context_parallelism_on_cpu_runs_mla_and_refuses_cpu_attention(
+    tmp_path_factory, model_dir, mla_model_dir, v4_model_dir
+):
+    """On CPU, dense and sparse MLA's backends support prefill context
+    parallelism, CPU attention and DeepSeek-V4's sparse sliding-window
+    backend do not. Dense MLA, DeepSeek-V3.2, GLM-5 and a DeepSeek-V3 that
+    selects sparse attention by its index_topk serve a compute-only
+    simulation with PCP ranks; a model on CPU attention and DeepSeek-V4 are
+    refused when configured, before any worker starts, instead of failing
+    on the attention check while the KV cache is set up. The sparse
+    DeepSeek-V3 still moves no real KV (a model type real transfers do not
+    qualify)."""
+    from vllm import LLM, SamplingParams
+    from vllm.engine.arg_utils import EngineArgs
+
+    options = dict(
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        dtype="bfloat16",
+        max_model_len=256,
+        block_size=64,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=8 * 1024**2,
+        max_num_seqs=4,
+        max_num_batched_tokens=256,
+        distributed_executor_backend="mp",
+        prefill_context_parallel_size=2,
+        simulation_config={"simulate_forward": True, "timing": "zero"},
+    )
+    with pytest.raises(ValueError, match="CPU_ATTN, does not"):
+        EngineArgs(model=model_dir, **options).create_engine_config()
+    v4 = {"max_model_len": 4096, "block_size": None, "kv_cache_memory_bytes": 4 << 30}
+    with pytest.raises(ValueError, match="DEEPSEEK_SPARSE_SWA, does not"):
+        EngineArgs(model=v4_model_dir, **{**options, **v4}).create_engine_config()
+    sparse_v3 = write_model_dir(
+        tmp_path_factory,
+        "tiny-sparse-v3-pcp",
+        {
+            **DEEPSEEK_V32,
+            "architectures": ["DeepseekV3ForCausalLM"],
+            "model_type": "deepseek_v3",
+        },
+    )
+    with pytest.raises(ValueError, match="no sparse MLA"):
+        engine_config(sparse_v3, dtype="bfloat16", block_size=64)
+    prompts = [{"prompt_token_ids": [2 + i % 112 for i in range(n)]}
+               for n in (71, 127)]  # fmt: skip
+    sampling = SamplingParams(temperature=0, max_tokens=3, ignore_eos=True,
+                              detokenize=False,
+                              trace_decode_token_ids=[70, 71, 72])  # fmt: skip
+    for model in (
+        mla_model_dir,
+        write_model_dir(tmp_path_factory, "tiny-deepseek-v3.2-pcp", DEEPSEEK_V32),
+        write_model_dir(tmp_path_factory, "tiny-glm-5-pcp", GLM_5),
+        sparse_v3,
+    ):
+        llm = LLM(model=model, **options)
+        try:
+            outputs = llm.generate(prompts, sampling, use_tqdm=False)
+            tokens = [list(o.outputs[0].token_ids) for o in outputs]
+            assert tokens == [[70, 71, 72]] * 2, model
+        finally:
+            llm.llm_engine.engine_core.shutdown()
 
 
 def test_real_mode_allows_tensor_parallelism_and_dp_attention(model_dir, moe_model_dir):

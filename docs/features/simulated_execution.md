@@ -257,7 +257,11 @@ The [AISim timing provider](simulated_execution/aisimulate.md) and
 [real KV transfers](simulated_execution/real_kv_transfers.md) narrow this:
 they refuse pipeline and prefill context parallelism, and admit decode context
 parallelism for the models and layouts their pages list. On the CPU platform,
-decode context parallelism is limited in every simulation (see
+prefill context parallelism runs only on attention backends that support
+it: dense and sparse MLA's do; a model on CPU attention and DeepSeek-V4 are
+refused at configuration, and any other model is checked layer by layer as
+its KV cache is set up. Decode context
+parallelism on CPU is limited in every simulation too (see
 [What the CPU platform keeps](#what-the-cpu-platform-keeps-from-the-gpu-deployment)).
 
 | Parallelism | Behavior |

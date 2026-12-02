@@ -244,8 +244,8 @@ def transport_problems(kv_transfer_config: KVTransferConfig) -> list[str]:
         if backends == ["LIBFABRIC"]:
             problems.append(
                 "RDMA over NIXL's UCX or Mooncake backend: the pinned managed "
-                "LIBFABRIC path has no verbs support (NIXL selects CXI, EFA or "
-                "TCP providers)"
+                "LIBFABRIC path has no verbs support (NIXL selects CXI, EFA, TCP "
+                "or sockets providers)"
             )
         elif backends not in (["UCX"], ["Mooncake"]):
             problems.append(

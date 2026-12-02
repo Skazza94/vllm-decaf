@@ -10,7 +10,9 @@ See [Simulated Execution](../simulated_execution.md) for the simulator itself.
 ## Prerequisites
 
 - A native connector: `NixlConnector`, `NixlPullConnector` or
-  `MooncakeConnector`.
+  `MooncakeConnector`. NIXL's transfers are the decode-pulled READs: a
+  `NixlConnector` with `transfer_mode: "push"` (the push connector) is
+  refused.
 - An explicit `--kv-cache-memory-bytes`: every rank's KV buffers are allocated
   in host memory.
 - CPU KV buffers: the CPU platform and `kv_buffer_device: "cpu"`.

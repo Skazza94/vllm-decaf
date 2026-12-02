@@ -191,6 +191,8 @@ class SimulationConfig:
             raise ValueError("Simulated forward needs a CUDA-alike or CPU platform.")
         if current_platform.is_cpu() and parallel.decode_context_parallel_size > 1:
             self._verify_cpu_decode_context_parallel(engine_view(vllm_config))
+        if current_platform.is_cpu() and parallel.prefill_context_parallel_size > 1:
+            self._verify_cpu_prefill_context_parallel(vllm_config)
         if vllm_config.lora_config is not None:
             raise ValueError("Simulated forward does not support LoRA.")
         if vllm_config.weight_transfer_config is not None:
@@ -217,6 +219,42 @@ class SimulationConfig:
         for load_config in load_configs:
             load_config.load_format = "dummy"
             load_config.device = "meta"
+
+    @staticmethod
+    def _verify_cpu_prefill_context_parallel(vllm_config: "VllmConfig") -> None:
+        """Prefill context parallelism on CPU, refused before any worker
+        starts where the backend a model's attention takes there is known
+        and reports no PCP support: CPU attention for a model without MLA,
+        DeepSeek-V4's sparse sliding-window backend. Any other model (dense
+        or sparse MLA, a hybrid) is left to the per-layer attention check
+        when its KV cache is set up."""
+        from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
+        from vllm.v1.attention.backends.mla.sparse_swa import (
+            DeepseekSparseSWABackend,
+        )
+
+        model = vllm_config.model_config
+        configs = (model.hf_config, model.hf_text_config)
+        if model.use_mla:
+            if not any(
+                getattr(config, "model_type", None) == "deepseek_v4"
+                for config in configs
+            ):
+                return
+            backend = DeepseekSparseSWABackend
+        elif model.is_hybrid:
+            return
+        else:
+            backend = CPUAttentionBackend
+        if backend.supports_pcp():
+            return
+        raise ValueError(
+            "Simulated forward on the CPU platform supports prefill context "
+            "parallelism (prefill_context_parallel_size "
+            f"{vllm_config.parallel_config.prefill_context_parallel_size}) only "
+            "on attention backends that support it: this model's backend, "
+            f"{backend.get_name()}, does not."
+        )
 
     def _verify_cpu_decode_context_parallel(self, vllm_config: "VllmConfig") -> None:
         """Decode context parallelism on CPU over tensor parallelism alone.
@@ -406,6 +444,14 @@ class SimulationConfig:
         if kv_transfer.kv_connector not in REAL_KV_CONNECTORS:
             problems.append(
                 f"one of {', '.join(REAL_KV_CONNECTORS)}, not {kv_transfer.kv_connector}"
+            )
+        elif kv_transfer.kv_connector == "NixlConnector" and (
+            kv_transfer.get_from_extra_config("transfer_mode", "pull") != "pull"
+        ):
+            # NixlConnector's transfer_mode push builds NixlPushConnector
+            problems.append(
+                "NIXL's pull transfers, not transfer_mode "
+                f"{kv_transfer.get_from_extra_config('transfer_mode', 'pull')!r}"
             )
         if kv_transfer.kv_connector_module_path is not None:
             problems.append(
