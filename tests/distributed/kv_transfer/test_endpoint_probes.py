@@ -1709,9 +1709,9 @@ def test_ebpf_optional_observer_cannot_pass_with_unread_or_lost_failure_at_shutd
 
 
 def test_a_collector_that_cannot_execute_is_named(tmp_path):
-    """A collector the loader cannot start (exit 126 or 127, no status row:
-    not executable here, or no libelf, zlib or C library it was built against)
-    is reported as such, not as a generic failure."""
+    """A collector that cannot be started (exit 126 or 127, no status row: not
+    executable here, or a dynamic build whose libraries are missing) is
+    reported as such, not as a generic failure."""
     from vllm.kv_profiling.endpoint_probes.ebpf import Channel
 
     child = subprocess.Popen(

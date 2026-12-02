@@ -1008,8 +1008,8 @@ class Channel:
                 self.child.returncode in (126, 127)
                 and self.status.get("type") != "status"
             ):
-                # it never ran: not executable here, or the loader found no
-                # libelf, zlib or C library it was built against
+                # it never ran: not executable here (another architecture, no
+                # exec), or a dynamic build whose libraries are missing
                 self.fail("native_collector_not_executable")
             elif self.child.returncode not in (0, 2, None):
                 self.fail("native_collector_failure")

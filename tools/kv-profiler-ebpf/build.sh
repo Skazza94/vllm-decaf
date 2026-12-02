@@ -12,8 +12,11 @@ multiarch=${multiarch/-pc/}
 "$prefix/bin/clang" -target bpf -mcpu=v3 -O2 -g -Wall -Werror \
   -Wframe-larger-than=256 -I"$prefix/include" -I"$src" \
   -idirafter "/usr/include/$multiarch" -c "$src/observe.bpf.c" -o "$output/observe.bpf.o"
-"$prefix/bin/clang" -O2 -g -Wall -Werror -I"$prefix/include" -I"$src" \
-  "$src/collector.c" "$prefix/lib/libbpf.a" -l:libelf.so.1 -lz -o "$output/collector"
+# Static: the collector then runs in any image, whatever libelf, zlib or C
+# library that image has (the tools image ships libelf.a in its sysroot).
+"$prefix/bin/clang" -static -O2 -g -Wall -Werror -I"$prefix/include" -I"$src" \
+  "$src/collector.c" "$prefix/lib/libbpf.a" \
+  "$prefix/sysroot/usr/lib/$multiarch/libelf.a" -lz -o "$output/collector"
 cp "$src/limits.json" "$output/limits.json"
 "${PYTHON:-/opt/venv/bin/python}" - "$output" "$src" <<'MANIFEST'
 from pathlib import Path

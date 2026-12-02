@@ -863,7 +863,7 @@ slow reader of its output holds them back rather than failing one.
 | --- | --- |
 | 2 | Two meanings, told apart by the rows: a run that started (a `ready` row) and ended normally, its coverage partial as always, with its `end` row; or a refusal to start (an invalid plan, missing privilege or a dead parent, an object that does not open or load), with a `status` row saying which |
 | 3 | An output or collector failure, a malformed row included |
-| 126, 127 | The collector never ran (`native_collector_not_executable`): it is not executable here, or the loader found no `libelf.so.1`, `libz.so.1` or C library it was built against |
+| 126, 127 | The collector never ran (`native_collector_not_executable`): it is not executable here (another architecture, a mount without exec), or it was built dynamically and the loader found no library it needs. `build.sh` links it statically |
 
 The observer itself exits 0 for a complete capture and 2 for an incomplete one
 once started; a launch config it refuses ends it with an error (exit 1).
