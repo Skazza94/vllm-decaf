@@ -30,19 +30,6 @@ def owner_rank(tp_rank: int, local_tp: int, remote_tp: int) -> int:
     return tp_rank * remote_tp // local_tp
 
 
-def held_blocks(
-    tokens: int, block_size: int, window: int | None = None, retained: int = 0
-) -> int:
-    """The blocks of a request of `tokens` computed tokens one group keeps: all
-    of them, or a sliding window's (the manager's own rule, tokens before
-    `tokens - window + 1 - retained` are skipped)."""
-    last = (tokens - 1) // block_size
-    if window is None:
-        return last + 1
-    first = max(0, tokens - window + 1 - retained) // block_size
-    return last - first + 1
-
-
 def expected_rows(
     held: Mapping[int, Sequence[int]],
     regions: Mapping[int, Sequence[int]],

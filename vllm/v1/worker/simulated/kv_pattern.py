@@ -1021,6 +1021,9 @@ class _ConsumerPages(_ContentPages):
 
     pending: dict[str, "_Expected"]
     awaiting: dict[str, "_Expected"]
+    abandoned: set[str]
+    """Requests reported finished while their pull was in flight (aborted
+    while waiting for it): the pull still completes, and is not compared."""
     pull_starts: dict[str, dict[int, int]]
 
     def _record_pull_start(self, req_id: str, groups: Sequence["_ExpectedGroup"]) -> None:
@@ -1065,18 +1068,24 @@ class _ConsumerPages(_ContentPages):
                 self._track(req_id, new_ids, replace=False)
         for req_id in scheduler_output.finished_req_ids:
             if (expected := self.awaiting.pop(req_id, None)) is not None:
-                self.results.append(
-                    {
-                        "req_id": req_id,
-                        "remote_request_id": expected.remote_request_id,
-                        "ok": False,
-                        "error": "finished before its pulled blocks were compared",
-                    }
-                )
+                self._drop(req_id, expected)
+                self.results.append(_uncompared(req_id, expected))
+            elif req_id in self.pending:
+                # Aborted while its pull is in flight: the scheduler frees its
+                # blocks once the pull ends, and the request never runs.
+                self.abandoned.add(req_id)
             self.tables.pop(req_id, None)
             self.pull_starts.pop(req_id, None)
             self.written.pop(req_id, None)
             chains.drop(req_id)
+
+    def _drop(self, req_id: str, expected: "_Expected") -> None:
+        """A pull that is never compared: what was kept for its comparison
+        is released."""
+        if (destinations := getattr(self, "destinations", None)) is not None:
+            destinations.take(req_id)
+        if (prepared := getattr(self, "prepared", None)) is not None:
+            prepared.take(expected.remote_request_id)
 
     def _reset_written(self, req_id: str, computed: int) -> None:
         """A request's table set or replaced: its leading blocks up to its
@@ -1101,6 +1110,7 @@ class _ConsumerPages(_ContentPages):
                             self._page(group.first_logical_block + offset),
                         )
         except OutsideLifecycle as e:
+            self._drop(req_id, expected)
             return {
                 **_lifecycle_failure(req_id, "transfer", e),
                 "remote_request_id": expected.remote_request_id,
@@ -1203,11 +1213,25 @@ class _ConsumerPages(_ContentPages):
 
     def _finish(self, req_id: str, expected: "_Expected") -> dict | None:
         """A finished pull: compared now, or (prefix caching) once its
-        request runs."""
+        request runs; never, if its request finished meanwhile (its tokens
+        do not arrive, and its blocks go back to the pool)."""
         if self.chains is None:
             return self._compare(req_id, expected)
+        if req_id in self.abandoned:
+            self.abandoned.discard(req_id)
+            self._drop(req_id, expected)
+            return _uncompared(req_id, expected)
         self.awaiting[req_id] = expected
         return None
+
+
+def _uncompared(req_id: str, expected: "_Expected") -> dict:
+    return {
+        "req_id": req_id,
+        "remote_request_id": expected.remote_request_id,
+        "ok": False,
+        "error": "finished before its pulled blocks were compared",
+    }
 
 
 def mtp_read_coverage(wanted, records, engine_id) -> dict:
@@ -1256,6 +1280,7 @@ class PatternChecker(_ConsumerPages):
     # Pending reads whose blocks the connector reported invalid.
     lost: set[str] = field(default_factory=set)
     awaiting: dict[str, _Expected] = field(default_factory=dict)
+    abandoned: set[str] = field(default_factory=set)
     pull_starts: dict[str, dict[int, int]] = field(default_factory=dict)
     tables: dict[str, list[list[int]]] = field(default_factory=dict)
     results: list[dict] = field(default_factory=list)
@@ -1447,11 +1472,11 @@ class PatternChecker(_ConsumerPages):
         for req_id in kv_output.failed_recving or set():
             expected = self.pending.pop(req_id, None)
             self.lost.discard(req_id)
+            self.abandoned.discard(req_id)
             if destinations is not None:
                 destinations.take(req_id)
             if expected is not None:
-                if (prepared := getattr(self, "prepared", None)) is not None:
-                    prepared.take(expected.remote_request_id)
+                self._drop(req_id, expected)
                 results.append(
                     {"req_id": req_id, "ok": False, "error": "receive failed"}
                 )
@@ -1461,8 +1486,8 @@ class PatternChecker(_ConsumerPages):
                 continue
             if req_id in self.lost:
                 self.lost.discard(req_id)
-                if destinations is not None:
-                    destinations.take(req_id)
+                self.abandoned.discard(req_id)
+                self._drop(req_id, expected)
                 results.append({"req_id": req_id, "ok": False, "error": "receive failed"})
             elif (result := self._finish(req_id, expected)) is not None:
                 results.append(result)
@@ -2072,6 +2097,23 @@ class NativeSelection:
                     f"where block {block_ids[place]} was expected."
                 )
             selected.append((row, block, place))
+        # Apart from the selection itself: each region that holds one of the
+        # group's layers moves every one of the blocks. A selection that
+        # leaves one out would be neither filled nor compared.
+        moved: dict[int, set[int]] = {}
+        for row, block, _ in selected:
+            moved.setdefault(self.rows[row].region, set()).add(block)
+        wanted = set(physical[group])
+        missing = {
+            region: sorted(wanted - moved.get(region, set()))
+            for region in sorted(self.members[group])
+            if not wanted <= moved.get(region, set())
+        }
+        if missing:
+            raise ValueError(
+                f"The native selection of group {group} leaves out blocks of "
+                f"regions that hold its layers (region: blocks): {missing}."
+            )
         return selected
 
     def physical_ids(self, groups):
@@ -2380,6 +2422,7 @@ class NativeChecker(_ConsumerPages):
     # several READs of the same local blocks).
     reads: dict[str, list[list[int]]] = field(default_factory=dict)
     awaiting: dict[str, _Expected] = field(default_factory=dict)
+    abandoned: set[str] = field(default_factory=set)
     pull_starts: dict[str, dict[int, int]] = field(default_factory=dict)
     tables: dict[str, list[list[int]]] = field(default_factory=dict)
     results: list[dict] = field(default_factory=list)
@@ -2516,12 +2559,19 @@ class NativeChecker(_ConsumerPages):
         results = PatternChecker.after_step(self, kv_output)
         for req_id, remote_request_id in ended.items():
             if req_id not in self.awaiting:
-                self.posted.pop(remote_request_id, None)
-                self.reads.pop(remote_request_id, None)
-                self.records.pop(remote_request_id, None)
-                if self.prepared is not None:
-                    self.prepared.take(remote_request_id)
+                self._release(remote_request_id)
         return results
+
+    def _release(self, remote_request_id: str) -> None:
+        self.posted.pop(remote_request_id, None)
+        self.reads.pop(remote_request_id, None)
+        self.records.pop(remote_request_id, None)
+        if self.prepared is not None:
+            self.prepared.take(remote_request_id)
+
+    def _drop(self, req_id: str, expected: _Expected) -> None:
+        super()._drop(req_id, expected)
+        self._release(expected.remote_request_id)
 
     def _check_geometry(self) -> None:
         """The selection is the local one: a remote read whole by the same

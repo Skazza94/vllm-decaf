@@ -1827,6 +1827,26 @@ def test_a_page_is_never_written_while_its_pull_waits():
         checker.after_update(step(cached=[("other", None, 3, 2)]))
 
 
+def test_a_request_aborted_during_its_pull_is_never_left_waiting():
+    """A request aborted while it waits for its pull is reported finished
+    before the pull is: the pull is then never compared (its tokens never
+    arrive) and nothing waits on its blocks, which go back to the pool and
+    are written by the next request that takes them."""
+    _, _, _, checker = content_sides()
+    checker.before_step(pull([1, 2], [3, 5]))
+    checker.before_step(step(finished=[DECODE_ID]))
+    assert checker.after_step(None) == []
+    (result,) = checker.after_step(KVConnectorOutput(finished_recving={DECODE_ID}))
+    assert not result["ok"]
+    assert result["error"] == "finished before its pulled blocks were compared"
+    assert not (checker.pending or checker.awaiting or checker.abandoned)
+    assert not checker.pull_starts
+    checker.chains.admit("other", PROMPT_A)
+    checker.tables["other"] = [[2, 6, 7]]
+    checker.written["other"] = [0]
+    checker.after_update(step(cached=[("other", None, 3, 2)]))
+
+
 def test_requests_outside_the_lifecycle_fail_closed():
     _, _, filler, _ = content_sides()
     filler.after_update(step(new=[("embeds", [1, 2], None, 0, 8)]))

@@ -95,6 +95,7 @@ class Pages(_ConsumerPages):
     hits_due: list = field(default_factory=list)
     pending: dict = field(default_factory=dict)
     awaiting: dict = field(default_factory=dict)
+    abandoned: set = field(default_factory=set)
     pull_starts: dict = field(default_factory=dict)
     written: dict = field(default_factory=dict)
     write_events: list = field(default_factory=list)

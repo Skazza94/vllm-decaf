@@ -416,6 +416,28 @@ neither filled nor checked. The `kv_layout` record describes each group (its
 page, the state's real bytes, the stride between blocks) and counts each
 storage once, as the connector registers it.
 
+- Over NIXL the bytes filled and compared are those the connector selects for
+  a group's blocks. That selection is checked on its own: it must hold every
+  block in each region that holds one of the group's layers, else the read is
+  refused, not taken as all there is to compare.
+- A pull that is never compared has a failed `kv_check` record that says why:
+  `receive failed` (the connector reported the load failed or its blocks
+  invalid), or, with prefix caching, `finished before its pulled blocks were
+  compared` (the request was aborted while it waited for the pull or before
+  it ran: its tokens never reach decode, so its content is unknown).
+
+### Request identity
+
+Without prefix caching a block's pattern is seeded by its request's ID as the
+client gave it (`X-Request-Id`, without the suffix vLLM appends):
+
+- IDs must be unique among the requests in flight. Two requests sharing one
+  have the same pattern, so a block delivered to the wrong one of them passes.
+- Both instances must derive the same ID. Over NIXL the handoff carries the
+  prefill request's. Over `MooncakeConnector` decode seeds from its own
+  request, so the proxy must send the same `X-Request-Id` to both instances,
+  as the two example proxies do; one that does not fails every check.
+
 ## Transports
 
 ### Per-rank addresses

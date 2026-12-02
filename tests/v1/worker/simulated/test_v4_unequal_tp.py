@@ -35,9 +35,20 @@ DRAFT = "model.layers.43.attn.swa_cache"
 GROUPS = ((64, 128), (64, 128), (256, None), (4, 8), (8, 128))
 
 
-def held_rows(tokens: int, retained: int = 0) -> list[int]:
-    from vllm.v1.worker.simulated.v4_reads import held_blocks
+def held_blocks(
+    tokens: int, block_size: int, window: int | None = None, retained: int = 0
+) -> int:
+    """The blocks of a request of `tokens` computed tokens one group keeps: all
+    of them, or a sliding window's (the manager's own rule, tokens before
+    `tokens - window + 1 - retained` are skipped)."""
+    last = (tokens - 1) // block_size
+    if window is None:
+        return last + 1
+    first = max(0, tokens - window + 1 - retained) // block_size
+    return last - first + 1
 
+
+def held_rows(tokens: int, retained: int = 0) -> list[int]:
     return [held_blocks(tokens, b, w, retained) for b, w in GROUPS]
 
 

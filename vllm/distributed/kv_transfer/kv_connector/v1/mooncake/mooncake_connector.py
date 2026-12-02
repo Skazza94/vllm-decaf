@@ -1503,6 +1503,8 @@ class MooncakeConnectorWorker:
     _kvp = None
     # The write batch (profiler, handle) an executor thread is running.
     _send_batch = threading.local()
+    # the consumer rank and plan of the write this executor thread is in
+    _send_peer = threading.local()
 
     def __init__(
         self,
@@ -2576,8 +2578,6 @@ class MooncakeConnectorWorker:
     def _send_blocks_to(self, peer: int, plan: list, *args) -> int:
         """`_send_blocks` on this executor thread, its consumer TP rank and
         each region's plan recorded with the write."""
-        if getattr(self, "_send_peer", None) is None:
-            self._send_peer = threading.local()
         self._send_peer.value = (peer, plan)
         try:
             return self._send_blocks(*args)
@@ -2596,10 +2596,7 @@ class MooncakeConnectorWorker:
         requests' blocks were all ready, times the wait before the write.
         Its consumer rank and plan, set by `_send_blocks_to`, are recorded
         with it."""
-        peer, plan = getattr(getattr(self, "_send_peer", None), "value", None) or (
-            None,
-            None,
-        )
+        peer, plan = getattr(self._send_peer, "value", None) or (None, None)
         total = sum(lengths)
         count = len(src_ptrs)
         batch = getattr(self._send_batch, "value", None)

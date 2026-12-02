@@ -288,6 +288,34 @@ def test_selected_bytes_and_lengths_are_exact_whatever_nixl_merges():
     assert selected_lengths(None, [0]) == (None, None)
 
 
+def test_a_selection_that_leaves_a_region_of_the_group_out_is_refused():
+    """The check fills and compares what the connector selects: a selection
+    missing a region that holds one of the group's layers is refused, not
+    taken as all there is to check."""
+    worker, caches = _worker(2, 1, gaps=[0, 0])
+    # the second region's layer, in the same storage
+    caches["M"] = caches["L"]._base[PAGE * 4 : PAGE * 8]
+    rows = len(worker.src_blocks_data)
+    # Every block in every region, row by row (as NIXL selects them).
+    worker._compute_desc_ids = lambda lists, num_blocks, *a, **kw: np.array(
+        [4 * r + b for r in range(rows) for blocks in lists for b in blocks],
+        dtype=np.int64,
+    )
+    selection = NativeSelection(
+        worker, caches, [["L", "M"]], [0], TOY, pairs=([], [])
+    )
+    assert selection.members == [{0, 1}]
+    whole = selection.select(0, [1, 2])
+    assert {selection.rows[row].region for row, _, _ in whole} == {0, 1}
+    # The second region's descriptors dropped.
+    worker._compute_desc_ids = lambda lists, num_blocks, *a, **kw: np.array(
+        [4 * r + b for r in range(rows // 2) for blocks in lists for b in blocks],
+        dtype=np.int64,
+    )
+    with pytest.raises(ValueError, match=r"leaves out blocks .*\{1: \[1, 2\]\}"):
+        selection.select(0, [1, 2])
+
+
 def test_watched_reads_resolve_pieces_through_their_handles_and_completion():
     from vllm.v1.worker.simulated.kv_pattern import NativeChecker
 
