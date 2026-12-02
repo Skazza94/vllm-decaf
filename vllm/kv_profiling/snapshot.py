@@ -7,9 +7,10 @@ KV-transfer settings, the transport environment, TENT's configuration) beside
 what the transport library reports it set up (NIXL's initialized backends and
 their effective options). Collected only when a recorder is opened, never on a
 recording path. Values are reported as the library or the environment gives
-them, except credentials: secret-named keys, and in URLs the user information
-and secret-named query fields, are replaced with ``<redacted>`` at any depth; a
-value whose URL boundaries are ambiguous is redacted whole.
+them, except credentials: secret-named keys, user information (in a URL, or
+before an ``@`` in a value without a scheme) and a URL's secret-named query
+fields are replaced with ``<redacted>`` at any depth; a value whose URL
+boundaries are ambiguous is redacted whole.
 """
 
 import dataclasses
@@ -39,9 +40,12 @@ MAX_BYTES = 4096
 metadata row against the reader's line limit."""
 REDACTED = "<redacted>"
 _DISTRIBUTIONS = ("vllm", "nixl", "mooncake-transfer-engine")
+# A key that names a secret. Not every "key": a partition key or a key size
+# is a setting worth reading.
 _SECRET_KEY = re.compile(
-    r"token|secret|passw|credential|auth|api[_-]?key|access[_-]?key|"
-    r"private[_-]?key|cookie|session",
+    r"token|secret|passw|passphrase|pwd|credential|auth|cookie|session|"
+    r"(api|access|private|master|ssl|tls|encryption|signing|client|server)"
+    r"[_-]?key",
     re.IGNORECASE,
 )
 _SCHEME = re.compile(r"[a-z][a-z0-9+.-]*://", re.IGNORECASE)
@@ -64,6 +68,11 @@ def _redact_url(url: str) -> str:
     netloc, changed = parts.netloc, False
     if "@" in netloc:
         netloc, changed = f"{REDACTED}@{netloc.rsplit('@', 1)[1]}", True
+    elif "@" in url:
+        # An "@" past the authority: a password written with "/", "?" or "#"
+        # in it ends the authority early, and what follows cannot be told
+        # from a path. Ambiguous, so nothing of it is kept.
+        return f"{parts.scheme}://{REDACTED}"
     fields = re.split(r"([&;])", parts.query) if parts.query else []
     for i in range(0, len(fields), 2):
         name, equals, _ = fields[i].partition("=")
@@ -83,10 +92,12 @@ def _sanitize_text(text: str) -> str:
     several URLs has ambiguous boundaries and is redacted whole."""
     count = text.count("://")
     if count == 0:
-        return text
+        return ",".join(_redact_userinfo(item) for item in text.split(","))
     if count == 1:
         found = _SCHEME.search(text)
         if found is None:
+            return REDACTED
+        if "@" in text[: found.start()]:
             return REDACTED
         return text[: found.start()] + _redact_url(text[found.start() :])
     items = text.split(",")
@@ -96,6 +107,15 @@ def _sanitize_text(text: str) -> str:
             for item in items
         )
     return REDACTED
+
+
+def _redact_userinfo(item: str) -> str:
+    """An endpoint written without a scheme (``user:password@host:port``): what
+    precedes its last ``@`` is user information, whatever it holds."""
+    head, at, tail = item.rpartition("@")
+    if not at:
+        return item
+    return f"{item[: len(item) - len(item.lstrip())]}{REDACTED}@{tail}"
 
 
 def sanitize(value: Any) -> Any:

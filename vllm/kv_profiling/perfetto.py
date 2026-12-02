@@ -10,6 +10,7 @@ from .clock import ClockGroup, clock_group
 from .schema import (
     COLLECTOR_KIND_NAMES,
     PHASE_VALUE_NAMES,
+    STEP_VALUE_NAMES,
     VALUE_NAMES,
     DictionaryDecoder,
     Failure,
@@ -46,9 +47,57 @@ def truncated(path: Path) -> bool:
     return _rows(path)[1]
 
 
+_EVENT_INTEGERS = frozenset(
+    {"context", "request_ref", "handoff_ref", "transfer", "peer_ref", "subject"}
+    | {"status", "tid", "post_pass"}
+    | set(VALUE_NAMES)
+    | set(PHASE_VALUE_NAMES)
+    | {name for names in STEP_VALUE_NAMES.values() for name in names if name}
+)
+
+
+def _check_row(row) -> None:
+    """A capture is someone's file: a recorder row's fixed fields have the
+    types the writer gives them (`decode_record`), or the capture is refused by
+    row and field, never read on."""
+    if not isinstance(row, dict):
+        raise ValueError(f"a row is not an object: {str(row)[:40]!r}")
+    kind = row.get("type")
+    if kind not in ("event", "dictionary_fragment", "threads"):
+        return
+    sequence = row.get("sequence")
+
+    def refuse(field):
+        raise ValueError(
+            f"malformed {kind} row (sequence {str(sequence)[:24]!r}): {field} is "
+            f"{type(row.get(field)).__name__}"
+        )
+
+    if kind == "threads":
+        threads = row.get("threads")
+        if not isinstance(threads, dict) or not all(
+            name is None or isinstance(name, str) for name in threads.values()
+        ):
+            refuse("threads")
+        return
+    if type(sequence) is not int:
+        refuse("sequence")
+    if kind == "dictionary_fragment":
+        return  # its own fields are checked by the decoder
+    if type(row.get("time_ns")) is not int:
+        refuse("time_ns")
+    if not isinstance(row.get("kind"), str):
+        refuse("kind")
+    if not isinstance(row.get("transport", {}), dict):
+        refuse("transport")
+    for field in _EVENT_INTEGERS & row.keys():
+        if row[field] is not None and type(row[field]) is not int:
+            refuse(field)
+
+
 def _load(path: Path):
     rows, _ = _rows(path)
-    if not rows or rows[0].get("type") != "metadata":
+    if not rows or not isinstance(rows[0], dict) or rows[0].get("type") != "metadata":
         raise ValueError("trace metadata missing")
     meta, decoder = rows[0], DictionaryDecoder()
     if "probe_schema" in meta:
@@ -56,8 +105,12 @@ def _load(path: Path):
 
         for row in rows:
             validate(row)
-    elif any("probe_schema" in row for row in rows):
+    elif any(isinstance(row, dict) and "probe_schema" in row for row in rows):
         raise ValueError("probe schema missing from metadata")
+    elif (meta.get("context") or {}).get("role") != "collector":
+        # a recorder's rows; a collector's have their own shape and reader
+        for row in rows:
+            _check_row(row)
     seen = {}
     events = []
     for row in rows:

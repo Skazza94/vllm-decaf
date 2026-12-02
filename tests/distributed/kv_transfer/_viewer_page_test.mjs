@@ -146,6 +146,7 @@ try {
     document.getElementById("runsel").listeners.change[0]({ target: { value: "0" } });
     await new Promise(r => setTimeout(r, 150));
     report.lateAnswerIgnored = META.run_dir !== "second-run" && RUN === 0;
+    report.tableHtml = document.getElementById("tbl").innerHTML;
     report.tableRendered =
       (document.getElementById("tbl").innerHTML.match(/<tr data-k=/g) || [])
         .length;

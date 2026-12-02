@@ -176,8 +176,18 @@ enabled role (frontend, scheduler, worker). It holds:
 - For a NIXL worker, the agent's initialized backends with the options NIXL
   reports beside what was requested.
 
-Credentials are redacted at any depth (secret-named keys, URL user information,
-secret-named query parameters).
+Credentials are redacted at any depth:
+
+- the value of a secret-named key (`token`, `secret`, `password`, `pwd`,
+  `passphrase`, `credential`, `auth`, `cookie`, `session`, and API, access,
+  private, master, SSL, TLS, encryption, signing, client or server keys). Other
+  keys are kept: a partition key or a key size is a setting;
+- a URL's user information and secret-named query parameters;
+- what precedes the `@` of an endpoint written without a scheme
+  (`user:password@host:port`);
+- a whole value whose boundaries are ambiguous: several URLs that are not a
+  comma-separated list, or a URL with an `@` past its authority (a password
+  written with `/`, `?` or `#` in it).
 
 The snapshot is at most 4 KiB: its largest entries are dropped first and named
 under `dropped`. If the metadata row would still exceed the reader's line limit,

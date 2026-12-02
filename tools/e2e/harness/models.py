@@ -38,6 +38,9 @@ def resolve(value: str, *, fetch: bool = False) -> Path:
     if not match:
         raise ValueError(f"model is a Hugging Face id, <org>/<name>[@<revision>], not {value!r}")
     repository, revision = match["id"], match["revision"]
+    if revision and not _inside(revision):
+        # a branch may hold slashes (refs/pr/1); it never leaves its directory
+        raise ValueError(f"model revision {revision!r} is not a commit, branch or tag name")
     home = MODELS / repository.replace("/", "--")
     if revision and COMMIT.match(revision):
         if _fetched(home / revision) or not fetch:
@@ -60,12 +63,33 @@ def _fetched(directory: Path) -> bool:
     return (directory / "config.json").is_file()
 
 
+def _inside(name: str) -> bool:
+    """Whether a relative name stays under the directory it is joined to."""
+    return not name.startswith("/") and all(part not in ("", ".", "..") for part in name.split("/"))
+
+
+class _TokenStaysHome(urllib.request.HTTPRedirectHandler):
+    """The hub redirects file requests to other hosts (its CDN, signed URLs):
+    the token is sent to the hub only, never along a redirect elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(newurl) != _origin(HUB):
+            new.remove_header("Authorization")
+        return new
+
+
+def _origin(url: str) -> tuple[str, str]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.netloc
+
+
 def _get(url: str):
     request = urllib.request.Request(url, headers={"User-Agent": "e2e-harness"})
     token = os.environ.get("HF_TOKEN")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    return urllib.request.urlopen(request, timeout=TIMEOUT)
+    return urllib.request.build_opener(_TokenStaysHome).open(request, timeout=TIMEOUT)
 
 
 def download(repository: str, revision: str) -> Path:
@@ -82,6 +106,9 @@ def download(repository: str, revision: str) -> Path:
         names = [s["rfilename"] for s in info.get("siblings", []) if not s["rfilename"].lower().endswith(WEIGHTS)]
         if "config.json" not in names:
             raise ValueError(f"model {repository}@{revision} has no config.json")
+        outside = [name for name in names if not _inside(name)]
+        if outside:
+            raise ValueError(f"model {repository}@{revision} lists files outside its directory: {outside[:3]}")
         partial = target.with_name(target.name + ".partial")
         shutil.rmtree(partial, ignore_errors=True)
         for name in names:

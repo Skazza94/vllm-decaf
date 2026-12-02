@@ -156,7 +156,7 @@ async function boot() {
   const index = await api("/api/index");
   const selEl = $("runsel");
   selEl.innerHTML = index.runs.map(r =>
-    `<option value="${r.run}">${esc(r.dir.split("/").slice(-2).join("/"))}</option>`
+    `<option value="${esc(r.run)}">${esc(r.dir.split("/").slice(-2).join("/"))}</option>`
   ).join("");
   selEl.addEventListener("change", e => { RUN = +e.target.value; load(); });
   $("all").addEventListener("click", () => { view = [D.window.t0, D.window.t1]; draw(); });
@@ -194,7 +194,7 @@ function transport() {
     `<td class="l">${esc(list(e.candidates))}</td><td class="l">${esc(effective(e))}</td>` +
     `<td class="l">${esc(e.observed == null ? "—" : list(e.observed))}</td>` +
     `<td class="l">${esc(w.transfer_key ? w.operation : "—")}</td>` +
-    `<td class="l">${esc(w.transfer_key || "—")}</td><td>${w.observations.length}</td>` +
+    `<td class="l">${esc(w.transfer_key || "—")}</td><td>${esc(w.observations.length)}</td>` +
     `<td class="l">${esc(note(e))}</td></tr>`);
   $("trtbl").innerHTML = `<thead><tr><th class="l">worker</th><th class="l">kv_role</th>` +
     `<th class="l">backend</th><th class="l">candidates</th><th class="l">effective</th>` +
@@ -585,19 +585,19 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => D &&
 const COLS = [
   ["display", "request", r => `<span class="dot" style="background:${pairColor(r.pair)}"></span>${esc(r.display)}`, "l"],
   ["pair", "pair", r => esc(D.pair_labels?.[r.pair] || r.pair || "?"), "l"],
-  ["read_threads", "READ thr", r => r.read_threads.length ? r.read_threads.join(",") : UNAVAIL],
+  ["read_threads", "READ thr", r => r.read_threads.length ? esc(r.read_threads.join(",")) : UNAVAIL],
   ["first_record", "first rec s", r => r.first_record == null ? ABSENT : ((r.first_record - D.window.t0) / 1e9).toFixed(3)],
   ["arrive", "arrive s", r => r.arrive == null ? UNAVAIL : ((r.arrive - D.window.t0) / 1e9).toFixed(3)],
   ["prep", "prep→post ms", r => r.prep_ms.length ? ms(Math.max(...r.prep_ms)) : UNAVAIL],
   ["read", "READ ms", r => r.read_ms.length ? ms(Math.max(...r.read_ms)) : UNAVAIL, r => isSlow(r)],
   ["gbs", "GB/s", r => r.gbs.length ? Math.max(...r.gbs).toFixed(2) : UNAVAIL, r => isSlow(r)],
-  ["conc", "peak conc", r => r.peak_concurrency ?? UNAVAIL],
+  ["conc", "peak conc", r => esc(r.peak_concurrency ?? UNAVAIL)],
   ["mib", "MiB", r => amount(r, r.mib), null, r => r.bytes_basis],
   ["descriptors", "desc", r => amount(r, r.descriptors), null, r => r.bytes_basis],
   ["state", "state", r => esc(r.state), "l"],
   ["cpu", "ReadThr CPU % · shared", r => r.posting_thread_cpu == null ? UNAVAIL : Math.round(r.posting_thread_cpu * 100)],
   ["rtt", "RTT max µs · cand.", r => r.rtt_max_us_cand == null ? UNAVAIL : Math.round(r.rtt_max_us_cand), null, r => r.candidate_basis],
-  ["retx", "retx · cand.", r => r.retx_cand == null ? UNAVAIL : r.retx_cand, r => (r.retx_cand ?? 0) > 0, r => r.candidate_basis],
+  ["retx", "retx · cand.", r => r.retx_cand == null ? UNAVAIL : esc(r.retx_cand), r => (r.retx_cand ?? 0) > 0, r => r.candidate_basis],
   ["prefill", "prefill ms", r => tl(r, "prefill_ms")],
   ["kvwait", "KV wait ms", r => tl(r, "kv_wait_ms")],
   ["admit", "admit ms", r => tl(r, "admission_ms")],
@@ -630,7 +630,7 @@ function cmpSort(a, b) {
 // batch, a missing byte count) carries a visible qualifier, its reason in the tooltip.
 function amount(r, v) {
   if (v == null) return UNAVAIL;
-  return r.bytes_confirmed ? String(v) : `${v} <span class="uc">unconfirmed</span>`;
+  return r.bytes_confirmed ? esc(v) : `${esc(v)} <span class="uc">unconfirmed</span>`;
 }
 // A request-timeline value (phase 4), or n/r with the reason it is unavailable.
 function tl(r, field) {
@@ -652,7 +652,7 @@ function table() {
   const maxR = Math.max(0, ...rows.map(r => r.read_ms.length ? Math.max(...r.read_ms) : 0));
   $("tbl").innerHTML = `<thead><tr>${COLS.map(([k, n]) =>
     `<th data-k="${k}" ${k === sortKey ? `aria-sort="${sortDir > 0 ? "ascending" : "descending"}"` : ""}>${esc(n)}</th>`).join("")}</tr></thead><tbody>` +
-    rows.map(r => `<tr data-k="${esc(r.key.scheduler_process_id)}|${esc(r.key.request)}|${r.key.occurrence}">` +
+    rows.map(r => `<tr data-k="${esc(r.key.scheduler_process_id)}|${esc(r.key.request)}|${esc(r.key.occurrence)}">` +
       COLS.map(([k, , f, hi, title], i) => {
         const flagged = typeof hi === "function" && hi(r);
         const tip = typeof title === "function" ? title(r) : null;
@@ -838,14 +838,14 @@ function renderRecords(records, q) {
     records.map((r, i) => `<tr data-i="${i}"><td class="l"><span class="layer">${esc(r.layer)}</span></td>` +
       `<td class="l">${esc(r.kind)}${r.scope ? " · " + esc(r.scope) : ""}</td>` +
       `<td class="t">${r.t == null ? "unplaced" : ms((r.t - t0) / 1e6)}</td>` +
-      `<td class="l">${esc((r.path || "?").split("/").slice(-2).join("/"))}:${r.line ?? "?"}</td></tr>`).join("") + "</tbody>";
+      `<td class="l">${esc((r.path || "?").split("/").slice(-2).join("/"))}:${esc(r.line ?? "?")}</td></tr>`).join("") + "</tbody>";
   $("recs").querySelectorAll("tbody tr[data-i]").forEach(row => row.addEventListener("click", () => {
     const nx = row.nextElementSibling;
     if (nx && nx.classList.contains("raw")) { nx.remove(); row.classList.remove("open"); return; }
     const r = records[+row.dataset.i];
     const grid = parts => `<div class="raw-grid">${parts.join("")}</div>`;
     const body = [];
-    body.push(`<span class="sec">record — ${esc(r.path || "?")} line ${r.line ?? "?"} (${esc(r.role || "")})</span>`);
+    body.push(`<span class="sec">record — ${esc(r.path || "?")} line ${esc(r.line ?? "?")} (${esc(r.role || "")})</span>`);
     for (const [k, v] of Object.entries(r.raw || {})) {
       body.push(`<span class="k">${esc(k)}</span><span class="v">${esc(oneLine(v))}</span>`);
     }

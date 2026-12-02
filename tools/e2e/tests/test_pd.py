@@ -4828,6 +4828,31 @@ class ModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "model is a Hugging Face id"):
             pd.parse({**yaml_example(), "model": "../models/x"}, E2E / "runs" / "example.yaml")
 
+    def test_a_revision_or_a_listed_file_never_leaves_the_models_directory(self) -> None:
+        for revision in ("..", "../../x", "a/../../b", "a//b", "./a"):
+            with self.subTest(revision=revision), self.assertRaisesRegex(ValueError, "not a commit, branch or tag"):
+                self.models.resolve(f"org/name@{revision}")
+        self.assertEqual(self.models.resolve("org/name@refs/pr/1"),
+                         self.root / "models" / "org--name" / "refs" / "pr" / "1")
+        with self.hub({"config.json": b"{}", "../../escaped": b"x"}), \
+                self.assertRaisesRegex(ValueError, "lists files outside its directory"):
+            self.models.resolve("org/name", fetch=True)
+        self.assertFalse((self.root / "escaped").exists())
+
+    def test_the_token_is_not_sent_along_a_redirect_to_another_host(self) -> None:
+        import urllib.request
+
+        handler = self.models._TokenStaysHome()
+        request = urllib.request.Request(f"{self.models.HUB}/org/name/resolve/main/config.json")
+        request.add_header("Authorization", "Bearer secret")
+        elsewhere = handler.redirect_request(request, None, 302, "Found", {}, "https://cdn.example/signed")
+        self.assertFalse(elsewhere.has_header("Authorization"))
+        downgraded = handler.redirect_request(request, None, 302, "Found", {},
+                                              self.models.HUB.replace("https", "http") + "/x")
+        self.assertFalse(downgraded.has_header("Authorization"))
+        home = handler.redirect_request(request, None, 302, "Found", {}, f"{self.models.HUB}/org/renamed/x")
+        self.assertEqual(home.get_header("Authorization"), "Bearer secret")
+
     def test_an_id_is_fetched_once_without_weights_into_its_commit(self) -> None:
         files = {"config.json": b"{}", "tokenizer.json": b"t", "model-00001.safetensors": b"w",
                  "pytorch_model.bin": b"w", "nested/tokenizer.model": b"s"}

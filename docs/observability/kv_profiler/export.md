@@ -203,6 +203,9 @@ Captures are found by their own metadata row, never by directory names.
   separately and never mixed into the summary.
 - Identical copies of one capture fold; conflicting rows for one process
   generation are named problems.
+- A run whose recorder captures cannot be summarized (a malformed row, for
+  example) is not served: the viewer exits naming the run and the reason.
+  The page treats every value that came from a capture as text.
 
 The viewer builds the run's summary with every transport evidence input found
 under the run directory:

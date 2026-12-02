@@ -2033,6 +2033,12 @@ def test_credentials_never_reach_the_saved_metadata_or_manifest(tmp_path, monkey
     monkeypatch.setenv(
         "MC_HOST_lab", "http://user:FAKE-SECRET-1@host:7/x?token=FAKE-SECRET-3"
     )
+    # A password holding URL delimiters, user information without a scheme, and
+    # a secret named by its variable; a partition key is a setting, not one.
+    monkeypatch.setenv("MC_STORE", "redis://:FAKE-SECRET-13/w#FAKE-SECRET-14@host:6379")
+    monkeypatch.setenv("MC_METADATA", "u:FAKE-SECRET-15@host:2379,plain:2379")
+    monkeypatch.setenv("MC_SSL_KEY", "FAKE-SECRET-16")
+    monkeypatch.setenv("UCX_IB_PKEY", "0x7fff")
     monkeypatch.setenv("MC_TENT_CONF", json.dumps(
         {"metadata_server": "etcd://u:FAKE-SECRET-4@h:2379/x?session_id=FAKE-SECRET-7"
                             "&credential=FAKE-SECRET-8&region=eu",
@@ -2041,6 +2047,7 @@ def test_credentials_never_reach_the_saved_metadata_or_manifest(tmp_path, monkey
          "endpoints": "etcd://a:2379?x=1,etcd://u:FAKE-SECRET-11@b:2379",
          "ambiguous": "etcd://a;etcd://u:FAKE-SECRET-12@b",
          "password": "FAKE-SECRET-5",
+         "master_key": "FAKE-SECRET-17", "pwd": "FAKE-SECRET-18",
          "transports": {"hp_tcp": {"enable": True}}}))  # fmt: skip
     extra = {**_profiler_extra(tmp_path), "nested": {"access_token": "FAKE-SECRET-2"},
              "backends": ["UCX"]}  # fmt: skip
@@ -2065,6 +2072,10 @@ def test_credentials_never_reach_the_saved_metadata_or_manifest(tmp_path, monkey
     env = meta["config"]["environment"]
     assert env["UCX_TLS"] == "tcp,self"
     assert env["MC_HOST_lab"] == "http://<redacted>@host:7/x?token=<redacted>"
+    assert env["MC_STORE"] == "redis://<redacted>"
+    assert env["MC_METADATA"] == "<redacted>@host:2379,plain:2379"
+    assert env["MC_SSL_KEY"] == "<redacted>"
+    assert env["UCX_IB_PKEY"] == "0x7fff"
     assert meta["config"]["vllm"]["kv_transfer"]["extra_config"]["nested"] == {
         "access_token": "<redacted>"
     }
@@ -2082,6 +2093,7 @@ def test_credentials_never_reach_the_saved_metadata_or_manifest(tmp_path, monkey
     assert tent["endpoints"] == "etcd://a:2379?x=1,etcd://<redacted>@b:2379"
     assert tent["ambiguous"] == "<redacted>"
     assert tent["password"] == "<redacted>"
+    assert (tent["master_key"], tent["pwd"]) == ("<redacted>", "<redacted>")
     assert tent["transports"] == {"hp_tcp": {"enable": True}}
 
 

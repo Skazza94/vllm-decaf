@@ -41,8 +41,12 @@ first record; only an empty line is skipped, as the readers skip it.
 A capture cut in its last row (the writer killed mid-row, a full disk, a copy
 taken while live) is still read: the cut line is dropped and the capture is
 reported as lost (`loss_detail.truncated`). A line that does not parse anywhere
-else is an error. Lines of a collector capture that do not parse are skipped
-and counted in a `collector_damaged_rows` problem.
+else is an error, and so is a recorder row whose fixed field has another type
+than the writer gives it (text where a thread ID, a reference or a count
+belongs): the error names the row's sequence and the field. A capture may be
+someone else's file, and nothing of such a row is read on. Lines of a
+collector capture that do not parse are skipped and counted in a
+`collector_damaged_rows` problem.
 
 | First record | Handling |
 |---|---|

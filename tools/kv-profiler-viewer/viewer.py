@@ -3230,9 +3230,13 @@ class ViewerApp:
 
     def __init__(self, run_dirs):
         self.run_dirs = [str(d) for d in run_dirs]
-        self.runs = [
-            [Run(run_dir, index)] for index, run_dir in enumerate(run_dirs)
-        ]
+        self.runs = []
+        for index, run_dir in enumerate(run_dirs):
+            try:
+                self.runs.append([Run(run_dir, index)])
+            except ViewerError as error:
+                # which of the runs given, and why it cannot be viewed
+                raise ViewerError(f"{run_dir}: {error}") from error
 
     def run(self, run_index, sub=None):
         return self.runs[run_index][0]
@@ -3340,7 +3344,10 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8321)
     parser.add_argument("--host", default="127.0.0.1")
     args = parser.parse_args(argv)
-    app = ViewerApp(args.run_dirs)
+    try:
+        app = ViewerApp(args.run_dirs)
+    except ViewerError as error:
+        parser.exit(2, f"viewer.py: {error}\n")
     server = ThreadingHTTPServer((args.host, args.port),
                                  make_handler(app))
     server.daemon_threads = True

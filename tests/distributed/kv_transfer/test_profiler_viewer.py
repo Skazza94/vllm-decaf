@@ -293,6 +293,78 @@ def test_viewer_imports_no_vllm_or_torch():
     assert "ok" in out.stdout
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("tid", "<img src=x onerror=alert(1)>"),
+        ("tid", [1]),
+        ("merged_descriptors", "12"),
+        ("request_ref", {"a": 1}),
+        ("time_ns", None),
+        ("bytes", float("inf")),
+    ],
+)
+def test_a_capture_with_a_malformed_field_is_refused_by_row_and_field(
+    viewer_module, tmp_path, capsys, field, value
+):
+    """A capture is someone's file: a recorder row whose fixed field has
+    another type (text where a thread ID or a count belongs) is refused where
+    it is loaded, naming the run, the row and the field, and never reaches the
+    summary or the page."""
+    run_dir = write_l1_transfer_fixture(tmp_path)
+    changed = 0
+    for path in sorted(run_dir.rglob("events.jsonl")):
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            if row.get("type") == "event" and field in row:
+                row[field] = value
+                changed += 1
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert changed
+    with pytest.raises(SystemExit) as exit_:
+        viewer_module.main([str(run_dir), "--port", "0"])
+    assert exit_.value.code == 2
+    error = capsys.readouterr().err
+    assert str(run_dir) in error and "Traceback" not in error
+    assert "malformed event row (sequence" in error and f": {field} is " in error
+
+
+def test_the_page_escapes_what_a_capture_names(viewer_module, l1_run):
+    """The page builds its request table as HTML: a value that came from a
+    capture is text there, whatever it holds (the served page itself, under
+    the DOM stub)."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is not installed: the page's JavaScript cannot run here")
+    run, _ = l1_run
+    data = run.api_data()
+    hostile = "<img src=x onerror=alert(1)>"
+    row = data["requests"][0]
+    row["read_threads"] = [hostile]
+    row["peak_concurrency"] = hostile
+    row["retx_cand"] = hostile
+    row["descriptors"] = hostile
+    row["key"]["occurrence"] = hostile
+    payload = {
+        "run": run.api_run(),
+        "data": data,
+        "config": run.api_config(),
+        "records": run.api_records(
+            run.request_rows[0]["key"]["scheduler_process_id"],
+            run.request_rows[0]["key"]["request"], 0,
+        ),
+    }
+    out = subprocess.run(
+        [node, str(Path(__file__).with_name("_viewer_page_test.mjs")),
+         str((VIEWER.parent / "viewer.html").resolve())],
+        input=json.dumps(payload), capture_output=True, text=True, timeout=120,
+    )  # fmt: skip
+    assert out.returncode == 0, out.stdout + out.stderr
+    table = json.loads(out.stdout)["tableHtml"]
+    assert "<img" not in table
+    assert table.count("&lt;img src=x onerror=alert(1)&gt;") == 5
+
+
 def test_summary_reused_relations(l1_run):
     run, _ = l1_run
     assert run.summary["tool"] == "vllm.kv_profiling.summary"
