@@ -37,6 +37,21 @@ def _queue(capacity: float):
     return evaluate, rates
 
 
+def test_chat_prompts_are_tokenized_to_token_ids():
+    """A chat template's output is asked for as token IDs: a tokenizer whose
+    default is an encoding object (Transformers 5) still gives the list."""
+    from vllm.benchmarks.sweep.simulate import _CHAT_BACKENDS, _prompt_token_ids
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, *, return_dict=True, **kwargs):
+            assert kwargs == {"add_generation_prompt": True, "tokenize": True}
+            ids = [1, 2, 3]
+            return {"input_ids": ids} if return_dict else ids
+
+    backend = next(iter(_CHAT_BACKENDS))
+    assert _prompt_token_ids("hello", Tokenizer(), backend) == [1, 2, 3]
+
+
 def test_max_rate_meeting_slo():
     evaluate, rates = _queue(capacity=20)
     # TTFT <= 40 ms up to 3/4 of the capacity.

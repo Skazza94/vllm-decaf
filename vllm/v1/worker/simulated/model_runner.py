@@ -197,7 +197,10 @@ class SimulatedModelRunner(GPUModelRunner):
             raise ValueError("Simulated execution does not support diffusion models.")
         if self.num_speculative_steps > 0:
             rates = sim.spec_acceptance_rates
-            if rates is None:
+            # A provider that gives every step's acceptances itself
+            # (`supplies_acceptances`) needs no rates.
+            supplied = getattr(self.timing_provider, "supplies_acceptances", False)
+            if rates is None and not supplied:
                 raise ValueError(
                     "Simulated speculative decoding needs "
                     "simulation_config.spec_acceptance_rates: per-position "
@@ -206,8 +209,9 @@ class SimulatedModelRunner(GPUModelRunner):
                 )
             if isinstance(rates, str):
                 rates = acceptance_rates_from_log(rates)
-            self._acceptance_rates = np.asarray(rates, dtype=np.float64)
-            logger.info("Draft acceptance rates by position: %s", rates)
+            if rates is not None:
+                self._acceptance_rates = np.asarray(rates, dtype=np.float64)
+                logger.info("Draft acceptance rates by position: %s", rates)
 
     def initialize_kv_cache_tensors(
         self,
@@ -703,7 +707,10 @@ class SimulatedModelRunner(GPUModelRunner):
 
         if not scheduler_output.total_num_scheduled_tokens:
             # Nothing to run; the engine core uses this output directly and
-            # does not call sample_tokens().
+            # does not call sample_tokens(). Requests it reports finished are
+            # forgotten here: no step descriptor is built to do it.
+            for req_id in scheduler_output.finished_req_ids:
+                self._prompt_lens.pop(req_id, None)
             self.kv_connector.finish_forward()
             kv_output = self._post_forward(scheduler_output.finished_req_ids)
             return ModelRunnerOutput.with_kv_conn_output_only(kv_output)
@@ -1006,7 +1013,12 @@ class SimulatedModelRunner(GPUModelRunner):
             )
             accepted = np.array([by_req[r] for r in input_batch.req_ids])
             return np.minimum(accepted, num_drafts)
-        assert self._acceptance_rates is not None
+        if self._acceptance_rates is None:
+            raise ValueError(
+                "The timing provider declares supplies_acceptances but gave no "
+                f"num_accepted for step {pending.descriptor.step_index}, and "
+                "simulation_config.spec_acceptance_rates is not set."
+            )
         width = int(num_drafts.max())
         rates = self._acceptance_rates[
             np.minimum(np.arange(width), len(self._acceptance_rates) - 1)

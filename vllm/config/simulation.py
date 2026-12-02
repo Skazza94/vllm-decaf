@@ -405,6 +405,43 @@ class SimulationConfig:
                 f"(kv_offloading_size {size})."
             )
 
+    def check_sampled_request(self, sampling_params: object) -> None:
+        """A simulated forward computes no logits: it emits a request's
+        trace, or the filler token. A request whose answer depends on them is
+        refused at intake, where it would otherwise fail after it is
+        scheduled (a grammar rejecting the filler token, a frontend indexing
+        log-probabilities that were never produced)."""
+        if not self.simulate_forward or sampling_params is None:
+            return
+        needs = [
+            name
+            for name, present in (
+                (
+                    "structured outputs",
+                    getattr(sampling_params, "structured_outputs", None) is not None,
+                ),
+                (
+                    "logprobs",
+                    getattr(sampling_params, "logprobs", None) is not None
+                    or getattr(sampling_params, "logprob_token_ids", None)
+                    is not None,
+                ),
+                (
+                    "prompt logprobs",
+                    getattr(sampling_params, "prompt_logprobs", None) is not None
+                    or getattr(sampling_params, "prompt_logprob_token_ids", None)
+                    is not None,
+                ),
+            )
+            if present
+        ]
+        if needs:
+            raise ValueError(
+                f"Simulated execution does not support {', '.join(needs)}: it "
+                "computes no logits (requests emit their trace, or the filler "
+                "token)."
+            )
+
     def check_pattern_request(
         self,
         enable_prefix_caching: bool,

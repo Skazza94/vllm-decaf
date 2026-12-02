@@ -266,7 +266,9 @@ class StepCost:
 @runtime_checkable
 class TimingProvider(Protocol):
     """Prices one simulated step. Implementations are constructed with the
-    engine configuration plus the user's `timing_args` as keyword arguments."""
+    engine configuration plus the user's `timing_args` as keyword arguments.
+    One that sets `supplies_acceptances = True` gives `StepCost.num_accepted`
+    for every speculative step, and needs no `spec_acceptance_rates`."""
 
     def estimate(self, step: StepDescriptor) -> StepCost: ...
 
@@ -457,12 +459,13 @@ def load_step_log(path: str) -> list[dict[str, Any]]:
     lines = Path(path).read_text().splitlines()
     records = [json.loads(line) for line in lines if line.strip()]
     # Every other record is a kv_ one (kv_transfers, kv_check, ...), a
-    # `threads` one or the `timing` one.
+    # `threads` one, the `timing` one or a `spec_acceptance` one.
     return [
         r
         for r in records
         if "threads" not in r
         and "timing" not in r
+        and "spec_acceptance" not in r
         and not any(key.startswith("kv_") for key in r)
     ]
 
@@ -712,10 +715,19 @@ class SimulatedAsyncOutput(AsyncModelRunnerOutput):
 
 def is_output_rank() -> bool:
     """Whether this rank returns the step output: the last pipeline stage's
-    first tensor-parallel rank."""
-    from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+    first tensor-parallel rank, of the first prefill-context rank (each has
+    its own tensor-parallel group)."""
+    from vllm.distributed.parallel_state import (
+        get_pcp_group,
+        get_pp_group,
+        get_tp_group,
+    )
 
-    return get_pp_group().is_last_rank and get_tp_group().rank_in_group == 0
+    return (
+        get_pp_group().is_last_rank
+        and get_tp_group().rank_in_group == 0
+        and get_pcp_group().rank_in_group == 0
+    )
 
 
 def step_log_path(vllm_config: VllmConfig) -> str | None:

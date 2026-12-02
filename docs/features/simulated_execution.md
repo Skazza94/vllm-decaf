@@ -241,7 +241,9 @@ simulation_config={
 }
 ```
 
-- A provider's `StepCost.num_accepted` overrides the rates.
+- A provider's `StepCost.num_accepted` overrides the rates. A custom provider
+  that gives it for every step sets `supplies_acceptances = True`; the rates
+  are then not required.
 - Acceptance is sampled independently per step, so per-request acceptance, and
   with it P99 TPOT, varies less than on a real deployment.
 - Trace replay is not available with speculative decoding.
@@ -388,6 +390,8 @@ its options. The harness runs over TCP; RDMA runs on real nodes, outside it.
   MTP only.
 - No KV offloading, and no KV connector other than those of
   [Real KV transfers](#real-kv-transfers).
-- Token ids are not meaningful; only their counts are.
+- Token ids are not meaningful; only their counts are. No logits are computed:
+  a request for structured outputs, logprobs or prompt logprobs is refused
+  when it arrives.
 - What AISim cannot time is rejected, not approximated (see
   [AISim timing](simulated_execution/aisimulate.md)).

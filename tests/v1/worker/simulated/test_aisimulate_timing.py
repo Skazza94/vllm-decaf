@@ -349,7 +349,7 @@ def test_a_dense_dp_ranks_engine_is_timed_as_its_tensor_parallel_deployment(
     record = p.assumptions()["aisimulate"]
     assert record["topology"]["modeled_gpus"] == tp
     assert not any("slowest rank" in note for note in record["approximations"])
-    with pytest.raises(ValueError, match="without an MoE model's expert parallelism"):
+    with pytest.raises(ValueError, match="data parallelism of a model without experts"):
         provider(
             engine_config(
                 "Qwen/Qwen3-8B-Test",
@@ -506,11 +506,6 @@ def test_an_unmapped_kv_cache_dtype_is_refused(fake_aisimulate):
         ({"nnodes": 2}, "several nodes"),
         ({"tensor_parallel_size": 3}, "tensor parallelism 3"),
         (
-            {"enable_expert_parallel": True},
-            "expert parallelism without data parallelism",
-        ),
-        ({"data_parallel_size": 2}, "without an MoE model's expert parallelism"),
-        (
             {
                 "data_parallel_size": 6,
                 "enable_expert_parallel": True,
@@ -538,6 +533,77 @@ def test_unsupported_layouts_are_refused(fake_aisimulate, parallel, problem):
     with pytest.raises(ValueError, match=problem):
         provider(engine_config(**parallel))
     assert not fake_aisimulate.instances
+
+
+@pytest.mark.parametrize(
+    "parallel, attention_dp, moe_tp, moe_ep",
+    [
+        # one GPU: no parallel experts, whatever the flag says
+        ({"enable_expert_parallel": True}, 1, 1, 1),
+        # tensor parallelism with expert parallelism: each GPU owns experts
+        ({"tensor_parallel_size": 4, "enable_expert_parallel": True}, 1, 1, 4),
+        # data parallelism without it: the experts tensor-parallel over all
+        ({"data_parallel_size": 2}, 2, 2, 1),
+        ({"tensor_parallel_size": 2, "data_parallel_size": 4}, 4, 8, 1),
+    ],
+)
+def test_an_moe_models_experts_are_laid_out_as_vllm_does(
+    fake_aisimulate, parallel, attention_dp, moe_tp, moe_ep
+):
+    """`FusedMoEParallelConfig`'s rule: the experts span every GPU of every
+    rank, each owning whole experts with expert parallelism and tensor-parallel
+    over all of them without."""
+    p = provider(engine_config(**parallel))
+    config = fake_aisimulate.instances[0].config.kwargs
+    assert (config["attention_dp"], config["moe_tp_size"], config["moe_ep_size"]) == (
+        attention_dp,
+        moe_tp,
+        moe_ep,
+    )
+    gpus = parallel.get("tensor_parallel_size", 1) * attention_dp
+    assert p.assumptions()["aisimulate"]["topology"]["expert_group"] == gpus
+
+
+def test_a_dense_model_has_no_experts_whatever_the_flag_says(
+    fake_aisimulate, tmp_path
+):
+    dense = {**QWEN3_MOE, "architectures": ["Qwen3ForCausalLM"]}
+    configs = tmp_path / "aisim_core" / "model_configs"
+    (configs / "Qwen--Qwen3-8B-Test_config.json").write_text(json.dumps(dense))
+    provider(
+        engine_config(
+            "Qwen/Qwen3-8B-Test",
+            dense,
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+        )
+    )
+    config = fake_aisimulate.instances[0].config.kwargs
+    assert (config["tp"], config["moe_tp_size"], config["moe_ep_size"]) == (
+        2,
+        None,
+        None,
+    )
+
+
+def test_a_step_aisimulate_refuses_is_named_with_its_shape(
+    fake_aisimulate, monkeypatch
+):
+    """Startup establishes two shapes only: a later batch AISimulate has no
+    data for is reported as that batch of that deployment."""
+    p = provider(engine_config(tensor_parallel_size=2))
+
+    def refuse(self, metrics):
+        raise RuntimeError("no silicon data for this shape")
+
+    monkeypatch.setattr(fake_aisimulate, "estimate_forward_pass_time_ms", refuse)
+    step = sim_step(7, sim_req("a", 512, 0, 1000), sim_req("b", 1, 2000, 900))
+    with pytest.raises(ValueError) as error:
+        p.estimate(step)
+    message = str(error.value)
+    assert "cannot time step 7 (1 prefill request(s), 512 token(s); 1 de" in message
+    assert "Qwen/Qwen3-30B-A3B" in message and "'tp': 2" in message
+    assert "no silicon data for this shape" in message
 
 
 def mtp(
@@ -575,6 +641,9 @@ def test_deepseek_v3_mtp_is_timed_as_aisimulates_mtp_depth(fake_aisimulate):
     record = p.assumptions()["aisimulate"]
     assert record["speculation"]["verify_width"] == 3
     assert any("k + 1 tokens" in a for a in record["approximations"])
+    # The startup decode probe is a verify step: the token and its drafts.
+    probe = next(r for r in record["startup_probes"] if r["kind"] == "decode")
+    assert probe["metrics"]["scheduled_requests"]["extend_lengths"] == [3] * 4
     # Without speculation: no depth, no speculation record or step fields.
     plain = provider(engine_config(V3, DEEPSEEK_V3))
     assert plain.config["nextn"] == 0

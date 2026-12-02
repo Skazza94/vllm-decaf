@@ -110,10 +110,13 @@ def unequal_tp_v4_problems(config: VllmConfig) -> list[str]:
         ("pipeline parallelism", pc.pipeline_parallel_size),
         ("prefill context parallelism", pc.prefill_context_parallel_size),
         ("decode context parallelism", pc.decode_context_parallel_size),
+        ("data parallelism", pc.data_parallel_size),
         ("nodes", pc.nnodes),
     ):
         if size != 1:
             problems.append(f"no {name} ({size})")
+    if pc.enable_expert_parallel:
+        problems.append("no expert parallelism")
     if (spec := config.speculative_config) is not None:
         mismatches = SimulationConfig._native_mtp_mismatches(config, effective_kv=True)
         if (

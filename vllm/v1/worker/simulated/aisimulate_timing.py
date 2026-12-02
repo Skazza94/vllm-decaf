@@ -523,7 +523,8 @@ class AisimulateTimingProvider:
     Supported: tensor parallelism within one node (TP 1, 2, 4 or 8), which
     is also what a dense model's data-parallel rank is (an engine of data
     parallelism 1, independent of the others), or
-    an MoE model's local data-parallel attention with expert parallelism
+    an MoE model's local data-parallel attention, its experts laid out as
+    vLLM does with or without expert parallelism
     (each rank tensor-parallel or not, up to 8 modeled GPUs or exactly 16, in
     AISimulate's 8-GPU nodes); decode context
     parallelism of dense MLA, qualified sparse MLA or qualified GQA
@@ -787,8 +788,13 @@ class AisimulateTimingProvider:
                     "DCP and depth with the default attention selector and "
                     f"vLLM {MTP_DCP_TABLE_VERSION} timing tables."
                 )
+        # what a later step's failure is reported against (`estimate`)
+        self._timed = (target, system, topology)
+        # A decode step under MTP schedules the token and its drafts: the
+        # probe has that width, so a verify shape AISimulate has no data for
+        # fails here, not in the first decode step.
         probes = self._startup_probes(
-            target, system, topology, decode_width=nextn + 1 if mtp_dcp else 1
+            target, system, topology, decode_width=nextn + 1
         )
         try:
             version = importlib.metadata.version("aisim")
@@ -1158,10 +1164,10 @@ class AisimulateTimingProvider:
         )
         moe = vllm_config.model_config.is_moe
         if dp > 1:
-            if not (moe and ep):
-                problems.append(
-                    "data parallelism without an MoE model's expert parallelism"
-                )
+            # A dense model's data-parallel ranks are independent engines,
+            # each reconfigured to DP 1 before its provider is built.
+            if not moe:
+                problems.append("data parallelism of a model without experts")
             # All on this host, whether one server launched them or a
             # multi-port supervisor a server for each (`host_dp_ranks`).
             from vllm.distributed.kv_transfer.kv_connector.v1.rank_kv import (
@@ -1175,24 +1181,33 @@ class AisimulateTimingProvider:
                     f"({local} local; {tp * dp} modeled GPUs, up to {NODE_GPUS} or "
                     f"{TWO_NODE_GPUS}, all local)"
                 )
-        elif ep:
-            problems.append("expert parallelism without data parallelism")
         if tp not in TENSOR_PARALLEL_SIZES:
             problems.append(f"tensor parallelism {tp} (not {TENSOR_PARALLEL_SIZES})")
         if problems:
             raise ValueError(
                 "The aisimulate timing provider models tensor parallelism, alone "
-                "or inside an MoE model's local data-parallel attention with "
-                f"expert parallelism, not {', '.join(problems)}."
+                "or inside an MoE model's local data-parallel attention, not "
+                f"{', '.join(problems)}."
             )
-        if dp > 1:
-            # As vLLM lays the experts out: over every GPU of every rank.
+        # As vLLM lays an MoE model's experts out (`FusedMoEParallelConfig`),
+        # over every GPU of every rank: with expert parallelism each GPU owns
+        # whole experts; without it they are tensor-parallel over all of
+        # them. A dense model has no experts, whatever the flag says.
+        if moe and ep and tp * dp > 1:
             return {
                 "tp": tp,
                 "pp": 1,
                 "attention_dp": dp,
                 "moe_tp_size": 1,
                 "moe_ep_size": tp * dp,
+            }
+        if moe and dp > 1:
+            return {
+                "tp": tp,
+                "pp": 1,
+                "attention_dp": dp,
+                "moe_tp_size": tp * dp,
+                "moe_ep_size": 1,
             }
         if moe:
             return {
@@ -1551,13 +1566,24 @@ class AisimulateTimingProvider:
                 )
             ranks[request.dp_rank].append(request)
         metrics = [rank_metrics(r) for r in ranks]
-        ms = self.model.estimate_forward_pass_time_ms(
-            metrics[0] if self.num_ranks == 1 else metrics
+        # Startup established two shapes only: a batch AISimulate has no data
+        # for is refused here, and the error ends the engine (the step cannot
+        # be timed, and is never approximated). It says what could not be.
+        target, system, topology = self._timed
+        shape = (
+            f"step {step.step_index} ({step.num_prefill_reqs} prefill request(s), "
+            f"{step.num_prefill_tokens} token(s); {step.num_decode_reqs} decode "
+            f"request(s), {step.num_kv_tokens} token(s) of context) of {target} "
+            f"on {system} with {topology}"
         )
-        if ms is None or not math.isfinite(ms) or ms < 0:
-            raise ValueError(
-                f"AISimulate returned {ms!r} ms for step {step.step_index}."
+        try:
+            ms = self.model.estimate_forward_pass_time_ms(
+                metrics[0] if self.num_ranks == 1 else metrics
             )
+        except Exception as e:
+            raise ValueError(f"AISimulate cannot time {shape}: {e}") from e
+        if ms is None or not math.isfinite(ms) or ms < 0:
+            raise ValueError(f"AISimulate returned {ms!r} ms for {shape}.")
         breakdown = {"aisimulate_ms": ms}
         if nextn := self.config["nextn"]:
             # The configured width against the drafts this step scheduled.

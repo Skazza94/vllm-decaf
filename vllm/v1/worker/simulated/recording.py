@@ -3,6 +3,7 @@
 """Record a real deployment's per-step timing in the simulator's step-log
 format."""
 
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -143,8 +144,11 @@ class RecordingWorker(Worker):
         super().init_device()
         self._pending: tuple[torch.cuda.Event, StepDescriptor, float, list[str]] | None
         self._pending = None
-        # Records waiting for their step's output or device work, in order.
+        # Records waiting for their step's output or device work, in order:
+        # appended and written by the step thread, resolved by the thread that
+        # takes the output (the executor's output-copy thread).
         self._unwritten: deque[_StepRecord] = deque()
+        self._unwritten_lock = threading.RLock()
         self._sampling = False
         # The output rank of every DP replica describes its steps; under MoE
         # data parallelism they also join each other's lockstep steps.
@@ -234,7 +238,8 @@ class RecordingWorker(Worker):
             finished_req_ids=finished,
         )
         self._post_s = 0.0
-        self._unwritten.append(record)
+        with self._unwritten_lock:
+            self._unwritten.append(record)
         if isinstance(output, AsyncModelRunnerOutput):
             return _RecordedOutput(output, record, self)
         self._resolve(record, output)
@@ -242,37 +247,43 @@ class RecordingWorker(Worker):
 
     def _resolve(self, record: _StepRecord, output: ModelRunnerOutput) -> None:
         assert self._writer is not None
-        record.num_accepted = _num_accepted(record.descriptor, output)
-        record.resolved = True
-        # Outputs are taken in step order: earlier steps still unresolved
-        # (warmup steps, whose outputs are dropped) never will be.
-        while self._unwritten[0] is not record and not self._unwritten[0].resolved:
-            self._unwritten.popleft()
-        self._write_completed()
+        with self._unwritten_lock:
+            record.num_accepted = _num_accepted(record.descriptor, output)
+            record.resolved = True
+            # Outputs are taken in step order: earlier steps still unresolved
+            # (warmup steps, whose outputs are dropped) never will be.
+            while (
+                self._unwritten
+                and self._unwritten[0] is not record
+                and not self._unwritten[0].resolved
+            ):
+                self._unwritten.popleft()
+            self._write_completed()
 
     def _write_completed(self, wait: bool = False) -> None:
         """Write the records, in step order, whose device work has completed
         (with `wait`, all whose output is known)."""
         assert self._writer is not None
-        while self._unwritten and self._unwritten[0].resolved:
-            record = self._unwritten[0]
-            if wait:
-                record.end.synchronize()
-            elif not record.end.query():
-                return
-            self._unwritten.popleft()
-            device_s = record.start.elapsed_time(record.end) * 1e-3
-            self._writer.write(
-                record.descriptor,
-                StepCost(
-                    device_s=device_s,
-                    host_s=record.host_s,
-                    num_accepted=record.num_accepted,
-                ),
-                record.t_start,
-                record.t_start + max(device_s, record.host_s),
-                record.finished_req_ids,
-            )
+        with self._unwritten_lock:
+            while self._unwritten and self._unwritten[0].resolved:
+                record = self._unwritten[0]
+                if wait:
+                    record.end.synchronize()
+                elif not record.end.query():
+                    return
+                self._unwritten.popleft()
+                device_s = record.start.elapsed_time(record.end) * 1e-3
+                self._writer.write(
+                    record.descriptor,
+                    StepCost(
+                        device_s=device_s,
+                        host_s=record.host_s,
+                        num_accepted=record.num_accepted,
+                    ),
+                    record.t_start,
+                    record.t_start + max(device_s, record.host_s),
+                    record.finished_req_ids,
+                )
 
     def shutdown(self) -> None:
         if getattr(self, "_writer", None) is not None:

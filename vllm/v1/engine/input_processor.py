@@ -530,6 +530,7 @@ class InputProcessor:
                     )
                 )
 
+        self.vllm_config.simulation_config.check_sampled_request(sampling_params)
         self.vllm_config.simulation_config.check_pattern_request(
             self.cache_config.enable_prefix_caching,
             lora_request=lora_request,

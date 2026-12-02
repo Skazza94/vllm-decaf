@@ -115,15 +115,21 @@ is built and refuses if the cache served is not the one it timed. Pass
 ### Startup check
 
 Startup times one prefill and one decode step, so a target AISim lacks
-data for at those shapes fails before serving. A later batch of another shape
-can still lack data and fail then.
+data for at those shapes fails before serving. With MTP the decode step is a
+verify step, each request's token and its drafts.
+
+Only those two shapes are established. A later batch of another shape can
+still lack data: the step cannot be timed, and is never approximated, so the
+engine stops with an error that names the step (its prefill and decode
+requests and tokens), the target, the system and the layout.
 
 ## Supported layouts
 
 | Layout | Scope |
 | --- | --- |
 | Tensor parallelism | Within one node: TP 1, 2, 4 or 8. |
-| MoE data-parallel attention with expert parallelism | Each rank of TP 1, 2, 4 or 8, timed as vLLM lays it out (attention on a rank's GPUs, the experts over all of them); up to 8 modeled GPUs or exactly 16 (two of AISim's 8-GPU nodes), all ranks on one host, launched by one server or a server each by a multi-port supervisor (`--data-parallel-multi-port-external-lb`). Ranks on other hosts are rejected. |
+| Tensor parallelism of an MoE model | The experts are tensor-parallel over the group, or with `--enable-expert-parallel` each GPU owns whole experts. |
+| MoE data-parallel attention | Each rank of TP 1, 2, 4 or 8, timed as vLLM lays it out: attention on a rank's GPUs, the experts over the GPUs of every rank (each GPU owning whole experts with `--enable-expert-parallel`, tensor-parallel over all of them without); up to 8 modeled GPUs or exactly 16 (two of AISim's 8-GPU nodes), all ranks on one host, launched by one server or a server each by a multi-port supervisor (`--data-parallel-multi-port-external-lb`). Ranks on other hosts are rejected. |
 | Data parallelism of a dense model | Each rank is an independent engine, timed as the tensor-parallel deployment it is (TP 1, 2, 4 or 8, its own GPUs); the ranks are not synchronized, so a step takes its own rank's time. |
 | Decode context parallelism | Within a tensor-parallel group, for the models below. |
 

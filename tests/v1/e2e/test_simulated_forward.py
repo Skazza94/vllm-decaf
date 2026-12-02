@@ -13,7 +13,7 @@ from tests.v1.worker.simulated.test_aisimulate_timing import (
     requires_mtp_dcp,
 )
 from vllm.platforms import current_platform
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.metrics.reader import Counter
 
@@ -536,6 +536,39 @@ def test_simulate_offline_virtual_clock() -> None:
         assert after.tpot == pytest.approx(before.tpot)
 
 
+@pytest.mark.parametrize(
+    ("params", "needs"),
+    [
+        ({"logprobs": 1}, "logprobs"),
+        ({"prompt_logprobs": 1}, "prompt logprobs"),
+        (
+            {"structured_outputs": StructuredOutputsParams(choice=["a", "b"])},
+            "structured outputs",
+        ),
+    ],
+)
+def test_simulate_offline_refuses_what_needs_logits(params, needs) -> None:
+    """A simulated forward computes no logits: a request whose answer depends
+    on them is refused when it arrives, not after it is scheduled."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.v1.worker.simulated.offline import TimedRequest, simulate
+
+    args = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=1024,
+        kv_cache_memory_bytes=1024**3,
+        simulation_config={
+            "simulate_forward": True,
+            "clock": "virtual",
+            "timing": "linear",
+            "timing_args": {"fixed_us": 1000},
+        },
+    )
+    request = TimedRequest(list(range(16)), SamplingParams(max_tokens=4, **params))
+    with pytest.raises(ValueError, match=f"does not support {needs}"):
+        simulate(args, [request])
+
+
 def test_simulate_offline_host_time_holds_engine_thread() -> None:
     """A step whose host time exceeds its device time paces the run by the
     host time: the next step cannot start before the engine thread is free."""
@@ -607,16 +640,23 @@ class AcceptAllDrafts:
         )
 
 
+class SuppliesAcceptances(AcceptAllDrafts):
+    """One that says it gives every step's acceptances: no rates needed."""
+
+    supplies_acceptances = True
+
+
 @pytest.mark.parametrize(
     ("rates", "timing", "chunks"),
     [
         ([1.0], "linear", 5),
         ([0.0], "linear", 16),
         ([0.0], f"{__name__}.AcceptAllDrafts", 5),
+        (None, f"{__name__}.SuppliesAcceptances", 5),
     ],
 )
 def test_simulate_offline_speculative_decoding(
-    rates: list[float], timing: str, chunks: int
+    rates: list[float] | None, timing: str, chunks: int
 ) -> None:
     """Accepted drafts follow `spec_acceptance_rates` unless the timing
     provider sets them: with every draft accepted a step yields 1 + 3 tokens,

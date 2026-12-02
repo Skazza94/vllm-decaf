@@ -139,10 +139,14 @@ class _CombTask:
 
 def _prompt_token_ids(prompt: object, tokenizer, backend: str) -> list[int]:
     if backend in _CHAT_BACKENDS:
-        return tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}],
-            add_generation_prompt=True,
-            tokenize=True,
+        # the token IDs alone: Transformers 5 returns a BatchEncoding otherwise
+        return list(
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=False,
+            )
         )
     if backend not in _COMPLETION_BACKENDS:
         raise ValueError(f"Simulated sweeps do not support the {backend} backend.")

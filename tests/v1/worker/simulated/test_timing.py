@@ -3,6 +3,7 @@
 """Unit tests for the simulated-execution timing providers (no engine)."""
 
 import json
+from typing import Any
 
 import pytest
 
@@ -305,6 +306,50 @@ def test_acceptance_rates_from_log(tmp_path):
     # Position 1: 4 of 5 accepted. Position 2: 2 of the 3 that reached it.
     # Position 3: 1 of the 2 that reached it.
     assert acceptance_rates_from_log(str(log)) == pytest.approx([4 / 5, 2 / 3, 1 / 2])
+
+
+def test_a_simulated_runs_step_log_loads_as_a_timing_table(tmp_path):
+    """A simulated run with speculative decoding writes each rank's draft
+    counts between its steps: they are not steps, and the log still feeds the
+    table and replay providers."""
+    log = tmp_path / "steps.jsonl"
+    writer = StepLogWriter(str(log))
+    step = sim_step(0, sim_req("a", 1, 100, 50))
+    writer.write(step, StepCost(device_s=0.01), 0, 0, [])
+    writer.write_spec_acceptance(0, {"a": (3, 2)}, 0.0)
+    writer.close()
+    config: Any = StubConfig()
+    for provider in (TableTimingProvider, ReplayTimingProvider):
+        cost = provider(config, path=str(log)).estimate(step)
+        assert cost.device_s == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize(
+    ("last_stage", "tp_rank", "pcp_rank", "expected"),
+    [
+        (True, 0, 0, True),
+        (True, 0, 1, False),
+        (True, 1, 0, False),
+        (False, 0, 0, False),
+    ],
+)
+def test_one_rank_returns_the_step_output(
+    monkeypatch, last_stage, tp_rank, pcp_rank, expected
+):
+    """Each prefill-context rank has a tensor-parallel group of its own, with a
+    rank 0: only the first one's describes and paces the step."""
+    from types import SimpleNamespace
+
+    from vllm.distributed import parallel_state
+    from vllm.v1.worker.simulated.timing import is_output_rank
+
+    for name, group in (
+        ("get_pp_group", SimpleNamespace(is_last_rank=last_stage)),
+        ("get_tp_group", SimpleNamespace(rank_in_group=tp_rank)),
+        ("get_pcp_group", SimpleNamespace(rank_in_group=pcp_rank)),
+    ):
+        monkeypatch.setattr(parallel_state, name, lambda group=group: group)
+    assert is_output_rank() is expected
 
 
 def test_pipeline_stages_overlap_consecutive_steps():

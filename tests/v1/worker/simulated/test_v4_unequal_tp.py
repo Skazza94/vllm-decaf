@@ -58,6 +58,7 @@ def endpoint(
     hash_check=True,
     bidirectional=False,
     quant_modes=None,
+    dp=1,
 ):
     """A real engine configuration over V4-Flash's published config."""
     from vllm import EngineArgs
@@ -78,6 +79,8 @@ def endpoint(
         "tensor_parallel_size": tp,
         "pipeline_parallel_size": pp,
         "decode_context_parallel_size": dcp,
+        "data_parallel_size": dp,
+        "enable_expert_parallel": dp > 1,
         "kv_cache_dtype": cache_dtype,
         "simulation_config": {
             "simulate_forward": True,
@@ -289,6 +292,9 @@ def test_a_combined_mismatch_names_the_first_field():
             {"bidirectional": True}, "no bidirectional transfer", id="bidirectional"
         ),
         pytest.param({"dtype": "float16"}, "BF16", id="fp16"),
+        # tensor parallelism alone: an MoE data-parallel rank pairs at equal
+        # TP only, as for every other family
+        pytest.param({"dp": 2}, "no data parallelism (2)", id="moe-dp"),
     ],
 )
 def test_an_endpoint_outside_the_scope_is_named(options, problem):
