@@ -62,6 +62,10 @@ class Clocks:
     def __init__(self, group, alias):
         self.group = group
         self.alias = alias
+        # differences taken across calibrated clocks whose drift is unknown (a
+        # start-only calibration) or outside the calibrated interval: their
+        # uncertainty is the exchange's RTT alone
+        self.unqualified = 0
 
     def _project(self, at):
         if self.group is None:
@@ -78,11 +82,25 @@ class Clocks:
         pa, pb = self._project(a), self._project(b)
         if pa is None or pb is None:
             return None
+        drift_known = pa.drift_known and pb.drift_known
+        if not drift_known or pa.extrapolated or pb.extrapolated:
+            self.unqualified += 1
         return (
             round(pb.time_ns - pa.time_ns),
             pa.uncertainty_ns + pb.uncertainty_ns,
             "calibrated",
         )
+
+    def qualification(self, a, b):
+        """Whether a calibrated difference's drift is known and inside the
+        calibrated interval: ``(drift_known, extrapolated)``, or None inside one
+        clock domain or without a projection."""
+        if a is None or b is None or _domain(a.source.meta) == _domain(b.source.meta):
+            return None
+        pa, pb = self._project(a), self._project(b)
+        if pa is None or pb is None:
+            return None
+        return (pa.drift_known and pb.drift_known, pa.extrapolated or pb.extrapolated)
 
 
 def _identity(source):
@@ -170,6 +188,8 @@ class Timelines:
                     reasons.append("no end record (capture completeness unknown)")
                 elif not detail["end_complete"]:
                     reasons.append("the end record reports an incomplete capture")
+                if detail.get("truncated"):
+                    reasons.append("the capture ends in a cut row")
                 if detail["missing_sequences"]:
                     reasons.append("missing sequences")
                 if any(detail["dropped"].values()):
@@ -453,6 +473,17 @@ class Timelines:
         for (name, reason), count in sorted(counts.items()):
             self.not_available.append(
                 {"scope": f"timelines: {name} ({count} request(s))", "reason": reason}
+            )
+        if self.clocks.unqualified:
+            self.not_available.append(
+                {
+                    "scope": "timelines: drift of cross-clock differences "
+                    f"({self.clocks.unqualified} difference(s))",
+                    "reason": "taken with a start-only calibration (drift unknown) "
+                    "or outside the calibrated interval: their uncertainty is the "
+                    "calibration exchange's RTT alone, so orderings and occurrence "
+                    "assignments across clocks are provisional",
+                }
             )
         return {"timelines": self.out, "kv_writes": list(self.writes.values())}
 
@@ -807,6 +838,10 @@ class Timelines:
         for view in views:
             for source in view["_sources"]:
                 add(source, "worker")
+        # the request's failures are read from every worker linked to this
+        # scheduler generation: one that lost rows may have lost this request's
+        for source in self._scoped_workers(scheduler):
+            add(source, "worker")
         entry["quality"] = quality
         if quality:
             entry["state"] = "observed_only"
@@ -1684,8 +1719,13 @@ class Timelines:
             "consumer_queued_minus_producer_handoff_ns": None,
             "ordering": None,
             "producer_pending_ns": None,
+            "prepared_to_producer_handoff_ns": None,
             "uncertainty_ns": None,
             "method": None,
+            # of a calibrated difference: whether the drift is known (an end
+            # calibration) and the times lie inside the calibrated interval
+            "drift_known": None,
+            "extrapolated": None,
             "quality": [],
         }
         reasons = self._quality(producer)
@@ -1710,6 +1750,11 @@ class Timelines:
         result["consumer_queued_minus_producer_handoff_ns"] = delta
         result["uncertainty_ns"] = unc
         result["method"] = method
+        qualified = self.clocks.qualification(
+            handoff, _At(scheduler, queued["time_ns"])
+        )
+        if qualified is not None:
+            result["drift_known"], result["extrapolated"] = qualified
         result["ordering"] = (
             "indeterminate"
             if abs(delta) <= unc
@@ -1721,7 +1766,11 @@ class Timelines:
             lp = self.clocks.delta(_At(scheduler, prepared["time_ns"]), handoff)
             wait = received["time_ns"] - prepared["time_ns"]
             if lp is not None:
+                # the part of the consumer's wait the producer was still
+                # prefilling in, by definition inside [0, wait]: the raw
+                # difference is kept beside it
                 result["producer_pending_ns"] = min(max(lp[0], 0), wait)
+                result["prepared_to_producer_handoff_ns"] = lp[0]
         return result
 
 

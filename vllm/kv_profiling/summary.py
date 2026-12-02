@@ -19,8 +19,8 @@ import math
 from pathlib import Path
 
 from . import timeline
-from .clock import ClockGroup, ClockMapping
-from .perfetto import _clock_aliases, _load
+from .clock import clock_group
+from .perfetto import _clock_aliases, _domain, _load, truncated
 from .schema import Failure, Subject
 from .transport import combined, ucx_lane_class
 
@@ -138,15 +138,17 @@ def _transport_key(entries):
 
 
 def load_collector(path: Path):
-    """One L2 collector capture: its metadata and its transport_metrics rows."""
+    """One L2 collector capture: its metadata, its transport_metrics rows and
+    how many lines did not parse (skipped, reported as a problem)."""
     rows = []
+    damaged = 0
     with open(path, errors="replace") as file:
         for line in file:
             if line.rstrip("\r\n"):
                 try:
                     rows.append(json.loads(line))
                 except ValueError:
-                    continue
+                    damaged += 1
     meta = rows[0] if rows and rows[0].get("type") == "metadata" else None
     if meta is None:
         raise ValueError(f"{path}: no metadata")
@@ -157,6 +159,7 @@ def load_collector(path: Path):
             row for row in rows
             if row.get("type") == "event" and row.get("kind") == "transport_metrics"
         ],
+        "damaged_lines": damaged,
     }
 
 
@@ -1202,6 +1205,14 @@ def _resolve_transports(sources, collectors, problems):
     evidence = {}
     attributions = []
     for collector in collectors:
+        if collector["damaged_lines"]:
+            problems.append({
+                "source": None,
+                "process_id": collector["meta"].get("process_id"),
+                "kind": "collector_damaged_rows",
+                "detail": f"{collector['damaged_lines']} line(s) of the collector "
+                f"capture {collector['path']} did not parse and were skipped",
+            })  # fmt: skip
         by_target = {}
         for row in collector["rows"]:
             target = row.get("target") or {}
@@ -1286,6 +1297,7 @@ def _resolve_transports(sources, collectors, problems):
 def load_capture(path: Path):
     """Load one JSONL file with the exporter's rules, plus loss accounting."""
     meta, events, decoder, rows, missing = _load(path)
+    cut = truncated(path)
     ends = [row for row in rows if row.get("type") == "end"]
     stats = ends[-1].get("stats", {}) if ends else {}
     drops = {
@@ -1302,6 +1314,8 @@ def load_capture(path: Path):
     loss_detail = {
         "end_present": bool(ends),
         "end_complete": bool(ends and ends[-1].get("complete", False)),
+        # the file ends in a cut row, which was dropped
+        "truncated": cut,
         "missing_sequences": missing,
         "dropped": drops,
         "unresolved_identities": unresolved,
@@ -1309,6 +1323,7 @@ def load_capture(path: Path):
     loss = (
         not loss_detail["end_present"]
         or not loss_detail["end_complete"]
+        or cut
         or missing
         or any(drops.values())
         or unresolved > 0
@@ -1633,12 +1648,21 @@ class _Source:
         for key in _DURATION_KEYS:
             entry[key] = None
         entry["throughput_bytes_per_s"] = None
-        if prepared is not None and post_return is not None:
-            entry["prepared_to_posted_ns"] = (
-                post_return["time_ns"] - prepared["time_ns"]
-            )
-        if state == "completed" and post_return is not None:
-            span = complete["time_ns"] - post_return["time_ns"]
+        # The interval the bytes move in. A NIXL READ is asynchronous: accepted
+        # at its post's return, done at the completion the worker observed.
+        # A Mooncake WRITE is one synchronous call: it moves between the
+        # call's entry and its return (the completion is recorded right
+        # after the return, so return-to-completion is bookkeeping).
+        if self.mooncake:
+            posted, done = post_begin, post_return
+            entry["transfer_interval"] = "post_begin_to_post_return"
+        else:
+            posted, done = post_return, complete
+            entry["transfer_interval"] = "post_return_to_complete_observed"
+        if prepared is not None and posted is not None:
+            entry["prepared_to_posted_ns"] = posted["time_ns"] - prepared["time_ns"]
+        if state == "completed" and posted is not None and done is not None:
+            span = done["time_ns"] - posted["time_ns"]
             entry["posted_to_completed_ns"] = span
             if entry["bytes"] is not None and span > 0:
                 entry["throughput_bytes_per_s"] = (
@@ -1830,12 +1854,16 @@ class _Source:
             )
 
     def _batch_write(self, batch):
-        """How a write batch ended: written, no_data, failed or incomplete."""
+        """How a write batch ended: written, no_data, failed, interrupted (the
+        profiler closed while it was live) or incomplete."""
         if batch is None:
             return None
         if batch["state"] == "completed":
             return "no_data" if batch["complete_status"] == 2 else "written"
-        return "failed" if batch["state"] == "failed" else "incomplete"
+        if batch["state"] != "failed":
+            return "incomplete"
+        # the observation stopped while the write was live: its result is unknown
+        return "interrupted" if batch["failure_code"] == "INTERRUPTED" else "failed"
 
     def _membership(self, rows):
         """A request's write-batch memberships (Mooncake).
@@ -2765,6 +2793,8 @@ def _aggregates(sources, transfers):
                 "count": 0,
                 "completed": 0,
                 "failed": 0,
+                "interrupted": 0,
+                "unused": 0,
                 "incomplete": 0,
                 "bytes_sum": 0,
                 "bytes_samples": 0,
@@ -2777,7 +2807,15 @@ def _aggregates(sources, transfers):
         if source.index not in bucket["sources"]:
             bucket["sources"].append(source.index)
         bucket["count"] += 1
-        bucket[item["state"]] += 1
+        # `failed` is what the transport reported: an observation the profiler
+        # stopped while live, and a leg released without a post, are neither.
+        outcome = item["state"]
+        if outcome == "failed":
+            outcome = {
+                "INTERRUPTED": "interrupted",
+                "TRANSFER_NOT_POSTED": "unused",
+            }.get(item["failure_code"], "failed")
+        bucket[outcome] += 1
         if item["bytes"] is not None:
             bucket["bytes_sum"] += item["bytes"]
             bucket["bytes_samples"] += 1
@@ -2796,7 +2834,7 @@ def _aggregates(sources, transfers):
             key_: bucket[key_]
             for key_ in (
                 "key", "sources", "count", "completed", "failed",
-                "incomplete",
+                "interrupted", "unused", "incomplete",
             )
         }
         entry["bytes"] = {
@@ -3014,13 +3052,10 @@ def summarize(
             )
     group = None
     if calibration:
-        raw = [json.loads(Path(path).read_text()) for path in calibration]
-        mappings = [ClockMapping.from_json(item) for item in raw]
-        reference = reference_clock or (
-            mappings[0].start.local_generation if mappings else None
-        )
-        group = ClockGroup(
-            reference, {m.start.remote_generation: m for m in mappings}
+        group = clock_group(
+            [json.loads(Path(path).read_text()) for path in calibration],
+            {c["meta"]["clock_id"]: _domain(c["meta"]) for c in captures},
+            reference_clock,
         )
         if group.run_id is not None and group.run_id != next(iter(run_ids)):
             # The exporter refuses a foreign calibration for the same reason.

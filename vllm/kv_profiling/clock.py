@@ -187,6 +187,72 @@ class ClockGroup:
         return mapping.project(timestamp) if mapping is not None else None
 
 
+def clock_group(payloads, domains, reference=None) -> ClockGroup | None:
+    """The clock group of a run's calibration documents (``ClockMapping``
+    JSON), or None without any.
+
+    One scheduler's calibrations share its clock as the local one. With data
+    parallelism each scheduler of an instance calibrates its own clock against
+    every peer; schedulers of one clock domain read one monotonic clock, so any
+    of them maps a peer onto the reference. Per peer the best mapping is used
+    (an end anchor first, then the reference's own, then the lowest clock ID),
+    relabelled to the reference. ``domains`` maps a captured clock ID to its
+    domain; local clocks of several domains, or without a capture, are refused,
+    as is a ``reference`` outside the calibrations' domain."""
+    payloads = list(payloads)
+    if not payloads:
+        return None
+    mappings = [ClockMapping.from_json(payload) for payload in payloads]
+    local = {m.start.local_generation for m in mappings}
+    if reference is None:
+        reference = mappings[0].start.local_generation
+    if local == {reference}:
+        return ClockGroup(reference, {m.start.remote_generation: m for m in mappings})
+    unknown = sorted(clock for clock in local | {reference} if clock not in domains)
+    if unknown:
+        raise ValueError(
+            f"calibrations of several local clocks need each one's capture among "
+            f"the inputs; none for {unknown}"
+        )
+    if len({domains[clock] for clock in local | {reference}}) != 1:
+        raise ValueError(
+            "the calibrations' local clocks (and the reference clock) are not one "
+            f"clock domain: {sorted(local | {reference})}"
+        )
+    by_peer: dict[str, list] = {}
+    for payload, mapping in zip(payloads, mappings):
+        by_peer.setdefault(mapping.start.remote_generation, []).append(
+            (payload, mapping)
+        )
+    chosen = {}
+    for peer, items in by_peer.items():
+        if peer in local or peer == reference:
+            continue  # a clock of the reference's own domain needs no mapping
+        payload, mapping = min(
+            items,
+            key=lambda item: (
+                item[1].end is None,
+                item[1].start.local_generation != reference,
+                item[1].start.local_generation,
+            ),
+        )
+        if mapping.start.local_generation != reference:
+            mapping = ClockMapping.from_json(
+                {
+                    **payload,
+                    **{
+                        anchor: [
+                            {**sample, "local_generation": reference}
+                            for sample in payload.get(anchor) or []
+                        ]
+                        for anchor in ("start", "end")
+                    },
+                }
+            )
+        chosen[peer] = mapping
+    return ClockGroup(reference, chosen)
+
+
 def _read(sock: socket.socket, length: int, deadline: float) -> bytes:
     data = bytearray()
     while len(data) < length:

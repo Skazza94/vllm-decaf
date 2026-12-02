@@ -38,6 +38,12 @@ order:
 Directories are searched for `events.jsonl`. Each file is classified by its
 first record; only an empty line is skipped, as the readers skip it.
 
+A capture cut in its last row (the writer killed mid-row, a full disk, a copy
+taken while live) is still read: the cut line is dropped and the capture is
+reported as lost (`loss_detail.truncated`). A line that does not parse anywhere
+else is an error. Lines of a collector capture that do not parse are skipped
+and counted in a `collector_damaged_rows` problem.
+
 | First record | Handling |
 |---|---|
 | An L3 endpoint observer's capture | Skipped and listed under `skipped_inputs` |
@@ -55,6 +61,30 @@ copies are rejected.
   integer microseconds.
 - Per request: handoffs, releases and failures.
 - Per backend and per transport: percentiles.
+
+#### The interval a transfer is timed over
+
+Each transfer names its interval in `transfer_interval`:
+
+| Connector | Posted | Completed | `transfer_interval` |
+|---|---|---|---|
+| NIXL (an asynchronous READ) | the post's return | the completion the worker observed | `post_return_to_complete_observed` |
+| Mooncake (one synchronous WRITE call) | the call's entry | the call's return | `post_begin_to_post_return` |
+
+Throughput is the transfer's bytes over that interval. For NIXL the
+completion is the first poll that saw DONE, so the interval is an observation
+and NIXL's own microseconds are the tighter figure.
+
+#### Transfer outcomes in the aggregates
+
+Each key counts its transfers as `completed`, `failed`, `interrupted`,
+`unused` or `incomplete`:
+
+- `failed` is a failure the transport or the connector reported;
+- `interrupted` is a Mooncake write the profiler stopped observing while it
+  was live (its result is unknown);
+- `unused` is a NIXL READ leg released without a post, because an earlier leg
+  failed.
 
 ### How transfers are keyed
 
@@ -296,9 +326,18 @@ when the prefill ran in chunks. Each step carries its own
   engine and transfer ID;
 - the signed `consumer_queued_minus_producer_handoff_ns` (a concurrently
   launched consumer can queue before the producer's handoff);
-- `ordering` and `producer_pending_ns`, with the calibration's uncertainty.
+- `ordering` and `producer_pending_ns`, with the calibration's uncertainty;
+- `prepared_to_producer_handoff_ns`, the signed difference
+  `producer_pending_ns` is cut from (it is kept inside the consumer's wait);
+- `drift_known` and `extrapolated`, for a calibrated difference.
 
 Without a calibration or a shared clock domain they are unavailable.
+
+The uncertainty is the calibration exchange's RTT. With a start-only
+calibration (no end anchor) the drift is unknown (`drift_known: false`), and a
+time away from the anchors is `extrapolated`: `ordering` and the assignment of
+rows to occurrences across clocks are then provisional. The summary's
+`not_available` counts such differences.
 
 ### Which occurrence a row belongs to
 

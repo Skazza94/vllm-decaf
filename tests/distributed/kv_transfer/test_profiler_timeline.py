@@ -1148,6 +1148,7 @@ def test_a_concurrent_launch_shows_the_consumer_queued_before_the_producer_hando
         cross["ordering"] == "consumer_before_handoff" and cross["uncertainty_ns"] == 0
     )
     assert cross["method"] == "same_clock_domain"
+    assert cross["drift_known"] is None and cross["extrapolated"] is None
     assert cross["producer_pending_ns"] == 5000 - 1100
 
 
@@ -1191,6 +1192,13 @@ def test_across_clock_domains_the_ordering_carries_the_calibration_uncertainty(
     assert cross["method"] == "calibrated" and cross["uncertainty_ns"] == 1000
     assert cross["consumer_queued_minus_producer_handoff_ns"] == 300
     assert cross["ordering"] == "indeterminate"
+    # a start-only calibration: the drift is unknown and every time lies away
+    # from the anchor, which the verdict and the summary both say
+    assert (cross["drift_known"], cross["extrapolated"]) == (False, True)
+    assert any(
+        item["scope"].startswith("timelines: drift of cross-clock differences")
+        for item in summary["not_available"]
+    )
 
 
 # ---------------------------------------------------------------------- Perfetto
@@ -1931,6 +1939,32 @@ def test_an_unhealthy_worker_of_an_earlier_scheduler_generation_does_not_touch_t
     assert current["quality"] == [] and current["steps"][0]["complete"] is True
     assert current["steps"][0]["host_span_ns"] == 30
     assert old["state"] == "observed_only" and old["steps"][0]["complete"] is False
+
+
+def test_a_linked_worker_that_lost_this_requests_rows_still_qualifies_it(rig, clock):
+    """A worker of this scheduler generation that is unhealthy may have lost
+    this request's rows (its step, a failure): the timeline lists it under
+    quality even when it shows no row for the request."""
+    sd = rig.scheduler("kv_consumer", tp=2, engine="engine-d")
+    workers = [rig.worker("kv_consumer", tp_rank=r, engine="engine-d") for r in (0, 1)]
+    for index, recording in enumerate((workers, workers[:1])):
+        sd.request_queued(req(f"q{index}", 4))
+        meta = SimpleNamespace()
+        sd.schedule_step(out([new(f"q{index}", 0, 4)], {f"q{index}": 4}), meta)
+        for w in recording:  # rank 1 records nothing for the second request
+            clock.value = 100 * (index + 1)
+            w.step_begin(meta)
+            clock.value += 30
+            w.step_end()
+        sd.request_done(request(f"q{index}"))
+    rig.close()
+    path = workers[1].output_dir / "profiler.json"
+    doc = json.loads(path.read_text())
+    doc["hook_errors"] = 1
+    path.write_text(json.dumps(doc))
+    entry = timeline(summarize([rig.tmp_path]), "q1")
+    assert entry["state"] == "observed_only"
+    assert [q["role"] for q in entry["quality"]] == ["worker"]
 
 
 def reused_mooncake(rig, *, occurrences=2):

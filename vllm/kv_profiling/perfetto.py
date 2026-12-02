@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from .clock import ClockGroup, ClockMapping
+from .clock import ClockGroup, clock_group
 from .schema import (
     COLLECTOR_KIND_NAMES,
     PHASE_VALUE_NAMES,
@@ -21,8 +21,33 @@ from .schema import (
 _COLLECTOR_KINDS = frozenset(COLLECTOR_KIND_NAMES.values())
 
 
+def _rows(path: Path) -> tuple[list, bool]:
+    """A capture's rows, and whether its last line was cut: a line without its
+    newline that does not parse (the writer died mid-row, the disk filled, the
+    file was copied while live) is dropped, never fatal. Any other line that
+    does not parse is an error."""
+    text = path.read_text()
+    lines = text.splitlines()
+    rows = []
+    for index, line in enumerate(lines):
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            if index == len(lines) - 1 and not text.endswith("\n"):
+                return rows, True
+            raise
+    return rows, False
+
+
+def truncated(path: Path) -> bool:
+    """Whether the capture ends in a cut row (see ``_rows``)."""
+    return _rows(path)[1]
+
+
 def _load(path: Path):
-    rows = [json.loads(line) for line in path.read_text().splitlines() if line]
+    rows, _ = _rows(path)
     if not rows or rows[0].get("type") != "metadata":
         raise ValueError("trace metadata missing")
     meta, decoder = rows[0], DictionaryDecoder()
@@ -625,7 +650,25 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
     captures = {}
     run_id = None
     calibrations = {}
-    loaded = [(*_load(Path(path)), _load_summary(path)) for path in paths]
+    # One contribution per recorded process generation: identical copies (a
+    # repeated path, a file and its copy) fold, conflicting ones are refused,
+    # as the summary does.
+    loaded = []
+    seen: dict[tuple, tuple] = {}
+    for path in paths:
+        item = (*_load(Path(path)), _load_summary(path))
+        identity = (item[0].get("run_id"), item[0].get("process_id"))
+        content = json.dumps(item[3], sort_keys=True)
+        if identity in seen:
+            if seen[identity][0] != content:
+                raise ValueError(
+                    "conflicting duplicate captures for process "
+                    f"{identity[1]} of run {identity[0]}: {path} vs "
+                    f"{seen[identity][1]}"
+                )
+            continue
+        seen[identity] = (content, path)
+        loaded.append(item)
     alias = _clock_aliases([item[0] for item in loaded], group)
     for meta, rows, decoder, raw, missing, summary in loaded:
         if run_id is not None and run_id != meta["run_id"]:
@@ -1047,7 +1090,14 @@ def export_traces(paths, output_dir: str, group: ClockGroup | None = None,
             "displayTimeUnit": "ms",
             "metadata": {
                 "clock_group": bucket,
-                "origin_ns": str(origin) if origin is not None else None,
+                # whole nanoseconds (a projected clock's origin can be a
+                # fraction: its exact value is kept beside it)
+                "origin_ns": str(math.floor(origin)) if origin is not None else None,
+                **(
+                    {"origin_ns_exact": str(origin)}
+                    if origin is not None and origin != math.floor(origin)
+                    else {}
+                ),
                 "captures": captures[bucket],
                 "calibrations": calibrations if bucket[0] == "wall" else {},
                 "cross_process_flows": (
@@ -1165,18 +1215,20 @@ def main():
         "documents (collector captures among the traces are evidence)",
     )
     args = parser.parse_args()
-    mappings = [
-        ClockMapping.from_json(json.loads(Path(p).read_text()))
-        for p in args.calibration
-    ]
-    reference = args.reference_clock or (
-        mappings[0].start.local_generation if mappings else None
+    domains = {}
+    if args.calibration:
+        for path in args.traces:
+            # a capture's clock and its domain, from its metadata row
+            with open(path) as stream:
+                meta = json.loads(stream.readline())
+            if isinstance(meta, dict) and meta.get("clock_id"):
+                domains[meta["clock_id"]] = _domain(meta)
+    group = clock_group(
+        [json.loads(Path(p).read_text()) for p in args.calibration],
+        domains,
+        args.reference_clock,
     )
-    group = (
-        ClockGroup(reference, {m.start.remote_generation: m for m in mappings})
-        if reference
-        else None
-    )
+    reference = group.reference if group is not None else None
     evidence, status = None, {"requested": False}
     if args.ucx_protocols or args.libfabric_providers or args.transport_evidence:
         from .summary import _is_collector, summarize
@@ -1201,6 +1253,4 @@ def main():
 
 
 if __name__ == "__main__":
-    from .clock import ClockMapping
-
     main()

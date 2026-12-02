@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -1793,6 +1794,104 @@ def test_a_member_off_by_one_or_a_missing_zero_byte_member_is_detected(recorders
     assert twice["write_batches"][0]["partition"]["status"] == "member_mismatch"
 
 
+def test_a_mooncake_write_is_timed_from_its_call_entry_to_its_return(recorders):
+    """Mooncake's write is one synchronous call: its bytes move between the
+    call's entry and its return, and the completion is recorded right after
+    the return. The transfer's interval and throughput use the call, never
+    the bookkeeping gap after it."""
+    recorder = recorders(context=MOONCAKE)
+    assert recorder.wait_ready()
+    record = recorder.record
+    record(*fields(EventKind.TRANSFER_BIND, handle=1, peer="consumer:1", aux0=1,
+                   subject=0))  # fmt: skip
+    record(*fields(EventKind.PREPARED, handle=1))
+    record(*fields(EventKind.POST_BEGIN, handle=1, size=4096, selected=1))
+    time.sleep(0.02)  # the write
+    record(*fields(EventKind.POST_RETURN, handle=1))
+    record(*fields(EventKind.COMPLETE_OBSERVED, handle=1, size=4096, selected=1,
+                   status=0, subject=1))  # fmt: skip
+    member(record, 1, "d-a", True, (4096, 1))
+    record(*fields(EventKind.TRANSFER_RETIRE, handle=1))
+    assert recorder.close().complete
+    adapter_summary(recorder)
+    summary = summarize([recorder.output_dir])
+    (transfer,) = summary["transfers"]
+    assert transfer["transfer_interval"] == "post_begin_to_post_return"
+    call = transfer["posted_time_ns"] - transfer["post_begin_time_ns"]
+    assert call >= 20_000_000
+    assert transfer["posted_to_completed_ns"] == call
+    assert transfer["throughput_bytes_per_s"] == 4096 * 1_000_000_000 / call
+    assert transfer["prepared_to_posted_ns"] == (
+        transfer["post_begin_time_ns"] - transfer["prepared_time_ns"]
+    )
+    (bucket,) = summary["aggregates"]["transfers"].values()
+    assert bucket["posted_to_completed_ns"]["p50"] == call
+
+
+def test_an_interrupted_write_and_an_unused_leg_are_not_transport_failures(
+    recorders,
+):
+    """A write the profiler stopped observing while it was live has no known
+    result, and a READ leg released without a post never reached the
+    transport: neither counts among the failures the transport reported."""
+    def build(record):
+        record(*fields(EventKind.TRANSFER_BIND, handle=1, peer="consumer:1",
+                       aux0=1, subject=0))  # fmt: skip
+        record(*fields(EventKind.PREPARED, handle=1))
+        record(*fields(EventKind.POST_BEGIN, handle=1, size=512, selected=2))
+        record(*fields(EventKind.FAILED, handle=1,
+                       status=int(Failure.INTERRUPTED), subject=1))  # fmt: skip
+        write_batch(record, 2, {"d-f": (512, 2)}, ok=False)
+
+    summary = mooncake_summary(recorders, build)
+    interrupted, failed = summary["write_batches"]
+    assert (interrupted["write"], failed["write"]) == ("interrupted", "failed")
+    (bucket,) = summary["aggregates"]["transfers"].values()
+    assert (bucket["count"], bucket["failed"], bucket["interrupted"]) == (2, 1, 1)
+
+    reader = recorders()
+    assert reader.wait_ready()
+    reader.record(*fields(EventKind.REQUEST_BIND, request="req-c"))
+    reader.record(*fields(EventKind.TRANSFER_BIND, "req-c", handle=7, peer="p",
+                          selected=4, aux0=1, subject=0))  # fmt: skip
+    unused = int(Failure.TRANSFER_NOT_POSTED)
+    reader.record(*fields(EventKind.FAILED, handle=7, status=unused, subject=1))
+    reader.record(*fields(EventKind.TRANSFER_RETIRE, handle=7))
+    assert reader.close().complete
+    (bucket,) = summarize([reader.output_dir])["aggregates"]["transfers"].values()
+    assert (bucket["count"], bucket["failed"], bucket["unused"]) == (1, 0, 1)
+
+
+def test_a_capture_cut_in_its_last_row_is_summarized_as_lost_not_refused(
+    recorders, tmp_path
+):
+    """A writer killed mid-row, a full disk or a copy taken while live leaves
+    a last line without its newline: it is dropped and reported as loss, the
+    rows before it are summarized. A damaged line elsewhere is still an
+    error."""
+    from vllm.kv_profiling import perfetto
+
+    recorder = recorders()
+    assert recorder.wait_ready()
+    recorder.record(*fields(EventKind.REQUEST_BIND, request="req-c"))
+    recorder.close()
+    lines = (recorder.output_dir / "events.jsonl").read_text().splitlines()
+    kept = [line for line in lines if '"type":"end"' not in line]
+    cut = tmp_path / "cut" / "events.jsonl"
+    cut.parent.mkdir()
+    cut.write_text("\n".join(kept) + '\n{"schema":1,"type":"event","seq')
+    summary = summarize([cut])
+    (source,) = summary["sources"]
+    assert source["loss"] and source["loss_detail"]["truncated"]
+    assert kinds_of(summary) == ["capture_loss"]
+    perfetto.export_traces([str(cut)], str(tmp_path / "export"))
+    middle = tmp_path / "middle" / "events.jsonl"
+    middle.parent.mkdir()
+    middle.write_text("\n".join([kept[0], '{"schema":1,"ty', *kept[1:]]) + "\n")
+    with pytest.raises(ValueError):
+        summarize([middle])
+
+
 def test_unknown_shares_unposted_batches_and_failed_writes_are_not_exact_and_never_zero(
     recorders,
 ):
@@ -2064,6 +2163,21 @@ def tent_evidence(recorders, tmp_path, readings, *, namespace=None,
     summary = summarize([*outputs, *collectors])
     (resolved,) = summary["sources"][0]["transport"]
     return summary, resolved
+
+
+def test_damaged_collector_rows_are_reported_not_dropped_silently(
+    recorders, tmp_path
+):
+    """A collector capture with lines that do not parse is still read, and
+    says how many it skipped."""
+    summary, _ = tent_evidence(recorders, tmp_path, series("hp_tcp", [0, 4096]))
+    assert "collector_damaged_rows" not in kinds_of(summary)
+    collector = tmp_path / "collector0" / "events.jsonl"
+    collector.write_text(collector.read_text() + '{"schema":1,"type":"ev\n')
+    worker = Path(summary["sources"][0]["path"]).parent
+    (problem,) = [p for p in summarize([worker, collector])["problems"]
+                  if p["kind"] == "collector_damaged_rows"]  # fmt: skip
+    assert problem["detail"].startswith("1 line(s)")
 
 
 def test_a_tent_workers_byte_counters_are_observed_by_worker_and_interval(

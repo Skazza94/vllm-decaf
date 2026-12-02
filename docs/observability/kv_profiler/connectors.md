@@ -287,6 +287,9 @@ call). It lists the members and checks the partition:
 | `mismatch`, `member_mismatch`, `shares_unavailable`, `not_posted` | Say otherwise. |
 | `observed_only` | The sums match but cannot certify the partition: the capture has loss (a member row may be missing) or the adapter's own record (`profiler.json`) reports a problem, each named in `partition.reasons`. Such a batch is never `exact`. |
 
+Each batch's `write` says how it ended: `written`, `no_data`, `failed`,
+`interrupted` (the profiler closed while it was live) or `incomplete`.
+
 A request's entry lists its batch memberships (associations, never request
 occurrences) with posted, planned-unconfirmed and unknown shares kept apart.
 

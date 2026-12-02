@@ -647,6 +647,73 @@ def make_trace(path, ring, *, process, clock, timestamp, modeled=False, partial=
     )
 
 
+def test_calibrations_of_several_schedulers_of_one_clock_domain_form_one_group():
+    """With data parallelism every scheduler of an instance calibrates its own
+    clock; schedulers of one clock domain read one clock, so their mappings
+    form one group on a reference (the best mapping per peer, relabelled).
+    Local clocks of several domains, or without a capture, are refused."""
+    from vllm.kv_profiling.clock import clock_group
+
+    other = str(uuid4())
+
+    def document(local, end=False):
+        start = ClockSample(RUN, local, REMOTE, 1000, 1110, 1112, 1022)
+        last = ClockSample(RUN, local, REMOTE, 5000, 5110, 5112, 5022)
+        return ClockMapping.from_samples([start], [last] if end else None).to_json()
+
+    host = ("boot", "time:[1]", "CLOCK_MONOTONIC")
+    assert clock_group([], {}) is None
+    single = clock_group([document(LOCAL)], {})
+    assert (single.reference, set(single.mappings)) == (LOCAL, {REMOTE})
+    both = clock_group(
+        [document(LOCAL), document(other, end=True)], {LOCAL: host, other: host}
+    )
+    assert both.reference == LOCAL
+    # the complete mapping wins, relabelled to the reference
+    assert both.mappings[REMOTE].end is not None
+    assert both.mappings[REMOTE].start.local_generation == LOCAL
+    moved = clock_group([document(LOCAL)], {LOCAL: host, other: host}, other)
+    assert moved.reference == other
+    assert moved.mappings[REMOTE].start.local_generation == other
+    with pytest.raises(ValueError, match="need each one's capture"):
+        clock_group([document(LOCAL), document(other)], {LOCAL: host})
+    with pytest.raises(ValueError, match="not one clock domain"):
+        clock_group(
+            [document(LOCAL), document(other)],
+            {LOCAL: host, other: ("another-boot", *host[1:])},
+        )
+
+
+def test_the_export_folds_a_repeated_capture_and_writes_a_whole_origin(
+    rings, tmp_path
+):
+    """A capture given twice (a repeated path, a file and its copy) is one
+    contribution, a conflicting copy is refused; the document's origin is
+    whole nanoseconds, with its exact value beside it when a projected clock
+    makes it a fraction."""
+    a, _ = rings()
+    first = tmp_path / "a.jsonl"
+    make_trace(first, a, process="a", clock=REMOTE, timestamp=15_100)
+    copy = tmp_path / "copy.jsonl"
+    copy.write_text(first.read_text())
+    documents = export_traces([first, copy, first], str(tmp_path / "export"))
+    (document,) = [json.loads(path.read_text()) for path in documents.values()]
+    assert len([e for e in document["traceEvents"] if e["ph"] == "i"]) == 1
+    assert document["metadata"]["origin_ns"].isdigit()
+    assert "origin_ns_exact" not in document["metadata"]
+    edited = tmp_path / "edited.jsonl"
+    edited.write_text(first.read_text().replace("15100", "15101"))
+    with pytest.raises(ValueError, match="conflicting duplicate captures"):
+        export_traces([first, edited], str(tmp_path / "conflict"))
+    # an odd round trip gives a half-nanosecond offset
+    half = ClockSample(RUN, LOCAL, REMOTE, 1000, 1112, 1113, 1022)
+    group = ClockGroup(LOCAL, {REMOTE: ClockMapping(half)})
+    documents = export_traces([first], str(tmp_path / "projected"), group)
+    (document,) = [json.loads(path.read_text()) for path in documents.values()]
+    assert document["metadata"]["origin_ns"].isdigit()
+    assert "/" in document["metadata"]["origin_ns_exact"]
+
+
 def test_perfetto_common_epoch_preserves_cross_process_delay(rings, tmp_path):
     a, _ = rings()
     b, _ = rings()
