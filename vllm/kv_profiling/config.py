@@ -28,6 +28,18 @@ def _endpoint(value, name: str) -> tuple[str, int]:
     return host, int(port)
 
 
+# A user's ``context`` and, with what the adapters add to it (roles, ranks,
+# the derived transport), the whole context a recorder's metadata carries.
+USER_CONTEXT_BYTES = 1024
+CONTEXT_BYTES = 4096
+
+
+def json_bytes(value) -> bytes:
+    import json
+
+    return json.dumps(value).encode()
+
+
 def helper_command(module: str) -> tuple[list[str], dict[str, str]]:
     """The command prefix and environment that run ``module`` in a helper
     process with the ``vllm`` package this process imported. ``-m`` alone puts
@@ -55,7 +67,11 @@ class NetworkProfilerConfig:
     output_dir: str | None = None
     shared_dir: str = "/dev/shm"
     ring_records: int = 65536
-    id_slots: int = 16384
+    id_slots: int = 65536
+    """Distinct identities (request, engine and peer IDs) one recorder can
+    name over its whole run: they are never reclaimed, and an event naming a
+    new one after that is dropped (``drop_ids``). A scheduler or worker
+    recorder uses about 2 per request, a frontend one about 5."""
     id_bytes: int = 8 << 20
     handle_slots: int = 4096
     flush: str = "background"
@@ -137,8 +153,8 @@ class NetworkProfilerConfig:
             or not 0 < self.clock_end_budget_s <= 10
         ):
             raise ValueError("clock_end_budget_s must be finite in (0, 10]")
-        if len(json.dumps(self.context).encode()) > 2048:
-            raise ValueError("context exceeds 2 KiB")
+        if len(json.dumps(self.context).encode()) > CONTEXT_BYTES:
+            raise ValueError(f"context exceeds {CONTEXT_BYTES} bytes")
         if (
             type(self.clock_discovery_s) not in (int, float)
             or not math.isfinite(self.clock_discovery_s)
@@ -193,6 +209,12 @@ def profiler_config(extra: dict[str, Any] | None, context: dict[str, Any]):
     if not isinstance(values, dict):
         raise ValueError("network_profiler must be a dict")
     values = dict(values)
+    # The user's own context is bounded here, where every process of the
+    # instance validates it at startup; the adapters then add theirs.
+    if len(json_bytes(values.get("context", {}))) > USER_CONTEXT_BYTES:
+        raise ValueError(
+            f"network_profiler context exceeds {USER_CONTEXT_BYTES} bytes as JSON"
+        )
     config = NetworkProfilerConfig.from_extra_config({"network_profiler": values})
     if not config.enabled:
         return None

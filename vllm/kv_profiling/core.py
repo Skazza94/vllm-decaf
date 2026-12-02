@@ -29,6 +29,37 @@ def ring_bytes(config: NetworkProfilerConfig) -> int:
     return ((identities_end + 63) & ~63) + 2 * config.handle_slots * 32
 
 
+_warned_stale = False
+
+
+def _warn_stale_rings(shared_dir: str) -> None:
+    """Say once per process when earlier unsaved captures left rings in the
+    shared directory: they hold its space until recovered."""
+    global _warned_stale
+    if _warned_stale:
+        return
+    _warned_stale = True
+    try:
+        from .recover import stale
+
+        found = stale(shared_dir)
+    except Exception:  # never the recorder's problem
+        return
+    if found:
+        from vllm.logger import init_logger
+
+        size = sum(entry["bytes"] or 0 for entry in found)
+        init_logger(__name__).warning(
+            "%d ring(s) of earlier unsaved KV profiler captures hold %.1f MiB in "
+            "%s; recover and remove them with: python -m "
+            "vllm.kv_profiling.recover --shared-dir %s",
+            len(found),
+            size / (1 << 20),
+            shared_dir,
+            shared_dir,
+        )
+
+
 def _native_recorder():
     """The native recorder, or, when it is not installed, an error that says so
     and how to build it into the ``vllm`` package this process imports (an
@@ -132,6 +163,7 @@ class ProcessRecorder:
         self.native = None
         self.writer = None
         self._result = None
+        _warn_stale_rings(config.shared_dir)
         try:
             # Everything after the ring directory exists is inside the cleanup
             # scope: a metadata or snapshot failure leaves nothing behind.
@@ -254,14 +286,12 @@ class ProcessRecorder:
             try:
                 self.writer.wait(timeout)
             except subprocess.TimeoutExpired:
+                # past its deadline (the helper ignores SIGTERM): killed, with
+                # one bounded wait to reap it
                 timed_out = True
-                self.writer.terminate()
-                try:
+                self.writer.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
                     self.writer.wait(timeout)
-                except subprocess.TimeoutExpired:
-                    self.writer.kill()
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        self.writer.wait(timeout)
         state = self.native.stats()
         # A writer this process did not start (a replacement or recovery helper)
         # still holds the ring's reader lease: its terminal state is awaited

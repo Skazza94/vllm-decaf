@@ -10,6 +10,7 @@ import select
 import socket
 import struct
 import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass
 from fractions import Fraction
@@ -318,6 +319,10 @@ def _server(sock: socket.socket, run: str, generation: str, engine, ready, paren
                 pass
 
 
+# Consumers calibrate a producer at the same moment (a run's start, its end):
+# connections wait here while one is served.
+_BACKLOG = 128
+
 # A wildcard dual-stack bind failing with these means the host has no usable
 # IPv6; any other error (an occupied port) is the bind's own.
 _NO_IPV6 = (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT)
@@ -337,19 +342,24 @@ def listen(host: str | None, port: int) -> tuple[socket.socket, str, str | None]
         if socket.has_dualstack_ipv6():
             try:
                 sock = socket.create_server(
-                    ("::", port), family=socket.AF_INET6, backlog=8, dualstack_ipv6=True
+                    ("::", port),
+                    family=socket.AF_INET6,
+                    backlog=_BACKLOG,
+                    dualstack_ipv6=True,
                 )
                 return sock, "dual", None
             except OSError as error:
                 if error.errno not in _NO_IPV6:
                     raise
                 fallback = f"IPv6 unavailable: {os.strerror(error.errno)}"
-        sock = socket.create_server(("0.0.0.0", port), family=socket.AF_INET, backlog=8)
+        sock = socket.create_server(
+            ("0.0.0.0", port), family=socket.AF_INET, backlog=_BACKLOG
+        )
         return sock, "ipv4", fallback
     family, _, _, _, address = socket.getaddrinfo(
         host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
     )[0]
-    sock = socket.create_server(address, family=family, backlog=8)
+    sock = socket.create_server(address, family=family, backlog=_BACKLOG)
     return sock, "ipv6" if family == socket.AF_INET6 else "ipv4", None
 
 
@@ -377,12 +387,15 @@ class ClockServer:
         receive = send = None
         try:
             receive, send = os.pipe()
-            from .config import helper_command
-
-            command, environment = helper_command("vllm.kv_profiling.clock")
+            # This file, run as a script: it imports the standard library
+            # alone, so the helper is ready in well under its deadline (by
+            # module name it would import the whole vllm package first).
+            # ``-P`` keeps the script's directory off its import path.
             self.process = subprocess.Popen(
                 [
-                    *command,
+                    sys.executable,
+                    "-P",
+                    os.path.abspath(__file__),
                     str(self.socket.fileno()),
                     self.run_id,
                     self.generation,
@@ -390,7 +403,6 @@ class ClockServer:
                     str(send),
                     str(os.getpid()),
                 ],
-                env=environment,
                 pass_fds=(self.socket.fileno(), send),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -420,13 +432,10 @@ class ClockServer:
 
     def close(self, timeout=0.5):
         if self.process.poll() is None:
-            self.process.terminate()
-            try:
+            # it holds no state and ignores SIGTERM (see its entry point)
+            self.process.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 self.process.wait(timeout)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    self.process.wait(timeout)
         self.socket.close()
 
     def __enter__(self):
@@ -536,6 +545,13 @@ if __name__ == "__main__":
     parser.add_argument("ready_fd", type=int)
     parser.add_argument("parent_pid", type=int)
     args = parser.parse_args()
+    # The helper ends with its parent, never with a signal meant for the
+    # server: Ctrl-C and a process-group SIGTERM reach it too, and consumers
+    # still take their end calibration during the server's shutdown.
+    import signal
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, signal.SIG_IGN)
     with socket.socket(fileno=args.socket_fd) as listener:
         _server(
             listener,

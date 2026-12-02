@@ -124,9 +124,11 @@ calibration on the consumer.
 - A producer's scheduler starts a clock server at its NIXL side-channel port plus
   `clock_port_offset`.
 - A consumer's scheduler calibrates each new peer (first seen in a handoff) on one
-  background thread, with a bounded peer table (`clock_max_peers`).
-- At shutdown it takes end anchors under one budget (`clock_end_budget_s`, capped
-  by `shutdown_timeout_s`).
+  background thread, with a bounded peer table (`clock_max_peers`). An exchange
+  that fails is retried twice, with backoff.
+- At shutdown it takes every peer's end anchor at the same time under one
+  budget (`clock_end_budget_s`, capped by `shutdown_timeout_s`), so a peer that
+  no longer answers costs no other peer its anchor.
 - Peers that cannot be reached or finish after the budget are listed with their
   status in `calibration.json`.
 

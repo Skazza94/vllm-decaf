@@ -28,6 +28,10 @@ PEER_ABANDONED = "abandoned"
 
 IO_WORKERS = 4  # lookups and exchanges in flight at once
 IDLE_S = 0.1  # the longest wait between scheduling passes
+# A direct peer's exchange is tried this many times (with the backoff below): a
+# clock server busy with other consumers, or not listening yet, is not a peer
+# that cannot be calibrated.
+DIRECT_ATTEMPTS = 3
 _NEVER = float("inf")
 REFRESH_S = 0.2  # a listing missing an engine is fetched again after this
 
@@ -230,6 +234,7 @@ class PeerClocks:
                     "task": None,
                     "after": 0.0,  # a listing must be newer than this
                     "last": None,
+                    "attempts": 0,  # a direct peer's exchanges so far
                 }
                 seen += 1
             for base, listing in listings.items():
@@ -281,7 +286,11 @@ class PeerClocks:
                 entry = {"engine_id": engine, "address": slot.get("address"),
                          "status": PEER_FAILED, "error": "Expired",
                          "detail": str(task.error)}  # fmt: skip
-            if entry["status"] == PEER_OK or base is None or now >= slot["deadline"]:
+            if (
+                entry["status"] == PEER_OK
+                or now >= slot["deadline"]
+                or (base is None and slot["attempts"] >= DIRECT_ATTEMPTS)
+            ):
                 self._finish(index, entry)
                 return True
             # within the window: the endpoint or generation may have moved
@@ -315,6 +324,7 @@ class PeerClocks:
         if base is None:
             address = (self.host[index], self.port[index] + self.offset)
             slot["address"] = list(address)
+            slot["attempts"] += 1
             slot["task"] = pool.submit(self._exchange, index, address, None)
             return False
         if listing.get("final"):
@@ -346,6 +356,44 @@ class PeerClocks:
         slot["due"] = now + slot["delay"]
         slot["delay"] = min(slot["delay"] * 2, 2.0)
         return False
+
+    def _end_anchors(self, results: dict, deadline: float) -> dict:
+        """The end anchors of every calibrated peer, taken at the same time
+        under the one budget: an unreachable peer costs its own exchange's
+        timeout, never another peer's anchor. ``{index: (samples, error)}``; a
+        peer still unanswered at the deadline is absent."""
+        ends: dict[int, tuple[list, str | None]] = {}
+        lock = threading.Lock()
+
+        def take(index, entry):
+            try:
+                end = measure_peer(
+                    tuple(entry["address"]),
+                    self.run_id,
+                    self.local_generation,
+                    expected_engine=self.engine[index],
+                    expected_remote=entry["remote_generation"],
+                    samples=self.config.clock_samples,
+                    timeout_s=min(1, max(0.001, deadline - time.monotonic())),
+                )
+                result = (end, None)
+            except Exception as exc:
+                result = ([], type(exc).__name__)
+            with lock:
+                ends[index] = result
+
+        threads = []
+        for index, entry in results.items():
+            if index < self.tail and entry["status"] == PEER_OK:
+                thread = threading.Thread(
+                    target=take, args=(index, entry), daemon=True
+                )
+                thread.start()
+                threads.append(thread)
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        with lock:
+            return dict(ends)
 
     def _exchange(
         self, index: int, address, generation: str | None, deadline: float | None
@@ -424,6 +472,7 @@ class PeerClocks:
         deadline = time.monotonic() + min(
             self.config.clock_end_budget_s, self.config.shutdown_timeout_s
         )
+        ends = self._end_anchors(results, deadline)
         peers = []
         files = []
         for index in range(self.tail):
@@ -454,21 +503,9 @@ class PeerClocks:
                 peers.append(record)
                 continue
             record["remote_generation"] = entry["remote_generation"]
-            end = []
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                try:
-                    end = measure_peer(
-                        tuple(record["address"]),
-                        self.run_id,
-                        self.local_generation,
-                        expected_engine=record["engine_id"],
-                        expected_remote=entry["remote_generation"],
-                        samples=self.config.clock_samples,
-                        timeout_s=min(1, remaining),
-                    )
-                except Exception as exc:
-                    record["end_error"] = type(exc).__name__
+            end, error = ends.get(index, ([], "TimeoutError"))
+            if error is not None:
+                record["end_error"] = error
             record["end_missing"] = not end
             try:
                 mapping = ClockMapping.from_samples(entry["start"], end)

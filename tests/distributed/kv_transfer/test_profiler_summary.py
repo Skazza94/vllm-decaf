@@ -1219,6 +1219,43 @@ def test_the_helpers_run_the_servers_own_package_from_any_directory(
     assert recorder.close().complete
 
 
+def test_a_full_identity_table_is_named_with_its_remedy(recorders):
+    """Identities are never reclaimed: once the table is full, events naming
+    a new one are dropped. The summary says so on its own, with the option
+    to size."""
+    recorder = recorders(id_slots=4)
+    assert recorder.wait_ready()
+    for index in range(8):
+        recorder.record(*fields(EventKind.REQUEST_BIND, request=f"req-{index}"))
+    assert not recorder.close().complete
+    summary = summarize([recorder.output_dir])
+    (problem,) = [p for p in summary["problems"]
+                  if p["kind"] == "identity_table_full"]  # fmt: skip
+    assert "id_slots" in problem["detail"]
+
+
+def test_the_users_context_is_bounded_before_the_adapters_add_theirs(tmp_path):
+    """A user's context is checked alone, where every process validates it at
+    startup; what the adapters add (roles, ranks, the derived transport) has
+    its own room, so a context that passes cannot fail later in a worker."""
+    from vllm.kv_profiling.config import (
+        CONTEXT_BYTES,
+        USER_CONTEXT_BYTES,
+        profiler_config,
+    )
+
+    def extra(context):
+        return {"network_profiler": {"level": "l1", "run_id": str(uuid4()),
+                                     "output_dir": str(tmp_path),
+                                     "context": context}}  # fmt: skip
+
+    derived = {"transport": "x" * (CONTEXT_BYTES - USER_CONTEXT_BYTES - 64)}
+    fits = {"note": "y" * (USER_CONTEXT_BYTES - 16)}
+    assert profiler_config(extra(fits), derived).context["note"] == fits["note"]
+    with pytest.raises(ValueError, match=f"exceeds {USER_CONTEXT_BYTES} bytes"):
+        profiler_config(extra({"note": "y" * USER_CONTEXT_BYTES}), {})
+
+
 def test_loss_and_run_rules(recorders, tmp_path):
     recorder = recorders()
     assert recorder.wait_ready()
@@ -1964,6 +2001,7 @@ def test_an_unhealthy_or_unknown_adapter_never_gives_an_exact_partition_or_group
         {"interrupted_generations": 1},
         {"inflight_overflow": 2},
         {"late_hooks": 1},
+        {"timeline_tracked_overflow": 3},
         {"shutdown_failures": ["recorder: OSError"]},
         {"complete": False},
     ):

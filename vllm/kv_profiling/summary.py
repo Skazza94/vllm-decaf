@@ -1422,6 +1422,8 @@ class _Source:
             "inflight_overflow",
             "unbound_batches",
             "late_hooks",
+            # requests past the tracked-request cap got no timeline rows
+            "timeline_tracked_overflow",
         ):
             if doc.get(key):
                 reasons.append(f"{key} = {doc[key]}")
@@ -3014,6 +3016,23 @@ def summarize(
                     ),
                 }
             )
+            dropped = capture["loss_detail"]["dropped"].get("drop_ids")
+            if dropped:
+                # its own problem: the cause and the remedy are specific
+                problems.append(
+                    {
+                        "source": index,
+                        "process_id": capture["meta"]["process_id"],
+                        "kind": "identity_table_full",
+                        "detail": f"{dropped} event(s) naming a new identity were "
+                        "dropped: the recorder's identity table (id_slots) or "
+                        "storage (id_bytes) filled, and identities are never "
+                        "reclaimed. Later requests are missing from this "
+                        "capture; size id_slots for the run (about 2 identities "
+                        "per request in a scheduler or worker recorder, 5 in a "
+                        "frontend one)",
+                    }
+                )
         if source.health:
             problems.append(
                 {

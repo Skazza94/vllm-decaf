@@ -154,6 +154,7 @@ survives when a helper or the recording process dies.
 
 #### Write failures and replays
 
+- A batch's rows go out in one write, then its sync and acknowledgement.
 - A failed write leaves an unacknowledged batch available for recovery.
 - A failed footer cannot publish successful completion.
 - Consumer death can cause identical sequence replays; the exporter deduplicates
@@ -202,9 +203,17 @@ The offline summary reports each transfer's posting thread (`thread`,
 ### Helper processes
 
 Helpers launch their own lightweight module; they do not re-import the serving
-entry point or import Torch through distributed-package initializers. They still
-pay the installed vLLM package's baseline initialization cost, which can include
-Torch imports; the core does not remove or qualify that cost.
+entry point or import Torch through distributed-package initializers.
+
+- The writer helper is started by module name with the server's own `vllm`
+  package (`-P`, and that package first on `PYTHONPATH`). It pays the package's
+  baseline initialization cost, which can include Torch imports.
+- The clock helper runs its file as a script and imports the standard library
+  alone, so it is ready well inside its five-second start deadline.
+- Both ignore `SIGINT` and `SIGTERM`. Ctrl-C on a foreground server, or a
+  `SIGTERM` to its process group, reaches them too; they end with their ring or
+  their parent, so the capture is drained and end calibrations are served
+  during the server's own shutdown.
 
 All potentially blocking output belongs to the helper. There is no
 serving-process JSON writer thread and no recording-path formatting, I/O,
@@ -212,14 +221,20 @@ resizing or descriptor traversal.
 
 ### Closing and recovery
 
-Close signals the ring, then applies bounded join/terminate/kill waits.
+Close signals the ring, waits for the writer up to `shutdown_timeout_s`, and
+kills a writer still running then (one more bounded wait reaps it).
 
 - When possible an initially incomplete manifest remains after a
   stopped/dead/failed helper.
 - The returned `CloseResult` reports saving and completeness separately; loss is
   not success.
-- Failed captures retain their fixed-size shared-memory directory for explicit
-  recovery.
+- Failed captures retain their fixed-size shared-memory directory (`kvprof-*`
+  in `shared_dir`) for recovery. It holds its space until then: a recorder that
+  finds such rings of exited processes at startup logs a warning.
+- `python -m vllm.kv_profiling.recover [--shared-dir /dev/shm]` writes each
+  ring whose recording process has exited to its capture's own output directory
+  and removes it; `--list` only lists them. A capture in progress is never
+  touched.
 - When the recording process dies, its helper saves what the ring holds and, once
   saved, removes the ring's directory itself.
 

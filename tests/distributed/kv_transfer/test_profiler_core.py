@@ -342,6 +342,24 @@ def test_dead_writer_holding_reader_lease_does_not_block_record_or_recovery(
     assert result.stats["head"] == result.stats["tail"]
 
 
+def test_the_writer_outlives_signals_meant_for_the_server(recorders):
+    """Ctrl-C on a foreground server, or a SIGTERM to its process group,
+    reaches the writer helper too. It ends with its ring, not with those
+    signals: records made during the server's shutdown are still saved."""
+    recorder = recorders()
+    assert recorder.wait_ready()
+    for number in (signal.SIGINT, signal.SIGTERM):
+        os.kill(recorder.writer.pid, number)
+    time.sleep(0.2)
+    assert recorder.writer.poll() is None
+    recorder.record(*fields(request="during-shutdown"))
+    result = recorder.close()
+    assert result.saved and result.complete
+    lines = (recorder.output_dir / "events.jsonl").read_text().splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert sum(row["type"] == "event" for row in rows) == 1
+
+
 def test_close_is_bounded_when_real_writer_is_stopped_with_lease(recorders):
     recorder = recorders(shutdown_timeout_s=0.1)
     assert recorder.wait_ready()
@@ -602,6 +620,26 @@ def test_real_clock_socket_exchange_and_restart():
             LOCAL,
             expected_remote=generation,
         )
+
+
+def test_the_clock_helper_starts_alone_and_outlives_signals_meant_for_the_server():
+    """The helper runs this module as a script (the standard library alone: no
+    import of the vllm package inside its start deadline), and keeps serving
+    through a SIGINT or SIGTERM sent to the server's process group, so
+    consumers still take their end calibration during shutdown."""
+    with ClockServer(RUN) as server:
+        cmdline = Path(f"/proc/{server.process.pid}/cmdline").read_bytes()
+        command = cmdline.split(b"\0")
+        assert command[1] == b"-P" and command[2].endswith(b"/kv_profiling/clock.py")
+        for number in (signal.SIGINT, signal.SIGTERM):
+            os.kill(server.process.pid, number)
+        time.sleep(0.2)
+        assert server.process.poll() is None
+        values = measure_peer(
+            server.address, RUN, LOCAL, expected_remote=server.generation
+        )
+        assert len(values) == 7
+    assert server.process.poll() is not None
 
 
 def test_clock_timeout_is_bounded_with_a_real_stopped_peer():
@@ -865,7 +903,7 @@ def test_a_full_shared_memory_says_where_how_much_and_what_to_do(
         ProcessRecorder(config)
     message = str(raised.value)
     assert raised.value.errno == errno.ENOSPC
-    for part in (f"in {shared}", "MiB free of", "each recorder needs 17.25 MiB",
+    for part in (f"in {shared}", "MiB free of", "each recorder needs 20.25 MiB",
                  "ring_records=65536", "--shm-size", "No space left on device"):
         assert part in message, (part, message)
     assert list(shared.iterdir()) == []
@@ -1503,6 +1541,48 @@ def test_a_recovery_helper_never_ends_a_live_producer_s_capture(tmp_path):
     manifest = json.loads((recorder.output_dir / "manifest.json").read_text())
     assert manifest["saved"] and manifest["reason"] != "producer_gone"
     assert not recorder.ring_dir.exists()
+
+
+def test_the_recovery_command_saves_and_removes_a_dead_producers_ring(
+    tmp_path, capsys
+):
+    """A capture that was not saved leaves its ring in the shared directory.
+    The recovery command lists it once its producer has exited, writes it to
+    the capture's own output directory and removes it; a live capture's ring
+    is never touched."""
+    import multiprocessing
+
+    from vllm.kv_profiling import recover
+
+    # the recorder needs tmpfs: a directory of its own under /dev/shm
+    shared = Path(tempfile.mkdtemp(prefix="kvprof-test-", dir="/dev/shm"))
+    live = ProcessRecorder(_small(tmp_path, shared_dir=str(shared)))
+    location = tmp_path / "location"
+    config = _small(tmp_path, shared_dir=str(shared))
+    producer = multiprocessing.get_context("spawn").Process(
+        target=_producer_without_helper, args=(config, str(location))
+    )
+    producer.start()
+    producer.join(15)
+    assert producer.exitcode == 0
+    ring_dir = Path(location.read_text())
+    try:
+        (entry,) = recover.stale(shared)
+        assert entry["ring_dir"] == str(ring_dir) and entry["bytes"] > 0
+        assert recover.main(["--shared-dir", str(shared), "--list"]) == 1
+        assert ring_dir.exists()
+        assert recover.main(["--shared-dir", str(shared)]) == 0
+        (line,) = capsys.readouterr().out.splitlines()[-1:]
+        report = json.loads(line)
+        assert report["recovered"] is True and not ring_dir.exists()
+        manifest = json.loads(
+            (Path(report["output_dir"]) / "manifest.json").read_text()
+        )
+        assert manifest["saved"] and manifest["reason"] == "producer_gone"
+        assert recover.stale(shared) == [] and live.ring_dir.exists()
+    finally:
+        live.close()
+        shutil.rmtree(shared, ignore_errors=True)
 
 
 def test_a_dead_producer_s_recovery_keeps_output_written_inside_its_ring_dir(

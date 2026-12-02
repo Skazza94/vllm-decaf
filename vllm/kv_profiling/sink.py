@@ -73,13 +73,17 @@ class JsonlSink:
             # nothing to write or acknowledge: an idle background drain does
             # no I/O (the final rows are synced on their own)
             return end
+        lines = bytearray()
         for offset in range(0, len(raw), RECORD.size):
             row = decode_record(raw[offset : offset + RECORD.size])
             if row["sequence"] <= after_sequence:
                 continue
             if row.get("tid"):
                 self.tids.add(row["tid"])
-            write_all(stream, dump_line(row))
+            lines += dump_line(row)
+        # one write for the batch, then its sync and acknowledgement
+        if lines:
+            write_all(stream, bytes(lines))
         stream.flush()
         os.fsync(stream.fileno())
         self.ring.ack(begin, end)
@@ -348,6 +352,13 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=("background", "end"))
     parser.add_argument("batch", type=int)
     args = parser.parse_args()
+    # The helper ends with its ring (the producer closing it, or gone), never
+    # with a signal meant for the server: Ctrl-C and a process-group SIGTERM
+    # reach it too, and the capture is drained during the server's shutdown.
+    import signal
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, signal.SIG_IGN)
     try:
         writer_main(args.ring_dir, args.output_dir, args.mode, args.batch)
     except WriterRefused as refused:

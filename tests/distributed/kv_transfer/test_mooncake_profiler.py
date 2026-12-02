@@ -2231,6 +2231,73 @@ def test_a_direct_peer_keeps_its_own_exchange_bound(tmp_path):
     assert peer["status"] == "ok", peer
 
 
+def test_a_direct_peer_whose_clock_is_not_listening_yet_is_retried(tmp_path):
+    """A direct peer is measured again, with backoff, when its clock server
+    does not answer at once (not listening yet, busy with other consumers):
+    one failed exchange is not a peer that cannot be calibrated."""
+    import socket
+    import threading
+
+    from vllm.kv_profiling.clock import ClockServer
+    from vllm.kv_profiling.config import NetworkProfilerConfig
+    from vllm.kv_profiling.peers import PeerClocks
+
+    run = str(uuid4())
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    started = []
+    timer = threading.Timer(
+        0.3, lambda: started.append(ClockServer(run, engine_id="late-p", port=port))
+    )
+    timer.start()
+    try:
+        peers = PeerClocks(
+            NetworkProfilerConfig(clock_samples=2), run, str(uuid4()), offset=0
+        )
+        peers.admit("late-p", "127.0.0.1", port)
+        _until(lambda: peers.results)
+        manifest = peers.close(tmp_path, 2)
+    finally:
+        timer.join()
+        for server in started:
+            server.close()
+    (peer,) = manifest["peers"]
+    assert peer["status"] == "ok", peer
+
+
+def test_end_anchors_are_taken_together_so_dead_peers_cost_no_live_one(monkeypatch):
+    """At close every calibrated peer's end anchor is taken at the same time
+    under the one budget: peers that no longer answer use their own timeouts,
+    and a live peer after them still gets its anchor."""
+    from vllm.kv_profiling import peers as module
+    from vllm.kv_profiling.config import NetworkProfilerConfig
+
+    def measure(address, *args, **kwargs):
+        if address[1] != 3:
+            time.sleep(0.6)
+            raise TimeoutError("no answer")
+        return ["end"]
+
+    monkeypatch.setattr(module, "measure_peer", measure)
+    peers = module.PeerClocks(NetworkProfilerConfig(), str(uuid4()), str(uuid4()))
+    try:
+        for index in (1, 2, 3):
+            peers.admit(f"e{index}", "127.0.0.1", index)
+        results = {
+            index: {"status": "ok", "address": ["127.0.0.1", index + 1],
+                    "remote_generation": str(uuid4())}
+            for index in range(3)
+        }  # fmt: skip
+        begun = time.monotonic()
+        ends = peers._end_anchors(results, begun + 1.0)
+        assert time.monotonic() - begun < 1.0
+        assert ends[2] == (["end"], None)
+        assert ends[0] == ([], "TimeoutError") and ends[1] == ([], "TimeoutError")
+    finally:
+        peers.closed = True
+
+
 def test_an_interrupted_reply_keeps_its_status_in_a_failed_report():
     """A body cut short (fewer bytes than its Content-Length), on a 2xx or a
     4xx, is a failed report with that status; 404s and malformed 2xx replies

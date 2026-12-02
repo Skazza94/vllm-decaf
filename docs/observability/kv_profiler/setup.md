@@ -40,7 +40,7 @@ cmake --install build/kv-profiler
 ## Shared memory
 
 Each recorder (every scheduler, worker and API-server frontend) allocates its
-ring in `shared_dir` (`/dev/shm` by default) when the profiler starts: 17.25 MiB
+ring in `shared_dir` (`/dev/shm` by default) when the profiler starts: 20.25 MiB
 at the default sizes. One process can hold several: with one rank, the
 engine-core process holds both the scheduler's and the worker's.
 
@@ -62,7 +62,8 @@ built.
 | `output_dir` | none | Where captures are written, under `<output_dir>/<run id>/<process id>/`; required at `l1` and `l3` |
 | `shared_dir` | `/dev/shm` | Absolute directory holding each process's ring |
 | `ring_records` | 65536 | Ring capacity in 128-byte records; a power of two from 2 to 2^20 |
-| `id_slots`, `handle_slots` | 16384, 4096 | Identity and transfer-handle slots; powers of two from 2 to 65536 |
+| `id_slots` | 65536 | Distinct identities one recorder can name over its run (see [Sizing for a run](#sizing-for-a-run)); a power of two from 2 to 65536 |
+| `handle_slots` | 4096 | Transfer handles open at once; a power of two from 2 to 65536 |
 | `id_bytes` | 8 MiB | Identity storage, 1 byte to 64 MiB |
 | `batch_records` | 256 | Records the sink reads per batch, 1..4096 |
 | `flush` | `background` | `background` drains the ring while the run serves; `end` drains only at close (see [Library internals](internals.md)) |
@@ -75,11 +76,31 @@ built.
 | `clock_end_budget_s` | 2 | Budget for the end calibration at shutdown, in (0, 10] seconds, capped by `shutdown_timeout_s` |
 | `clock_discovery_s` | 30 | Mooncake consumer: how long a remote engine's advertised clock endpoint is looked up (with backoff, off the request path) before the peer fails, in (0, 600] seconds |
 | `inflight_cap` | none | Mooncake: bound on generations open at once (a write batch is one), 1..`handle_slots`; none is 1024 or `handle_slots`, whichever is smaller |
-| `context` | `{}` | Caller metadata copied into each recorder's metadata, at most 2 KiB as JSON |
+| `context` | `{}` | Caller metadata copied into each recorder's metadata, at most 1 KiB as JSON (checked at startup in every process; the adapters add their own fields beside it) |
 | `probes` | `{}` | L3 endpoint probes; only at `l3` (see [Endpoint observer](observer.md)) |
 
 The native mapping (ring, identity slots, identity storage and handle slots)
 rejects a total above 256 MiB.
+
+### Sizing for a run
+
+A recorder names each request, engine and peer ID once and keeps it until it
+closes: identities are never reclaimed. Each recorder holds at most `id_slots`
+of them (65536 at most), in `id_bytes` of storage.
+
+| Recorder | Identities per request |
+| --- | --- |
+| Scheduler, worker | about 2 (the request and the peer's request) |
+| Frontend | about 5 (header, base, parent, item and engine IDs) |
+
+So the defaults cover roughly 13,000 requests in a frontend recorder and
+32,000 in a scheduler or worker one. Past that, events naming a new identity
+are dropped (`drop_ids`): the capture is reported as lost, and the summary adds
+an `identity_table_full` problem. Split a longer run into several runs.
+
+With `flush="end"` a capture also holds at most `ring_records` records per
+process, all written when the recorder closes: keep the ring small enough to
+drain inside `shutdown_timeout_s`.
 
 ## Clocks
 
