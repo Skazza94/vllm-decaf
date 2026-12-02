@@ -605,7 +605,13 @@ def parse(text, limits: Limits, source="tent"):
     what a bound drops is counted in the problems, never silently.
     """
     series = {}
-    problems = {"series_cap": 0, "line_too_long": 0, "label_cap": 0, "malformed": 0}
+    problems = {
+        "series_cap": 0,
+        "line_too_long": 0,
+        "label_cap": 0,
+        "malformed": 0,
+        "duplicate_series": 0,
+    }
     seen = 0
     wanted = {k: v for families in SOURCES[source].values() for k, v in families.items()}
     for line in text.splitlines():
@@ -642,7 +648,7 @@ def parse(text, limits: Limits, source="tent"):
                 problems["label_cap"] += 1
                 ok = False
                 break
-            labels.append((key, raw))
+            labels.append((key, _unescape(raw)))
             position = part.end()
         try:
             number = float(value)
@@ -651,8 +657,23 @@ def parse(text, limits: Limits, source="tent"):
         if not ok or not math.isfinite(number):
             problems["malformed"] += 1
             continue
-        series[(name, tuple(sorted(labels)))] = number
+        key = (name, tuple(sorted(labels)))
+        if key in series:
+            # one series twice on a page: which value is meant is unknown
+            problems["duplicate_series"] += 1
+        series[key] = number
     return series, problems
+
+
+_ESCAPED = re.compile(r"\\(.)")
+
+
+def _unescape(value: str) -> str:
+    """A label value as the exposition format writes it: a backslash before a
+    backslash, a quote or ``n`` (a newline)."""
+    return _ESCAPED.sub(
+        lambda found: "\n" if found.group(1) == "n" else found.group(1), value
+    )
 
 
 # --------------------------------------------------------------------- the capture
@@ -804,6 +825,9 @@ class Collector:
         self.partial_samples = 0
         self.total_samples = 0
         self.unavailable: dict = {}
+        # Targets that have served a series of their source at least once: a
+        # page that never does is another service's, or metrics that are off.
+        self.served: set = set()
         self.last_pass: dict | None = None
         self._sample_ids: dict = {}
 
@@ -920,7 +944,15 @@ class Collector:
                     discontinuity=discontinuity,
                     baseline=baseline,
                 )
-        self.status[tid] = "ok" if complete else (reason or "partial")
+        if series:
+            # any series of its source's families, whatever its labels (those
+            # this collector does not know are unavailable, not unserved)
+            self.served.add(tid)
+        self.status[tid] = (
+            ("ok" if tid in self.served else "no_series_served")
+            if complete
+            else (reason or "partial")
+        )
         if not complete:
             self.partial_samples += 1
         return complete
@@ -1051,6 +1083,11 @@ _REQUEST_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _REQUEST_NAME = re.compile(r"^[a-z_]{1,32}$")
 
 
+REQUEST_GRACE_S = 0.5
+"""How long a request file that does not parse is retried (a writer that is
+not atomic is still writing it) before it is counted invalid."""
+
+
 class Boundaries:
     """Boundary requests an orchestrator drops as ``<id>.json`` (``{"name": ...}``) in a
     directory: the collector notices each once, scrapes a pass that begins after it,
@@ -1062,6 +1099,7 @@ class Boundaries:
         self.requests: dict[str, dict] = {}
         self.invalid = 0
         self._bad: set = set()
+        self._failed: dict[str, float] = {}
 
     def poll(self) -> bool:
         """Notice new requests; True when one arrived."""
@@ -1077,17 +1115,24 @@ class Boundaries:
             try:
                 text = (self.directory / name).read_text()
                 value = json.loads(text)
-                if (
-                    not _REQUEST_ID.match(stem)
-                    or not isinstance(value, dict)
-                    or not _REQUEST_NAME.match(str(value.get("name", "")))
-                ):
-                    raise ValueError("invalid request")
             except (OSError, ValueError):
-                # A half-written file is retried on the next poll; a bad one counted once.
-                if (self.directory / name).exists() and name not in self._bad:
+                # A half-written file is retried for a while; then counted once.
+                first = self._failed.setdefault(name, time.monotonic())
+                if (
+                    (self.directory / name).exists()
+                    and time.monotonic() - first >= REQUEST_GRACE_S
+                ):
                     self._bad.add(name)
                     self.invalid += 1
+                continue
+            if (
+                not _REQUEST_ID.match(stem)
+                or not isinstance(value, dict)
+                or not _REQUEST_NAME.match(str(value.get("name", "")))
+            ):
+                # whole, and not a request: counted once
+                self._bad.add(name)
+                self.invalid += 1
                 continue
             self.requests[stem] = {
                 "id": stem,
@@ -1153,10 +1198,15 @@ def run(
                 collector.answer(boundaries.pending())
         if final_scrape:
             collector.hard_deadline()
+            if boundaries is not None:
+                boundaries.poll()
             final = collector.scrape_all(limits.shutdown_timeout_s)
             complete &= final
             if not final:
                 reasons.add("final_scrape_incomplete")
+            if boundaries is not None:
+                # a request noticed before the last pass is answered by it
+                collector.answer(boundaries.pending())
         else:
             complete = False
             reasons.add("no_final_scrape")
@@ -1166,6 +1216,9 @@ def run(
         raise
     finally:
         reasons |= collector.reasons
+        if {t.id for t in targets} - collector.served - set(collector.unavailable):
+            # reachable, and never a series of its source: not observed
+            reasons.add("no_series_served")
         complete = complete and not reasons and not collector.unavailable
         counters = {
             "samples": collector.total_samples,

@@ -17,7 +17,9 @@ from .netlink import ObservationError
 
 TICKS_PER_S = os.sysconf("SC_CLK_TCK")
 _DECIMAL = re.compile(r"[0-9]+")
-_PROC_LIMIT = 4 << 20  # /proc/interrupts grows with CPUs and IRQs
+# /proc/interrupts grows with CPUs times IRQs: a few MiB on a host of some
+# hundred CPUs, read whole each slow sample
+_PROC_LIMIT = 64 << 20
 
 
 def _after_comm(stat: str) -> list[str]:

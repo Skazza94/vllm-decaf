@@ -288,8 +288,16 @@ def inventory(directory, run_id):
         if len(raw) > 16384:
             raise ValueError("inventory metadata limit")
         meta = json.loads(raw)
+        if isinstance(meta, dict) and (
+            "probe_schema" in meta
+            or (meta.get("context") or {}).get("role") == "collector"
+        ):
+            # an observer's or a collector's capture recorded beside the
+            # recorders': not a serving process of the endpoint
+            continue
         if (
-            meta.get("type") != "metadata"
+            not isinstance(meta, dict)
+            or meta.get("type") != "metadata"
             or meta.get("schema") != 1
             or meta.get("run_id") != run_id
             or meta.get("process_id") != path.name
@@ -487,7 +495,7 @@ def endpoint_capture(directory, core_dir):
             or context.get("endpoint_role") != config["role"]
             or meta.get("config_sha256") != expected_hash
             or meta.get("package_sha256") != package_hash
-            or meta.get("affinity") != config["cpus"]
+            or meta.get("affinity") != sorted(config["cpus"])
         ):
             problems.append("observer run/endpoint/config identity mismatch")
         if (

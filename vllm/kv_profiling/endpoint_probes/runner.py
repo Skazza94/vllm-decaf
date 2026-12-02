@@ -590,27 +590,47 @@ class Observer:
         if timeout_s is None:
             timeout_s = EBPF_ANSWER_TIMEOUT_S
         deadline = time.monotonic() + timeout_s
-        while (
-            self.ebpf.status.get("state") == "starting"
-            and self.ebpf.running()
-            and time.monotonic() < deadline
-        ):
-            for row in self.ebpf.poll(self.writer, 0.05):
-                self.ebpf_row(row)
+        try:
+            while (
+                self.ebpf.status.get("state") == "starting"
+                and self.ebpf.running()
+                and time.monotonic() < deadline
+            ):
+                for row in self.ebpf.poll(self.writer, 0.05):
+                    self.ebpf_row(row)
+            if self.ebpf.status.get("state") == "starting" and not self.ebpf.running():
+                # it exited without a first answer: what it wrote before
+                # exiting (its refusal) is still to be read
+                for row in self.ebpf.poll(self.writer, 0.05):
+                    self.ebpf_row(row)
+        except (OSError, ValueError, KeyError) as error:
+            # an answer that cannot be read: eBPF is unavailable, the
+            # observer goes on without it
+            self.failure("ebpf", error, time.monotonic_ns())
+            return
         if self.ebpf.status.get("state") == "starting":
-            self.failure("ebpf", "not_ready_within_deadline", time.monotonic_ns())
+            reason = (
+                "not_ready_within_deadline"
+                if self.ebpf.running()
+                else "exited_before_answering"
+            )
+            self.failure("ebpf", reason, time.monotonic_ns())
 
     def wait_ebpf_acknowledgements(self, timeout_s=1.0):
         """Wait, bounded, for the kernel filter to reach the first discovery's
         decisions; any cookie still unresolved at readiness fails the source."""
         deadline = time.monotonic() + timeout_s
-        while (
-            (self.ebpf.outbox or self.ebpf.pending)
-            and self.ebpf.running()
-            and time.monotonic() < deadline
-        ):
-            for row in self.ebpf.poll(self.writer, 0.02):
-                self.ebpf_row(row)
+        try:
+            while (
+                (self.ebpf.outbox or self.ebpf.pending)
+                and self.ebpf.running()
+                and time.monotonic() < deadline
+            ):
+                for row in self.ebpf.poll(self.writer, 0.02):
+                    self.ebpf_row(row)
+        except (OSError, ValueError, KeyError) as error:
+            self.failure("ebpf", error, time.monotonic_ns())
+            return
         unresolved = self.ebpf.unresolved_ownership()
         if self.ebpf.status.get("available") and any(unresolved.values()):
             self.failure(
@@ -794,12 +814,17 @@ class Observer:
                 self.discover()  # the last readings, sampled once below
             self.sample(True)
             if Path(endpoint_complete_file).exists():
-                notice = json.loads(netdev.read_small(endpoint_complete_file))
-                controller = (
-                    notice.get("run_id") == self.run_id
-                    and notice.get("endpoint") == self.endpoint
-                    and notice.get("children_closed") is True
-                )
+                try:
+                    notice = json.loads(netdev.read_small(endpoint_complete_file))
+                    controller = (
+                        notice.get("run_id") == self.run_id
+                        and notice.get("endpoint") == self.endpoint
+                        and notice.get("children_closed") is True
+                    )
+                except (OSError, ValueError, AttributeError, ObservationError):
+                    # a notice that cannot be read confirms nothing: the
+                    # capture still ends with its terminal record, incomplete
+                    controller = False
             closure = core_completion(self.input_dir, self.run_id, self.inventory)
             if self.ebpf:
                 native = self.ebpf.stop(self.writer, self.ebpf_row)

@@ -7,6 +7,7 @@ counters labelled as transfers, PID/clock reuse, and false successful shutdown.
 The public CLI and real sockets/files/processes are the cheapest real entry point.
 """
 
+import contextlib
 import errno
 import json
 import os
@@ -17,9 +18,11 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
 
@@ -346,7 +349,7 @@ def test_short_tcp_info_and_rate_sentinel_remain_explicit():
     [
         {"interval_s": float("nan")},
         {"interval_s": 0},
-        {"queue_rows": 513},
+        {"queue_rows": 65537},
         {"tcp": {"local_ips": ["127.0.0.1"]}},
         {"tcp": {"owned_sockets": True, "peer_ips": ["127.0.0.1"]}},
         {"tcp": {"local_ports": [1]}},
@@ -361,6 +364,129 @@ def test_short_tcp_info_and_rate_sentinel_remain_explicit():
 def test_probe_config_refuses_unbounded_or_implicit_sources(kwargs):
     with pytest.raises(ValueError):
         ProbeConfig(**kwargs)
+
+
+def test_a_sample_of_the_most_sockets_fits_the_row_queue(tmp_path):
+    """A TCP sample is a row for each owned socket, up to `max_sockets`: the
+    default queue takes it whole, even while its writer has not run."""
+    config = ProbeConfig()
+    writer = Writer(tmp_path / "probe", metadata(), config)
+    hold = mock.patch.object(writer.queue, "get", side_effect=lambda: time.sleep(60))
+    with hold:
+        for flow in range(config.max_sockets):
+            writer.put(
+                event("endpoint_metrics", "socket", str(flow), 1, 2, {"rtt_us": 3})
+            )
+    assert writer.dropped == 0
+
+
+def _nldev(entries):
+    """An RDMA netlink reply per (index, name), or QP dump of entries."""
+    return [
+        attribute(1, struct.pack("=I", index)) + attribute(2, name.encode() + b"\0")
+        for index, name in entries
+    ]
+
+
+def test_queue_pairs_are_read_by_the_kernels_device_index():
+    """The device's index is the kernel's own (its RDMA device list), which
+    sysfs does not hold: the queue-pair dump asks for that device, and a
+    device the kernel does not list is an observation error."""
+    asked = []
+    qp = b"".join(
+        attribute(kind, struct.pack("=" + code, value))
+        for kind, code, value in ((3, "I", 1), (21, "I", 77), (26, "B", 2),
+                                  (27, "B", 3), (28, "I", 4242))
+    )  # fmt: skip
+
+    def query(protocol, kind, payload, **kwargs):
+        asked.append((protocol, kind, payload))
+        if kind == (5 << 10) | 1:
+            return iter(_nldev([(0, "other0"), (7, "test0")]))
+        return iter(
+            [attribute(1, struct.pack("=I", 7)) + attribute(19, attribute(20, qp))]
+        )
+
+    with mock.patch.object(rdma, "query", query):
+        assert rdma.device_index("test0") == 7
+        (row,) = rdma.qps({"device": "test0", "port": 1})
+        with pytest.raises(ObservationError, match="not in the kernel's device list"):
+            rdma.qps({"device": "missing0", "port": 1})
+    assert (row["local_qpn"], row["pid"], row["port"]) == (77, 4242, 1)
+    assert row["identity_scope"] == "snapshot_only"
+    # the dump named the device by that index
+    assert asked[-2][2].startswith(attribute(1, struct.pack("=I", 7)))
+
+
+def test_a_listening_sockets_queue_words_are_its_accept_queue():
+    """inet_diag's two queue words are bytes for a connection and the accept
+    queue's length and limit for a listener."""
+
+    def body(state):
+        raw = bytearray(72)
+        raw[0], raw[1] = socket.AF_INET, state
+        struct.pack_into("=II", raw, 56, 5, 128)
+        struct.pack_into("=I", raw, 68, 99)
+        return bytes(raw)
+
+    listener, connection = tcp.decode_socket(body(10)), tcp.decode_socket(body(1))
+    assert (listener["accept_queue"], listener["accept_queue_limit"]) == (5, 128)
+    assert listener["receive_queue_bytes"] is listener["send_queue_bytes"] is None
+    assert (connection["receive_queue_bytes"], connection["send_queue_bytes"]) == (
+        5,
+        128,
+    )
+    assert connection["accept_queue"] is None
+
+
+def test_the_socket_dump_asks_for_the_states_a_process_can_own():
+    """Request and time-wait sockets have no owner: they are not dumped, so a
+    namespace full of them does not use up the scan."""
+    from vllm.kv_profiling.endpoint_probes import sockets
+
+    assert sockets.OWNED_STATES & (1 << sockets.LISTEN)
+    assert sockets.OWNED_STATES & (1 << 1)  # established
+    assert not sockets.OWNED_STATES & ((1 << 3) | (1 << 6))
+
+
+def test_an_interface_of_another_namespaces_sysfs_is_refused():
+    """After joining a network namespace, sysfs still shows the one it was
+    mounted in: an interface whose index there is not this namespace's is not
+    read as this endpoint's link."""
+    here = socket.if_nametoindex("lo")
+    with mock.patch.object(socket, "if_nametoindex", return_value=here + 1), \
+            pytest.raises(ObservationError, match="not this network namespace's"):
+        netdev.interface("lo")
+    with mock.patch.object(socket, "if_nametoindex", side_effect=OSError), \
+            pytest.raises(ObservationError, match="not this network namespace's"):
+        netdev.interface("lo")
+
+
+def test_driver_statistics_buffers_hold_the_limit_whatever_the_count():
+    """The kernel fills as many entries as the driver has when asked, not as
+    many as the request names: the buffers are sized for the limit."""
+    import ctypes
+
+    sizes = []
+
+    def ioctl(fd, request, argument):
+        pointer = struct.unpack_from("@16sP", argument)[1]
+        command = struct.unpack("=I", (ctypes.c_char * 4).from_address(pointer).raw)[0]
+        if command == 3:  # ETHTOOL_GDRVINFO: three statistics
+            struct.pack_into("=I", (ctypes.c_char * 196).from_address(pointer), 180, 3)
+        return 0
+
+    real = ctypes.create_string_buffer
+
+    def sized(size):
+        sizes.append(size)
+        return real(size)
+
+    with mock.patch.object(netdev.fcntl, "ioctl", ioctl), \
+            mock.patch.object(netdev.ctypes, "create_string_buffer", sized):
+        assert len(netdev.driver("lo")["fields"]) == 3
+    limit = netdev.MAX_DRIVER_STATISTICS
+    assert 12 + limit * 32 in sizes and 8 + limit * 8 in sizes
 
 
 def test_rdma_port_preserves_raw_units_and_refresh_configuration(tmp_path):
@@ -908,6 +1034,61 @@ def test_netdev_only_cli_rejects_missing_inventory_and_bad_worker_placement(
             child.wait()
         (directory / "exit").touch()
         process.wait(10)
+
+
+def test_the_inventory_is_the_endpoints_recorders_only(tmp_path):
+    """A collector's or an observer's capture recorded beside the recorders'
+    (the same profiles directory) is not a serving process of the endpoint."""
+    from vllm.kv_profiling.endpoint_probes.health import inventory
+
+    run = str(uuid4())
+
+    def capture(context=None, **extra):
+        process = str(uuid4())
+        directory = tmp_path / run / process
+        directory.mkdir(parents=True)
+        meta = {"type": "metadata", "schema": 1, "run_id": run,
+                "process_id": process, "context": context or {}, **extra}  # fmt: skip
+        (directory / "events.jsonl").write_text(json.dumps(meta) + "\n")
+        return process
+
+    scheduler = capture({"role": "scheduler"})
+    capture({"role": "collector"})
+    capture({"role": "endpoint_observer"}, probe_schema=1)
+    assert [entry["process_id"] for entry in inventory(tmp_path, run)] == [scheduler]
+
+
+def test_an_unreadable_completion_notice_confirms_nothing_and_ends_the_capture(
+    tmp_path,
+):
+    """A notice that cannot be read does not end the observer without its
+    terminal record: the capture closes, incomplete."""
+    from vllm.kv_profiling.endpoint_probes import runner
+
+    observer = runner.Observer.__new__(runner.Observer)
+    observer.config = ProbeConfig(interval_s=3600, slow_interval_s=3600)
+    observer.discovery, observer.endpoint, observer.gaps = None, "d", 0
+    observer.run_id, observer.input_dir, observer.inventory = "r", tmp_path, []
+    observer.sample = lambda slow: None
+    emitted = []
+    observer.emit = lambda *a, **kw: emitted.append(a)
+    observer.stop_event, observer.ebpf = threading.Event(), None
+    observer.failed_required = observer.ebpf_failures = 0
+    observer.isolation_failures = 0
+    closed = []
+    observer.writer = SimpleNamespace(
+        error=None, close=lambda complete, reason, stats: closed.append(complete)
+    )
+    observer.pidfd = os.open("/dev/null", os.O_RDONLY)
+    (tmp_path / "stop").touch()
+    (tmp_path / "children").write_text("{not json")
+    quiet = mock.patch.object(runner.select, "select", return_value=([], [], []))
+    # the stub lacks what follows the terminal record
+    with quiet, contextlib.suppress(AttributeError, KeyError, TypeError):
+        observer.run(stop_file=tmp_path / "stop",
+                     endpoint_complete_file=tmp_path / "children")  # fmt: skip
+    lifecycle = [a for a in emitted if a and a[0] == "lifecycle"]
+    assert lifecycle and lifecycle[0][3]["controller_children_closed"] is False
 
 
 def test_core_completion_counts_event_files_without_manifests(tmp_path):
@@ -2582,20 +2763,30 @@ def _tcp_required_failures(tmp_path, rows):
 def test_the_kernels_compact_socket_records_are_not_required_failures(tmp_path):
     """The kernel reports request sockets (SYN_RECV, timer 1) and time-wait
     sockets (FIN_WAIT2 or TIME_WAIT, timer 3) as compact records without
-    TCP_INFO: real ones are read here, and none fails a required TCP source;
-    a full socket (FIN_WAIT2 while open) carries TCP_INFO and still fails
-    the source when it lacks it."""
-    from vllm.kv_profiling.endpoint_probes.sockets import Budget, Limits, _dump
+    TCP_INFO: real ones are read here (a dump of every state), and none fails
+    a required TCP source; a full socket (FIN_WAIT2 while open) carries
+    TCP_INFO and still fails the source when it lacks it. The discovery's own
+    dump leaves the SYN_RECV and TIME_WAIT states out: no process owns those."""
+    from vllm.kv_profiling.endpoint_probes.sockets import (
+        OWNED_STATES,
+        Budget,
+        Limits,
+        _dump,
+    )
 
     loopback = {}
 
-    def dumped(selectors):
+    def dumped(selectors, **states):
         return [
             row
-            for row in _dump(Budget(Limits()), [])
+            for row in _dump(Budget(Limits()), [], **(states or {"states": 0xFFF}))
             if row["local_ip"] == "127.0.0.1"
             and all(row[key[:-1]] in values for key, values in selectors.items())
         ]
+
+    def discovered(selectors):
+        rows = dumped(selectors, states=OWNED_STATES)
+        return [(row["state"], row["record"]) for row in rows]
 
     def only(selectors, state, **expect):
         wait_for(lambda: [(r["state"], r["record"]) for r in dumped(selectors)]
@@ -2609,10 +2800,11 @@ def test_the_kernels_compact_socket_records_are_not_required_failures(tmp_path):
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         client.connect(listener.getsockname())  # no data: the accept is deferred
-        request = only({**loopback, "local_ports": [listener.getsockname()[1]],
-                        "peer_ports": [client.getsockname()[1]]}, 3,
-                       record="request", timer=1, inode=0, tcp_info_length=0,
-                       tcp_info_expected=False)  # fmt: skip
+        pending = {**loopback, "local_ports": [listener.getsockname()[1]],
+                   "peer_ports": [client.getsockname()[1]]}  # fmt: skip
+        request = only(pending, 3, record="request", timer=1, inode=0,
+                       tcp_info_length=0, tcp_info_expected=False)  # fmt: skip
+        assert discovered(pending) == []
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -2627,12 +2819,14 @@ def test_the_kernels_compact_socket_records_are_not_required_failures(tmp_path):
         assert server.recv(1) == b""
         full = only(selectors, 5, record="full", tcp_info_expected=True)
         assert full["tcp_info_length"] > 0 and full["inode"] > 0
+        assert discovered(selectors) == [(5, "full")]
         client.close()  # orphaned in FIN_WAIT2: a time-wait record
         fin_wait2 = only(selectors, 5, record="time_wait", timer=3, inode=0,
                          tcp_info_length=0, tcp_info_expected=False)  # fmt: skip
         server.close()
         time_wait = only(selectors, 6, record="time_wait", timer=3, inode=0,
                          tcp_info_length=0, tcp_info_expected=False)  # fmt: skip
+        assert discovered(selectors) == []
     assert _tcp_required_failures(tmp_path, [request, fin_wait2, time_wait]) == 0
     assert _tcp_required_failures(tmp_path, [{**full, "tcp_info_length": 0}]) == 1
 
@@ -3448,7 +3642,7 @@ def _sidecar(tmp_path, run_id, observer_cpu, **settings):
         "profiles_dir": str(tmp_path / "endpoint" / "profiles"),
         "observer_root": str(tmp_path / "kvp"),
         "irq_policy": "virtual_not_applicable",
-        "cpus": [observer_cpu],
+        "cpus": observer_cpu if isinstance(observer_cpu, list) else [observer_cpu],
         "startup_timeout_s": 30,
         **settings,
     }
@@ -3478,7 +3672,9 @@ def test_the_sidecar_follows_the_pod_lifecycle_to_a_complete_capture(tmp_path, e
     and reaps the observer and records its exit: the capture checks complete."""
     allowed = sorted(os.sched_getaffinity(0))
     run_id = str(uuid4())
-    sidecar = _sidecar(tmp_path, run_id, allowed[-1])
+    # Its CPUs in any order: the capture's check compares the set it ran on.
+    cpus = [allowed[-1], allowed[-2]] if len(allowed) >= 3 else allowed[-1]
+    sidecar = _sidecar(tmp_path, run_id, cpus)
     try:
         time.sleep(0.5)
         assert sidecar.poll() is None and not (tmp_path / "kvp" / "ready").exists()
@@ -4632,6 +4828,65 @@ def test_ebpf_each_rejection_counts_once_with_the_rest_unattributed(tmp_path):
         "never_owned_cookies": 1, "unattributed": 1, "counters_complete": True,
         "reconciled": True,
     }  # fmt: skip
+
+
+def test_ebpf_a_late_reply_keeps_the_rejections_it_harvested(tmp_path):
+    """The kernel reads and deletes a cookie's rejection counter when it
+    applies an admit or a delete: a reply that comes after its command
+    expired is too late to establish the state, and still the only place
+    those rejections are."""
+    from vllm.kv_profiling.endpoint_probes.ebpf import Channel
+
+    channel = Channel(None, tmp_path)
+    channel.expired.update({1, 2})
+    channel.acknowledged({"seq": 1, "op": "A", "cookie": 42, "admission": 1,
+                          "ok": True, "before_ns": 10, "applied_ns": 11,
+                          "rejected": 4, "rejected_first_ns": 0,
+                          "rejected_errno": 0})  # fmt: skip
+    channel.acknowledged({"seq": 2, "op": "D", "cookie": 42, "admission": 1,
+                          "ok": False, "stale": False, "before_ns": 20,
+                          "applied_ns": 21, "rejected": 3, "rejected_first_ns": 0,
+                          "rejected_errno": 0, "harvested": True})  # fmt: skip
+    assert channel.late_acknowledgements == 2
+    assert [h["count"] for h in channel.harvests[42]] == [4, 3]
+    assert 42 not in channel.kernel  # too late to say what the kernel holds
+
+
+@pytest.mark.parametrize(
+    ("running", "raises", "reason"),
+    [
+        (False, None, "exited_before_answering"),
+        (True, None, "not_ready_within_deadline"),
+        (True, ValueError("native stderr limit"), "native stderr limit"),
+    ],
+)
+def test_ebpf_a_collector_that_never_answers_is_unavailable_with_its_reason(
+    running, raises, reason
+):
+    """Waiting for the collector's first answer never ends the observer: an
+    answer that cannot be read, a collector that exited, and one still
+    starting at the deadline each leave eBPF unavailable, by name."""
+    from vllm.kv_profiling.endpoint_probes import runner
+
+    def poll(writer, timeout=0):
+        if raises:
+            raise raises
+        return []
+
+    observer = runner.Observer.__new__(runner.Observer)
+    observer.writer = None
+    observer.ebpf = SimpleNamespace(
+        status={"state": "starting"}, running=lambda: running, poll=poll,
+        outbox=[1], pending={}, unresolved_ownership=dict,
+    )  # fmt: skip
+    failures = []
+    observer.failure = lambda source, error, at: failures.append((source, str(error)))
+    observer.wait_ebpf_answer(timeout_s=0.05)
+    assert failures == [("ebpf", reason)]
+    if raises:
+        failures.clear()
+        observer.wait_ebpf_acknowledgements(timeout_s=0.05)
+        assert failures == [("ebpf", reason)]
 
 
 def _harvest_channel(tmp_path, harvests, final, retired=True, offset=0):

@@ -30,7 +30,9 @@ the serving processes, with the standard library only, and writes:
   server goes away.
 - The terminal record says whether every scrape was complete; the exit status
   is 3 when it was not.
-- Its CPU and the target's `/metrics` cost are measured, not assumed zero.
+- Its CPU and the target's `/metrics` cost are not zero, and the collector
+  does not measure them itself: whoever runs it accounts for them (the e2e
+  harness counts its CPU as a helper of its own kind).
 
 ## Targets and endpoints
 
@@ -82,7 +84,16 @@ Every record has its own sequence.
 ### Failed scrapes and counter resets
 
 A page that fails or parses incompletely gives missing rows for that half
-only, with `partial: true` and the reason.
+only, with `partial: true` and the reason. A series served twice on one page
+is counted (`duplicate_series`) and makes the sample partial: which value is
+meant is unknown.
+
+A target whose page is served whole but never holds a series of its source's
+families, in any scrape of the capture, was not observed (another service on
+the port, or metrics that are off): its status is `no_series_served` and the
+capture is not complete. Scrapes that come before its first series are not a
+gap, and series under labels this collector does not know count as served
+(their fields are unavailable).
 
 A counter that decreases is a discontinuity and starts a new reset generation
 (not a claim that the engine restarted). All records of one sample, of both
@@ -238,6 +249,11 @@ therefore answers **boundary requests**:
 3. It appends a `boundary` record (never changing an earlier one) naming the
    pass's sample IDs, its begin and end instants and each target's
    completeness.
+
+A request noticed before the final scrape is answered by it. A request file
+that does not parse is read again for half a second (a writer that is not
+atomic is still writing it) before it is counted invalid; one that parses and
+is not a request is counted at once.
 
 ### How the harness validates NIXL telemetry
 

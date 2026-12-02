@@ -23,6 +23,15 @@ struct plan {
   u64 start;
   struct kvp_control control;
 };
+static char line_buffer[256];
+static size_t line_used;
+/* Output queue slots one buffer of commands can need: the shortest command
+   ("R 1 1\n") is 6 bytes, so a full buffer holds at most 42, one ack each. */
+#define KVP_COMMAND_ACKS (sizeof(line_buffer) / 6 + 1)
+/* Slots events never take: a buffer's acknowledgements, one loss report and
+   the terminal status. A storm of events then drops events (counted), and
+   commands are still read and answered. */
+#define KVP_RESERVED (KVP_COMMAND_ACKS + STAT_COUNT + 1)
 static char queue[KVP_QUEUE][KVP_RECORD_BYTES];
 static size_t lengths[KVP_QUEUE], head, count, written;
 static u64 output_drops, malformed;
@@ -51,8 +60,7 @@ static int flush(void) {
   return 0;
 }
 static int output(int event, const char *format, ...) {
-  /* Keep one queue slot independent of event pressure for status/terminal. */
-  if (count >= KVP_QUEUE - (event ? 1 : 0)) {
+  if (count >= KVP_QUEUE - (event ? KVP_RESERVED : 0)) {
     if (event) output_drops++;
     return -ENOSPC;
   }
@@ -326,11 +334,6 @@ static int harvest(struct bpf_object *obj, u64 cookie, struct kvp_rejected *seen
   memset(seen, 0, sizeof(*seen));
   return error;
 }
-static char line_buffer[256];
-static size_t line_used;
-/* Output queue slots one buffer of commands can need: the shortest command
-   ("R 1 1\n") is 6 bytes, so a full buffer holds at most 42, one ack each. */
-#define KVP_COMMAND_ACKS (sizeof(line_buffer) / 6 + 1)
 static int command(struct bpf_object *obj, char *line) {
   unsigned long long seq, cookie, admission;
   char extra;

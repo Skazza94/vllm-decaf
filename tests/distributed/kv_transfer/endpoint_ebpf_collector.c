@@ -589,10 +589,16 @@ int main(int argc, char **argv) {
   assert(strstr(queue[0], "\"cookie\":42,\"admission\":7,\"old_state\":1,\"new_state\":7") &&
          strstr(queue[0], "\"value\":10"));
   assert(strstr(queue[0], "usec_shift_3") && lengths[0] < KVP_RECORD_BYTES);
+  /* A storm of events fills the queue up to the slots kept for replies to
+     commands, a loss report and the terminal status: the rest are dropped and
+     counted, and a buffer of commands still has room for its acknowledgements
+     (they are read, not starved). */
   for (unsigned int i = 0; i < KVP_QUEUE + 10; i++) event_row(NULL, &e, sizeof(e));
-  assert(count == KVP_QUEUE - 1 && output_drops == 12);
-  assert(!output(0, "{\"type\":\"end\",\"complete\":false}"));
-  assert(count == KVP_QUEUE);
+  assert(count == KVP_QUEUE - KVP_RESERVED && output_drops == 11 + KVP_RESERVED);
+  assert(KVP_QUEUE - count >= KVP_COMMAND_ACKS + STAT_COUNT + 1);
+  for (unsigned int i = 0; i < KVP_RESERVED; i++)
+    assert(!output(0, "{\"type\":\"end\",\"complete\":false}"));
+  assert(count == KVP_QUEUE && output(0, "{}") == -ENOSPC);
   reset();
   map_diagnostics(obj);
   assert(count == 5 && strstr(queue[0], "\"reported\":false"));

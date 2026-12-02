@@ -750,6 +750,11 @@ class Channel:
         sent = self.pending.pop(seq, None)
         if sent is None and seq in self.expired:
             self.late_acknowledgements += 1
+            # the kernel read and deleted the cookie's rejection counter when
+            # it applied the command, late or not: the count is in this reply
+            # only
+            if (row.get("op") == "A" and row.get("ok")) or row.get("harvested") is True:
+                self._harvested(row)
             return
         if self.inflight.get(cookie) == seq:
             del self.inflight[cookie]

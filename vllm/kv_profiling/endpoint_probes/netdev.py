@@ -27,10 +27,32 @@ def number(path):
     return value
 
 
-def interface(name, root=Path("/sys/class/net")):
+SYSFS_NET = Path("/sys/class/net")
+MAX_DRIVER_STATISTICS = 4096
+
+
+def _in_this_namespace(name, index):
+    """A sysfs mount shows the interfaces of the namespace it was mounted in,
+    which is not this process's after it joined another one: the counters read
+    would be another namespace's interface of the same name."""
+    try:
+        here = socket.if_nametoindex(name)
+    except OSError:
+        here = None
+    if here != index:
+        raise ObservationError(
+            f"interface {name}: {SYSFS_NET} is not this network namespace's "
+            f"(ifindex {index} there, {here} here); mount sysfs in the "
+            "namespace observed"
+        )
+
+
+def interface(name, root=SYSFS_NET):
     component(name)
     base = root / name
     index = number(base / "ifindex")
+    if root is SYSFS_NET:
+        _in_this_namespace(name, index)
     values = {}
     for key in (
         "rx_bytes",
@@ -75,12 +97,17 @@ def driver(name):
 
         info = call(3, 196)
         count = struct.unpack_from("=I", info, 180)[0]
-        if not 0 < count <= 4096:
+        if not 0 < count <= MAX_DRIVER_STATISTICS:
             raise ObservationError(
                 "driver statistic count unavailable or exceeds limit"
             )
-        names = call(0x1B, 12 + count * 32, struct.pack("=II", 1, count))
-        values = call(0x1D, 8 + count * 8, struct.pack("=I", count))
+        # The kernel writes as many entries as the driver has now, whatever
+        # count the request carries: the buffers hold the limit, so a count
+        # that grew since it was read stays inside them (and is refused below).
+        names = call(
+            0x1B, 12 + MAX_DRIVER_STATISTICS * 32, struct.pack("=II", 1, count)
+        )
+        values = call(0x1D, 8 + MAX_DRIVER_STATISTICS * 8, struct.pack("=I", count))
         if (
             struct.unpack_from("=I", names, 8)[0] != count
             or struct.unpack_from("=I", values, 4)[0] != count

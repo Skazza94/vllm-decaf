@@ -45,7 +45,7 @@ class ProbeConfig:
     interrupts: bool = False
     required: list[str] = field(default_factory=list)
     max_sockets: int = 1024
-    queue_rows: int = 512
+    queue_rows: int = 4096
     output_bytes: int = 256 << 20
     ebpf: dict = field(default_factory=dict)
 
@@ -57,7 +57,7 @@ class ProbeConfig:
             if not 0.1 <= value <= 3600:
                 raise ValueError(f"{name} must be in 0.1..3600 seconds")
         integer(self.max_sockets, 1, 1024, "max_sockets")
-        integer(self.queue_rows, 1, 512, "queue_rows")
+        integer(self.queue_rows, 1, 65536, "queue_rows")
         integer(self.output_bytes, 4096, 1 << 30, "output_bytes")
         for name in ("driver_statistics", "qp", "threads", "interrupts"):
             if type(getattr(self, name)) is not bool:

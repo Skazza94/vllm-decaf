@@ -265,6 +265,86 @@ def test_the_terminal_record_says_whether_every_scrape_was_complete(serve, tmp_p
     )
 
 
+def test_a_target_that_never_serves_its_sources_series_is_not_observed(
+    serve, tmp_path
+):
+    """A reachable page of another service (another exporter on the port, or
+    metrics that are off) parses cleanly and holds nothing of the source: the
+    target was not observed, and the capture says so."""
+    other = "# TYPE node_load1 gauge\nnode_load1 0.5\n"
+    summary, cap = one_scrape(tmp_path, [target(serve(page=other))])
+    assert summary["status"] == {"prefill-0": "no_series_served"}
+    assert summary["reasons"] == ["no_series_served"]
+    assert cap["end"]["complete"] is False and summary["observation_complete"] is False
+    # One that serves them later was observed: early empty samples are not a gap.
+    pages = iter([other, PAGE, PAGE])
+    summary, _ = one_scrape(
+        tmp_path / "later", [target(serve(page=lambda: next(pages, PAGE)))]
+    )
+    assert summary["status"] == {"prefill-0": "ok"}
+    assert summary["observation_complete"] is True
+
+
+def test_a_series_served_twice_and_escaped_labels_are_read_as_written():
+    """One series twice on a page is counted (which value is meant is
+    unknown); a label value's escapes are the exposition format's."""
+    page = (
+        'tent_write_bytes_total{transport="tcp"} 1\n'
+        'tent_write_bytes_total{transport="tcp"} 2\n'
+        'tent_read_bytes_total{transport="a\\\\b\\"c\\nd"} 3\n'
+    )
+    series, problems = collector.parse(page, limits())
+    assert problems["duplicate_series"] == 1
+    assert ("tent_read_bytes_total", (("transport", 'a\\b"c\nd'),)) in series
+
+
+def test_a_request_being_written_is_retried_and_the_last_pass_answers(
+    serve, tmp_path, monkeypatch
+):
+    """A boundary request whose file does not parse yet (a writer that is not
+    atomic) is read again, not counted invalid at once; a request noticed
+    before the final pass is answered by it."""
+    requests = tmp_path / "requests"
+    requests.mkdir()
+    boundaries = collector.Boundaries(requests)
+    (requests / "a.json").write_text('{"name": "wor')
+    assert boundaries.poll() is False and boundaries.invalid == 0
+    (requests / "a.json").write_text('{"name": "workload_begin"}')
+    assert boundaries.poll() is True and boundaries.invalid == 0
+    # One that stays unreadable is counted, once, after the grace.
+    (requests / "b.json").write_text("{")
+    boundaries.poll()
+    monkeypatch.setattr(collector, "REQUEST_GRACE_S", 0.0)
+    boundaries.poll()
+    boundaries.poll()
+    assert boundaries.invalid == 1
+    # Stopped before any periodic pass: the request (noticed after the first
+    # pass began) is answered by the final one.
+    stop = threading.Event()
+    stop.set()
+    final = collector.Boundaries(tmp_path / "final")
+    (tmp_path / "final").mkdir()
+    polls = []
+
+    def late(original=final.poll):
+        polls.append(1)
+        if len(polls) == 2:  # before the final pass
+            (tmp_path / "final" / "end.json").write_text('{"name": "workload_end"}')
+        return original()
+
+    monkeypatch.setattr(final, "poll", late)
+    collector.run(
+        limits(), [target(serve())], tmp_path / "out", str(uuid4()), stop,
+        boundaries=final,
+    )  # fmt: skip
+    rows = [
+        json.loads(line)
+        for line in summary_path(tmp_path / "out").read_text().splitlines()
+    ]
+    (marker,) = [r for r in rows if r["type"] == "boundary"]
+    assert marker["request_id"] == "end" and marker["pass"]["complete"] is True
+
+
 # ------------------------------------------------------- missing, partial and empty
 def test_an_empty_page_is_missing_rows_for_both_halves_never_complete_records(
     serve, tmp_path

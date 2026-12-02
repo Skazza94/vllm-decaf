@@ -75,6 +75,8 @@ def decode_socket(body):
     info = attrs.get(2, b"")
     timer, inode = body[2], struct.unpack_from("=I", body, 68)[0]
     kind = record_kind(state, timer, inode, attrs)
+    receive, send = struct.unpack_from("=II", body, 56)
+    listening = state == 10
     return {
         "family": family,
         "protocol": "tcp",
@@ -89,8 +91,12 @@ def decode_socket(body):
         "ifindex": struct.unpack_from("=I", body, 40)[0],
         "cookie": None if cookie == (0xFFFFFFFF, 0xFFFFFFFF) else list(cookie),
         "inode": struct.unpack_from("=I", body, 68)[0],
-        "receive_queue_bytes": struct.unpack_from("=I", body, 56)[0],
-        "send_queue_bytes": struct.unpack_from("=I", body, 60)[0],
+        # inet_diag's two queue words: bytes queued, or for a listening
+        # socket its accept queue's length and limit
+        "receive_queue_bytes": None if listening else receive,
+        "send_queue_bytes": None if listening else send,
+        "accept_queue": receive if listening else None,
+        "accept_queue_limit": send if listening else None,
         "tcp_info_length": len(info),
         "fields": tcp_info(info),
     }

@@ -31,7 +31,10 @@ from .netlink import ObservationError, query
 from .tcp import decode_socket
 
 OWNER_ROLES = ("scheduler", "worker")
-ALL_STATES = 0xFFF  # every TCP state, LISTEN included
+# Every TCP state a process can own a socket in, LISTEN included. Not
+# SYN_RECV (3) or TIME_WAIT (6): request and time-wait sockets have no inode,
+# so no owner, and a busy namespace holds enough of them to use up a scan.
+OWNED_STATES = 0xFFF & ~((1 << 3) | (1 << 6))
 TCP_INFO_EXTENSION = 1 << (2 - 1)  # INET_DIAG_INFO
 LISTEN = 10
 FROZEN = ("start_ticks", "net_namespace", "pid_namespace")
@@ -170,10 +173,10 @@ def _owner_identities(pid: int, identities: list) -> list:
     )
 
 
-def _dump(budget: Budget, unavailable: list) -> list[dict]:
-    """Every TCP socket of this network namespace, with TCP_INFO. A family
-    the kernel reports unsupported (``EAFNOSUPPORT``) is skipped and named in
-    ``unavailable``.
+def _dump(budget: Budget, unavailable: list, states=OWNED_STATES) -> list[dict]:
+    """The TCP sockets of this network namespace in ``states`` (those a
+    process can own), with TCP_INFO. A family the kernel reports unsupported
+    (``EAFNOSUPPORT``) is skipped and named in ``unavailable``.
 
     Raises:
         ObservationError, OSError: an incomplete dump.
@@ -183,7 +186,7 @@ def _dump(budget: Budget, unavailable: list) -> list[dict]:
     for family in (socket.AF_INET, socket.AF_INET6):
         sockid = bytes(40) + struct.pack("=II", 0xFFFFFFFF, 0xFFFFFFFF)
         payload = (
-            struct.pack("=BBBBI", family, 6, TCP_INFO_EXTENSION, 0, ALL_STATES) + sockid
+            struct.pack("=BBBBI", family, 6, TCP_INFO_EXTENSION, 0, states) + sockid
         )
         try:
             for body in query(4, 20, payload, deadline=budget.deadline):

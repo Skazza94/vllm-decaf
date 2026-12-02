@@ -47,7 +47,7 @@ endpoint allowlists. An unknown key is refused.
 | `threads`, `interrupts` | false | booleans |
 | `max_threads` | 256 | 1..1024 |
 | `max_sockets` | 1024 | 1..1024 (it can only be lowered) |
-| `queue_rows` | 512 | 1..512 (it can only be lowered) |
+| `queue_rows` | 4096 | 1..65536; a TCP sample queues one row per owned socket, so keep it above `max_sockets` |
 | `output_bytes` | 256 MiB | 4096 bytes..1 GiB |
 | `ebpf` | `{}` (off) | see [Opt-in TCP eBPF events](#opt-in-tcp-ebpf-events); disabled, only `enabled: false` |
 | `required` | `[]` | enabled sources among `ebpf`, `tcp`, `netdev`, `driver`, `rdma`, `qp`, `threads`, `interrupts` |
@@ -155,9 +155,12 @@ observed.
 The kernel reports request sockets (`SYN_RECV`, timer 1) and time-wait sockets
 (`FIN_WAIT2` or `TIME_WAIT` after close, timer 3) as compact records: inode 0
 and no `TCP_INFO` (at most `INET_DIAG_MARK`, for a reader with
-`CAP_NET_ADMIN`). They are recorded as `record: request` or `time_wait`, with
-`tcp_info_expected: false`. A required TCP source fails only when a full socket
-lacks `TCP_INFO`.
+`CAP_NET_ADMIN`). With no inode they have no owner, so they are never admitted
+or sampled, and the discovery dump does not ask for the `SYN_RECV` and
+`TIME_WAIT` states: a namespace holding many of them does not use up a scan.
+One the kernel still returns (a time-wait socket in `FIN_WAIT2`) is classified
+(`record: time_wait`, `tcp_info_expected: false`) and skipped. A required TCP
+source fails only when a full socket lacks `TCP_INFO`.
 
 #### Incomplete scans and owner changes
 
@@ -250,6 +253,10 @@ directly, run it as a sidecar, or let the e2e harness launch it.
 ### Endpoint requirements
 
 - **Namespaces:** share the endpoint network and PID namespaces.
+- **sysfs:** interface counters are read from `/sys/class/net`, which shows the
+  network namespace it was mounted in. A sidecar container has its own mount;
+  a process that only joined the namespace does not, and an interface whose
+  index there is not this namespace's is refused, not read as the endpoint's.
 - **CPU isolation:** mandatory for all probe configurations, including
   netdev-only and RDMA-only. The observer's `cpus` must be disjoint from the
   serving CPUs (see the config fields below).
@@ -321,6 +328,8 @@ observer code that ran (`code_sha256`).
 
 The observer freezes the identities of **every** expected frontend, scheduler
 and worker capture on that endpoint when it starts, and refuses any other set.
+A collector's or another observer's capture recorded in the same directory is
+not one of them and is left aside.
 The harness expects one frontend per local DP rank, one scheduler per local
 engine and one worker per local rank.
 
@@ -505,6 +514,9 @@ TCP uses socket cookies and five-tuples.
 - `TCP_INFO` tail fields absent on an older kernel are unavailable, not zero.
 - Queue bytes, retransmission gauges/counters, RTT/variance, cwnd and rate
   sentinels remain distinct.
+- A listening socket has no queued bytes: the kernel's two queue words are
+  its accept queue's length and limit (`accept_queue`, `accept_queue_limit`),
+  and `receive_queue_bytes` and `send_queue_bytes` are null.
 - Polling cannot observe every short-lived connection; empty snapshots and
   disappearances are explicit.
 - Dump interruption, byte/socket limits and timeouts are not complete empty
@@ -521,7 +533,8 @@ TCP uses socket cookies and five-tuples.
   are unavailable, not fabricated.
 - Refresh `lifespan` is configuration, never written or counted as traffic.
 - Optional QP identities are snapshots: QPN reuse between samples is not
-  excluded.
+  excluded. They are read from the kernel's RDMA netlink by the device's index
+  in its device list; a device the kernel does not list is a source failure.
 
 On real nodes the RDMA port's data counters were checked against the KV bytes
 the connectors moved over RDMA, and stayed near zero for KV moved over TCP.
@@ -540,8 +553,9 @@ different clock domains before comparing times.
 ### Bounds, gaps and overhead
 
 The observer bounds sockets (1,024), interfaces/ports (eight each), driver
-statistics (4,096), netlink dumps (4 MiB), queued rows (512 × 16 KiB), output
-size and polling rates. Large counter sets are chunked.
+statistics (4,096), netlink dumps (4 MiB), queued rows (4,096 by default, 16
+KiB each), `/proc/interrupts` (64 MiB), output size and polling rates. Large
+counter sets are chunked.
 
 It skips missed ticks rather than catching up, records gaps/loss and never
 fabricates completeness. Final manifests retain observer CPU/RSS accounting
@@ -793,14 +807,20 @@ The observer's main thread handles the queued rows in order, in batches of
   would leave the whole capture incomplete.
 - A writer that has failed holds nothing back: its rows are dropped and
   counted, its capture already incomplete.
+- The collector keeps room in its output queue for its replies to commands, a
+  loss report and its terminal status: events never take it. A storm then
+  drops events, counted, while commands are still read and acknowledged.
 
 ### Readiness, clean runs and loss
 
 The observer waits, bounded (10 s), for the collector's first answer (ready, or
 a status that it is unavailable). It marks its capture `ready` in its manifest,
 the signal a controller waits for, after that answer or when the bound expires.
-A collector still starting at the bound is `not_ready`: a failure when eBPF is
-required, even if it answers later.
+A collector still starting at the bound is `not_ready_within_deadline`: a
+failure when eBPF is required, even if it answers later. One that exited
+without answering is `exited_before_answering` (what it wrote before exiting,
+its refusal, is read first), and an answer that cannot be read leaves eBPF
+unavailable with that error; neither stops the observer.
 
 The endpoint capture can close cleanly with partial eBPF coverage. Only owned
 sockets' events are captured: an observer whose inventory has no scheduler or
@@ -904,7 +924,7 @@ Four programs/links, 256-byte binary events, 2 KiB native JSON records and a
 4,096-row native output queue are bounded. Ring reservation never waits; full
 ring/output queues count drops and mark coverage partial. Storms can lose
 events; rarity is not guaranteed. The existing common envelope keeps separate
-16 KiB/512-row writer limits.
+writer limits (16 KiB a row, `queue_rows` rows).
 
 ### Shutdown
 
