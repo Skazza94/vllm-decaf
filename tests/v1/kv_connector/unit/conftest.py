@@ -25,3 +25,17 @@ def _mock_cpu_backend_block_sizes(monkeypatch):
         "get_supported_kernel_block_sizes",
         staticmethod(lambda kv_cache_spec=None: [MultipleOf(16)]),
     )
+
+
+@pytest.fixture(autouse=True)
+def _restore_tent_selection():
+    """The managed Mooncake bindings select TENT in the process environment
+    (MC_USE_TENT): put it back after each test."""
+    import os
+
+    before = os.environ.get("MC_USE_TENT")
+    yield
+    if before is None:
+        os.environ.pop("MC_USE_TENT", None)
+    else:
+        os.environ["MC_USE_TENT"] = before

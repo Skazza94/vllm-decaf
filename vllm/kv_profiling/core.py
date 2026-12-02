@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from .config import NetworkProfilerConfig
+from .config import NetworkProfilerConfig, helper_command
 from .sink import FINISHED, OUTPUT_FAILED, RUNNING, remove_staging
 
 
@@ -196,16 +196,16 @@ class ProcessRecorder:
         if self.writer is not None and self.writer.poll() is None:
             raise RuntimeError("writer is still alive")
         self.native.set_writer_state(0)
+        command, environment = helper_command("vllm.kv_profiling.sink")
         self.writer = subprocess.Popen(
             [
-                sys.executable,
-                "-m",
-                "vllm.kv_profiling.sink",
+                *command,
                 str(self.ring_dir),
                 str(self.output_dir),
                 self.config.flush,
                 str(self.config.batch_records),
             ],
+            env=environment,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

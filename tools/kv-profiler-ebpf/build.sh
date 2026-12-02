@@ -15,7 +15,7 @@ multiarch=${multiarch/-pc/}
 "$prefix/bin/clang" -O2 -g -Wall -Werror -I"$prefix/include" -I"$src" \
   "$src/collector.c" "$prefix/lib/libbpf.a" -l:libelf.so.1 -lz -o "$output/collector"
 cp "$src/limits.json" "$output/limits.json"
-/opt/venv/bin/python - "$output" "$src" <<'MANIFEST'
+"${PYTHON:-/opt/venv/bin/python}" - "$output" "$src" <<'MANIFEST'
 from pathlib import Path
 import hashlib,json,sys
 root,src=map(Path,sys.argv[1:])

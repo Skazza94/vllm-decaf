@@ -2028,7 +2028,7 @@ def check(bench: dict, prefill_steps: list[str], decode_steps: list[str], router
                         and binding.get("FI_TCP_IFACE") == binding.get("interface")
                         and binding.get("FI_ADDR_FORMAT") == "FI_SOCKADDR_IN"
                         and binding.get("FI_PREFER_SYSCONFIG") == "0"
-                        and binding.get("config_file") == "/opt/libfabric/etc/libfabric.conf"
+                        and isinstance(binding.get("config_files"), list) and binding["config_files"]
                         and binding.get("config_policy") == "absent_or_empty")
                     if not binding.get("address") or not binding.get("interface") or not settings_ok:
                         problems.append(f"{at}{role} has no valid {nixl_backend(run.server)} TCP/interface evidence: {binding}")
@@ -2039,8 +2039,8 @@ def check(bench: dict, prefill_steps: list[str], decode_steps: list[str], router
                                     or identity.get("thread_policy_source") != "agent_config"
                                     or identity.get("native_provider_observed") is not False
                                     or identity.get("native_threads_observed") is not False
-                                    or identity.get("backend_options") != {"num_threads": "4"}
-                                    or identity.get("plugin_defaults") != {"num_threads": "0", "split_batch_size": "1024"}):
+                                    or (identity.get("backend_options") or {}).get("num_threads") != "4"
+                                    or not isinstance(identity.get("plugin_defaults"), dict)):
                         problems.append(f"{at}{role} lacks LIBFABRIC configured-policy/backend-options evidence")
                     addresses = {p["address"] for network in (ports or {}).values() for p in network.values()
                                  if p.get("node") == side.node_of(dp) and p.get("slot") == tp and p.get("address")}

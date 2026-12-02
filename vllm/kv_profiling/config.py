@@ -28,6 +28,26 @@ def _endpoint(value, name: str) -> tuple[str, int]:
     return host, int(port)
 
 
+def helper_command(module: str) -> tuple[list[str], dict[str, str]]:
+    """The command prefix and environment that run ``module`` in a helper
+    process with the ``vllm`` package this process imported. ``-m`` alone puts
+    the working directory first on the helper's import path, so a server
+    started from a directory holding another ``vllm`` tree would run that one:
+    ``-P`` keeps the working directory off it, and this package's own location
+    leads ``PYTHONPATH``."""
+    import os
+    import sys
+
+    import vllm
+
+    root = str(Path(vllm.__file__).resolve().parent.parent)
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = os.pathsep.join(
+        entry for entry in (root, environment.get("PYTHONPATH")) if entry
+    )
+    return [sys.executable, "-P", "-m", module], environment
+
+
 @dataclass(frozen=True)
 class NetworkProfilerConfig:
     level: str = "off"

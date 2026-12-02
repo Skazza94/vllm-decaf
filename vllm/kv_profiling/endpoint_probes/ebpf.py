@@ -500,14 +500,20 @@ class Channel:
         if self.namespaces is None:
             self.namespaces = {"net": os.readlink("/proc/self/ns/net")}
             # Time namespaces are optional kernel metadata, not load eligibility.
-            with contextlib.suppress(OSError):
+            try:
                 self.time_namespace = os.readlink("/proc/self/ns/time")
                 self.namespaces["time"] = self.time_namespace
-            # Without conversion, retain raw kernel time and leave joins unaligned.
-            with contextlib.suppress(OSError, ValueError):
-                self.monotonic_offset = read_offsets("/proc/self/timens_offsets")[
-                    "monotonic"
-                ]
+            except OSError:
+                # a kernel without time namespaces: every process reads the
+                # host's monotonic clock, the kernel's own
+                self.monotonic_offset = 0
+            else:
+                # Without conversion, retain raw kernel time and leave joins
+                # unaligned.
+                with contextlib.suppress(OSError, ValueError):
+                    self.monotonic_offset = read_offsets("/proc/self/timens_offsets")[
+                        "monotonic"
+                    ]
         os.set_blocking(self.child.stdin.fileno(), False)
         for stream in (self.child.stdout, self.child.stderr):
             os.set_blocking(stream.fileno(), False)
@@ -998,7 +1004,14 @@ class Channel:
                         # its pipes may have closed: the error stands
                         self.error = self.error or error
                         self.fail("native_output_incomplete")
-            if self.child.returncode not in (0, 2, None):
+            if (
+                self.child.returncode in (126, 127)
+                and self.status.get("type") != "status"
+            ):
+                # it never ran: not executable here, or the loader found no
+                # libelf, zlib or C library it was built against
+                self.fail("native_collector_not_executable")
+            elif self.child.returncode not in (0, 2, None):
                 self.fail("native_collector_failure")
             if (
                 self.child.returncode == 2

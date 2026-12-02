@@ -4191,6 +4191,32 @@ def test_tcp_runs_keep_tents_rdma_off_and_its_other_settings(monkeypatch):
     assert conf["transports"] == {"hp_tcp": {"enable": True}, "rdma": {"enable": False}}
 
 
+@pytest.mark.parametrize(
+    "preset, expected",
+    [
+        ({}, {"MC_USE_TENT": "1"}),
+        # TENT is selected by either variable's presence, whatever its value
+        ({"MC_USE_TENT": "0"}, {"MC_USE_TENT": "0"}),
+        ({"MC_USE_TEV1": "1"}, {"MC_USE_TEV1": "1"}),
+    ],
+)
+def test_tcp_runs_select_tent_whose_configuration_they_manage(
+    monkeypatch, preset, expected
+):
+    """The managed TCP binding writes TENT's configuration, so it selects TENT
+    itself: without MC_USE_TENT or MC_USE_TEV1 the classic engine would run
+    and ignore that configuration. A selection already made is kept."""
+    for name in ("MC_USE_TENT", "MC_USE_TEV1", tent_config.ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    for name, value in preset.items():
+        monkeypatch.setenv(name, value)
+    rank_kv.keep_tent_tcp()
+    selected = {n: os.environ[n] for n in ("MC_USE_TENT", "MC_USE_TEV1")
+                if n in os.environ}  # fmt: skip
+    assert selected == expected
+
+
 def test_a_worker_uses_its_rank_address(monkeypatch):
     """TP rank 1 of 2 with its own address: its host and TENT's hp_tcp."""
     monkeypatch.setenv(tent_config.ENV, json.dumps({"rpc_server_hostname": "10.100.0.1"}))

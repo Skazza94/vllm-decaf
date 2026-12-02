@@ -19,21 +19,27 @@ REMOTE_AGENT_STALL_S = 30.0
 
 
 def tcp_interface(address: str, backend: str) -> str:
-    """Resolve one non-loopback IPv4 address without accepting aliases."""
-    interfaces = psutil.net_if_addrs()
-    matches = [
-        name
-        for name, addrs in interfaces.items()
-        if any(a.family == socket.AF_INET and a.address == address for a in addrs)
-    ]
+    """Resolve one non-loopback IPv4 address without accepting aliases. A
+    labelled secondary address is listed under ``<interface>:<label>``: it is
+    an alias of its interface, never a device of its own."""
+    interfaces: dict[str, list[str]] = {}
+    for name, addrs in psutil.net_if_addrs().items():
+        interfaces.setdefault(name.split(":", 1)[0], []).extend(
+            a.address for a in addrs if a.family == socket.AF_INET
+        )
+    matches = [name for name, ipv4 in interfaces.items() if address in ipv4]
     if len(matches) != 1:
         raise ValueError(
             f"{backend}/TCP address {address} needs one unique local interface: "
             f"{matches}"
         )
     interface = matches[0]
-    ipv4 = [a.address for a in interfaces[interface] if a.family == socket.AF_INET]
-    if ipv4 != [address] or address.startswith("127."):
+    ipv4 = interfaces[interface]
+    stats = psutil.net_if_stats().get(interface)
+    loopback = address.startswith("127.") or (
+        "loopback" in (getattr(stats, "flags", None) or "").split(",")
+    )
+    if ipv4 != [address] or loopback:
         raise ValueError(
             f"{backend}/TCP interface {interface} has ambiguous/loopback "
             f"IPv4 addresses: {ipv4}"
@@ -109,12 +115,12 @@ def agent_evidence(agent, requested: list[str], binding: dict | None) -> dict:
             from .simulated_libfabric import validate_libfabric_binding
 
             validate_libfabric_binding(binding)
+            # the option this binding sets; a NIXL release may report others,
+            # which are recorded, not required
             options = agent.get_backend_params("LIBFABRIC")
-            if options != {"num_threads": "4"}:
+            if options.get("num_threads") != "4":
                 raise ValueError(f"Unexpected managed LIBFABRIC options: {options}")
             defaults = agent.get_plugin_params("LIBFABRIC")
-            if defaults != {"num_threads": "0", "split_batch_size": "1024"}:
-                raise ValueError(f"Unexpected LIBFABRIC plugin defaults: {defaults}")
             return {
                 "backends": sorted(initialized),
                 "binding": binding,

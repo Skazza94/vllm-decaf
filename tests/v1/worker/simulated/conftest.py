@@ -25,3 +25,17 @@ def ds_conv_layout(monkeypatch):
     yield use
     monkeypatch.delenv("VLLM_SSM_CONV_STATE_LAYOUT", raising=False)
     clear()
+
+
+@pytest.fixture(autouse=True)
+def _restore_tent_selection():
+    """The managed Mooncake bindings select TENT in the process environment
+    (MC_USE_TENT): put it back after each test."""
+    import os
+
+    before = os.environ.get("MC_USE_TENT")
+    yield
+    if before is None:
+        os.environ.pop("MC_USE_TENT", None)
+    else:
+        os.environ["MC_USE_TENT"] = before

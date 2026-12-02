@@ -8,7 +8,9 @@ artifacts inside it with `tools/kv-profiler-ebpf/build.sh` (see the profiler
 guide's endpoint observer page, `docs/observability/kv_profiler/observer.md`,
 "Opt-in TCP eBPF events"). The
 image is for building only: the artifacts it produces run without it, and target
-BTF kernels from 5.15 upward.
+BTF kernels from 5.15 upward. The collector is linked dynamically: wherever it
+runs it needs `libelf.so.1`, `libz.so.1` and a C library at least as new as
+the base image's.
 
 ## What it contains
 

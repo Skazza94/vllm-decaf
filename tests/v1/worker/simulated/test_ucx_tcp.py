@@ -83,6 +83,8 @@ def test_missing_duplicate_and_alias_addresses_fail(monkeypatch, libfabric, back
         {},
         {"kv0": ["10.110.0.1"], "kv1": ["10.110.0.1"]},
         {"kv0": ["10.110.0.1", "10.110.0.2"]},
+        # a labelled secondary address is an alias of kv0, not a device
+        {"kv0": ["10.110.0.2"], "kv0:1": ["10.110.0.1"]},
     ):
         monkeypatch.setattr(
             "psutil.net_if_addrs",
@@ -171,7 +173,10 @@ def libfabric(monkeypatch, tmp_path):
     for key in list(os.environ):
         if key.startswith(("FI_", "NIXL_LIBFABRIC_")):
             monkeypatch.delenv(key)
-    monkeypatch.setattr(module, "LIBFABRIC_CONFIG", tmp_path / "libfabric.conf")
+    # the one system configuration this test's libfabric would read
+    config = tmp_path / "libfabric.conf"
+    monkeypatch.setattr(module, "LIBFABRIC_CONFIG", config, raising=False)
+    monkeypatch.setattr(module, "config_files", lambda libraries=(): [str(config)])
     nicstat = next(iter(psutil.net_if_stats().values()))._replace(
         isup=True, flags="up,running"
     )
@@ -293,17 +298,22 @@ def test_libfabric_loaded_library_requires_prior_preparation(libfabric, monkeypa
 
     read_text = Path.read_text
 
+    mapped = ["/opt/libfabric/lib/libfabric.so.1"]
+
     def maps(path, *args, **kwargs):
         return (
-            "/opt/libfabric/lib/libfabric.so.1"
+            f"7f00-7f10 r-xp 00000000 08:01 1                    {mapped[0]}\n"
             if str(path) == "/proc/self/maps"
             else read_text(path, *args, **kwargs)
         )
 
     monkeypatch.setattr(Path, "read_text", maps)
-    with pytest.raises(ValueError, match="loaded before"):
-        libfabric.bind_libfabric_tcp("10.110.0.1", {})
-    assert "FI_PROVIDER" not in os.environ
+    # a system install, or a wheel's bundled copy under a hashed name
+    for path in (mapped[0], "/venv/nixl.libs/libfabric-0a1b2c3d.so.1.28.0"):
+        mapped[0] = path
+        with pytest.raises(ValueError, match="loaded before"):
+            libfabric.bind_libfabric_tcp("10.110.0.1", {})
+        assert "FI_PROVIDER" not in os.environ
 
     monkeypatch.setattr(Path, "read_text", read_text)
     binding = libfabric.bind_libfabric_tcp("10.110.0.1", {})
@@ -321,11 +331,63 @@ def test_libfabric_diagnostics_and_post_construction_tampering(libfabric, monkey
         libfabric.validate_libfabric_binding(binding)
 
 
+def test_libfabric_config_candidates_follow_the_library_not_one_image(
+    monkeypatch, tmp_path
+):
+    """A libfabric reads libfabric.conf from its build's sysconfdir: /etc for a
+    distribution's build, <prefix>/etc for one installed under a prefix (found
+    on the loader's path before it loads, from the mapped library after)."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import simulated_libfabric
+
+    prefix = tmp_path / "prefix"
+    (prefix / "lib").mkdir(parents=True)
+    (prefix / "lib" / "libfabric.so.1").write_bytes(b"")
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("LD_LIBRARY_PATH", f"{other}:{prefix}/lib")
+    assert simulated_libfabric.config_files() == sorted(
+        ["/etc/libfabric.conf", str(prefix / "etc" / "libfabric.conf")]
+    )
+    monkeypatch.delenv("LD_LIBRARY_PATH")
+    assert simulated_libfabric.config_files() == ["/etc/libfabric.conf"]
+    loaded = ["/venv/nixl.libs/libfabric-0a1b2c3d.so.1"]
+    assert simulated_libfabric.config_files(loaded) == [
+        "/etc/libfabric.conf",
+        "/venv/etc/libfabric.conf",
+    ]
+
+
+def test_libfabric_accepts_an_interface_whose_flags_psutil_does_not_report(
+    libfabric, monkeypatch
+):
+    """Older psutil versions report no interface flags: RUNNING is then not
+    known, and an interface that is up is taken."""
+    monkeypatch.setattr("psutil.net_if_stats", lambda: {"kv0": NS(isup=True)})
+    assert libfabric.bind_libfabric_tcp("10.110.0.1", {})["interface"] == "kv0"
+
+
+def test_libfabric_takes_parameters_another_nixl_release_reports(libfabric):
+    """Only the option the binding sets is required: a NIXL release reporting
+    more backend parameters or other plugin defaults still starts, and they
+    are recorded."""
+    binding = libfabric.bind_libfabric_tcp("10.110.0.1", {})
+    evidence = agent_evidence(
+        NS(
+            backends={"LIBFABRIC": object()},
+            get_backend_params=lambda _: {"num_threads": "4", "new_option": "x"},
+            get_plugin_params=lambda _: {"num_threads": "0", "new_default": "y"},
+        ),
+        ["LIBFABRIC"],
+        binding,
+    )
+    assert evidence["backend_options"] == {"num_threads": "4", "new_option": "x"}
+    assert evidence["plugin_defaults"] == {"num_threads": "0", "new_default": "y"}
+
+
 @pytest.mark.parametrize(
     "options",
     [
         {"num_threads": "0", "split_batch_size": "1024"},
-        {"num_threads": "4", "split_batch_size": "2048"},
         {},
     ],
 )

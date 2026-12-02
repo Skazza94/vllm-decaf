@@ -724,6 +724,24 @@ def test_synthetic_read_windows_have_only_qualified_flow_candidates(
         [core.output_dir / "events.jsonl"], [tmp_path / "probe/events.jsonl"]
     )
     assert len(result) == 1
+    if not unaligned:
+        # A kernel without time namespaces records none: both captures still
+        # read the host's one monotonic clock, and the join is the same.
+        bare = []
+        for index, path in enumerate(
+            (core.output_dir / "events.jsonl", tmp_path / "probe/events.jsonl")
+        ):
+            head, *rest = path.read_text().splitlines()
+            copy = tmp_path / f"no-time-namespace-{index}" / "events.jsonl"
+            copy.parent.mkdir()
+            copy.write_text(
+                "\n".join([json.dumps({**json.loads(head), "time_namespace": None}),
+                           *rest]) + "\n"
+            )  # fmt: skip
+            bare.append(copy)
+        (again,) = candidates(bare[:1], bare[1:])
+        assert again["association"] == result[0]["association"]
+        assert "unaligned_clocks" not in again["reasons"]
     assert result[0]["association"] == (
         "unmatched"
         if unaligned
@@ -1690,8 +1708,34 @@ def test_ebpf_optional_observer_cannot_pass_with_unread_or_lost_failure_at_shutd
         owner.wait(10)
 
 
-def test_ebpf_missing_time_namespace_metadata_keeps_raw_events(tmp_path, monkeypatch):
-    """Optional proc metadata cannot prevent capture on a BTF kernel."""
+def test_a_collector_that_cannot_execute_is_named(tmp_path):
+    """A collector the loader cannot start (exit 126 or 127, no status row:
+    not executable here, or no libelf, zlib or C library it was built against)
+    is reported as such, not as a generic failure."""
+    from vllm.kv_profiling.endpoint_probes.ebpf import Channel
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", "raise SystemExit(127)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    channel = Channel(child, tmp_path)
+    writer = Writer(tmp_path / "writer", metadata(), ProbeConfig())
+    wait_for(lambda: not channel.running())
+    result = channel.stop(writer)
+    assert result["native_exit"] == 127
+    assert channel.status["reason"] == "native_collector_not_executable"
+
+
+@pytest.mark.parametrize("time_namespaces", [False, True])
+def test_ebpf_missing_time_namespace_metadata_keeps_raw_events(
+    tmp_path, monkeypatch, time_namespaces
+):
+    """Optional proc metadata cannot prevent capture on a BTF kernel. A kernel
+    without time namespaces has one monotonic clock, the kernel's own: its
+    event times convert with a zero offset. With time namespaces but an
+    unreadable offset, they stay unconverted."""
     from vllm.kv_profiling.endpoint_probes.ebpf import Channel
 
     capture_metadata = metadata()
@@ -1699,6 +1743,8 @@ def test_ebpf_missing_time_namespace_metadata_keeps_raw_events(tmp_path, monkeyp
 
     def readlink(path, *args, **kwargs):
         if str(path) == "/proc/self/ns/time":
+            if time_namespaces:
+                return "time:[4026531834]"
             raise FileNotFoundError("time namespaces not configured")
         return real_readlink(path, *args, **kwargs)
 
@@ -1727,7 +1773,7 @@ def test_ebpf_missing_time_namespace_metadata_keeps_raw_events(tmp_path, monkeyp
     try:
         wait_for(lambda: captured.extend(channel.poll(writer, 0.01)) or bool(captured))
         assert captured == [row] and captured[0]["timestamp_ns"] == 10
-        assert channel.monotonic_offset is None
+        assert channel.monotonic_offset == (None if time_namespaces else 0)
         result = channel.stop(writer)
         assert result["native_exit"] == 0 and result["complete"] is False
     finally:

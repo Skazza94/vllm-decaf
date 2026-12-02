@@ -448,12 +448,16 @@ address per rank, so each rank can use a NIC of its own.
 | `["LIBFABRIC"]` | The direct `tcp` provider, IPv4 only | `rank_addresses`, even for TP1; the interface UP and RUNNING. |
 
 - For UCX and LIBFABRIC, the selected IPv4 address must identify one
-  non-loopback interface without IPv4 aliases. The CPU image ships the UCX,
+  non-loopback interface without IPv4 aliases (a labelled secondary address,
+  `eth0:1`, is an alias of `eth0`). The CPU image ships the UCX,
   LIBFABRIC and MOONCAKE plugins; the harness in `tools/e2e` selects them with
   `server.nixl_backend: ucx` or `libfabric`, keeping `mooncake` as its default.
 - **Managed LIBFABRIC** sets provider and interface policy before loading the
-  native library. It requires `/opt/libfabric/etc/libfabric.conf` to be absent
-  or empty, and refuses configuration or provider overrides and rebinding a
+  native library. It requires libfabric's system configuration to be absent or
+  empty: `libfabric.conf` in `/etc` and in `<prefix>/etc` of each libfabric on
+  the loader's path, then beside the library that was loaded (the files
+  checked are logged as `config_files`). It refuses configuration or provider
+  overrides and rebinding a
   process to another interface (`FI_LOG_LEVEL`, `FI_LOG_PROV` and
   `FI_LOG_SUBSYS` are allowed for diagnostics). Its agent config uses four
   posting threads and background progress; these configured values do not
@@ -464,8 +468,12 @@ address per rank, so each rank can use a NIC of its own.
   binding is the environment set before the agent is created; the native
   transport and device selection is not observed
   (`native_transport_observed: false` for UCX).
-- **Managed TCP keeps TENT's RDMA transport disabled** (TENT enables it on any
-  RDMA NIC it sees) and refuses an `MC_TENT_CONF` that enables it.
+- **Managed TCP selects TENT and keeps its RDMA transport disabled.** Mooncake's
+  Transfer Engine uses TENT when `MC_USE_TENT` or `MC_USE_TEV1` is present;
+  with neither set the simulator sets `MC_USE_TENT=1`, since the bindings above
+  are TENT's configuration and the classic engine would ignore them. TENT
+  enables RDMA on any RDMA NIC it sees, so an `MC_TENT_CONF` that enables it is
+  refused.
 
 ### RDMA
 

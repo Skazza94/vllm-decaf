@@ -10,7 +10,6 @@ import select
 import socket
 import struct
 import subprocess
-import sys
 import time
 from dataclasses import asdict, dataclass
 from fractions import Fraction
@@ -378,11 +377,12 @@ class ClockServer:
         receive = send = None
         try:
             receive, send = os.pipe()
+            from .config import helper_command
+
+            command, environment = helper_command("vllm.kv_profiling.clock")
             self.process = subprocess.Popen(
                 [
-                    sys.executable,
-                    "-m",
-                    "vllm.kv_profiling.clock",
+                    *command,
                     str(self.socket.fileno()),
                     self.run_id,
                     self.generation,
@@ -390,6 +390,7 @@ class ClockServer:
                     str(send),
                     str(os.getpid()),
                 ],
+                env=environment,
                 pass_fds=(self.socket.fileno(), send),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,

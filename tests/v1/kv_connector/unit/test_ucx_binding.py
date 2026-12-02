@@ -65,7 +65,9 @@ def test_tcp_worker_binds_before_explicit_agent_creation(
 
     libfabric = importlib.reload(simulated_libfabric)
     monkeypatch.setattr(libfabric, "_binding", None)
-    monkeypatch.setattr(libfabric, "LIBFABRIC_CONFIG", tmp_path / "libfabric.conf")
+    monkeypatch.setattr(
+        libfabric, "config_files", lambda libraries=(): [str(tmp_path / "fi.conf")]
+    )
     nicstat = next(iter(psutil.net_if_stats().values()))._replace(
         isup=True, flags="up,running"
     )

@@ -1196,6 +1196,29 @@ def test_duplicate_inputs_fold_and_conflicts_reject(recorders):
         summarize([copied, edited])
 
 
+def test_the_helpers_run_the_servers_own_package_from_any_directory(
+    recorders, tmp_path, monkeypatch
+):
+    """The writer helper is started by module name: from a working directory
+    that holds another ``vllm`` tree it must still import the package this
+    process runs, not that tree."""
+    import vllm
+    from vllm.kv_profiling.config import helper_command
+
+    stray = tmp_path / "elsewhere"
+    (stray / "vllm").mkdir(parents=True)
+    (stray / "vllm" / "__init__.py").write_text("raise ImportError('the wrong tree')")
+    monkeypatch.chdir(stray)
+    command, environment = helper_command("vllm.kv_profiling.sink")
+    assert command[1:3] == ["-P", "-m"]
+    root = str(Path(vllm.__file__).resolve().parent.parent)
+    assert environment["PYTHONPATH"].split(os.pathsep)[0] == root
+    recorder = recorders()
+    assert recorder.wait_ready()
+    recorder.record(*fields(EventKind.REQUEST_BIND, request="req-c"))
+    assert recorder.close().complete
+
+
 def test_loss_and_run_rules(recorders, tmp_path):
     recorder = recorders()
     assert recorder.wait_ready()

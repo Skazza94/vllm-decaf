@@ -4499,7 +4499,7 @@ class NixlTcpBackendTests(SyntheticRouting, unittest.TestCase):
                             "binding": {"address": "10.1.0.1", "interface": "kv0", "FI_PROVIDER": "tcp",
                                         "FI_TCP_IFACE": "kv0", "FI_ADDR_FORMAT": "FI_SOCKADDR_IN",
                                         "FI_PREFER_SYSCONFIG": "0", "config_policy": "absent_or_empty",
-                                        "config_file": "/opt/libfabric/etc/libfabric.conf"}}
+                                        "config_files": ["/etc/libfabric.conf"]}}
             return "".join(line(**record) for record in records)
         if backend in ("ucx", "libfabric"):
             prefill, decode = [identity(t) for t in prefill], [identity(t) for t in decode]
@@ -4760,7 +4760,7 @@ class LibfabricBackendTests(NixlTcpBackendTests):
         for key, value in (("native_provider_observed", True), ("native_threads_observed", True),
                            ("thread_policy_source", "native"), ("num_threads", 8),
                            ("backend_options", {"num_threads":"0"}),
-                           ("plugin_defaults", {"num_threads":"0", "split_batch_size":"2048"})):
+                           ("plugin_defaults", None)):
             def change(p,d,ports):
                 records=pd._records(d[0])
                 for record in records:

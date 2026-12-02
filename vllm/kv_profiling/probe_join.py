@@ -201,7 +201,11 @@ def candidates(core_paths, probe_paths, group=None):
                     "probe: " + problem
                     for problem in probe_health[observed["process_id"]]["problems"]
                 )
-                same = _domain(meta) == _domain(observed) and all(_domain(meta))
+                # one clock domain: the same boot and clock source, and the same
+                # time namespace (None on a kernel without them, where every
+                # process reads the host's monotonic clock)
+                boot, _, source = _domain(meta)
+                same = _domain(meta) == _domain(observed) and bool(boot and source)
                 admitted = _admitted_owners(samples)
                 for sample in _with_tcp_events(samples, admitted):
                     if sample.get("scope") != "socket":

@@ -599,7 +599,9 @@ Each record has:
 - `srtt_us` retains the kernel's raw usec-shift-3 encoding.
 - The fields are concurrent reads, not an atomic snapshot.
 - Live time-namespace conversion is explicit; an unknown conversion leaves raw
-  time without a join. There is no implied cross-host clock alignment.
+  time without a join. On a kernel without time namespaces the kernel's
+  monotonic clock is the observer's own, so the offset is zero. There is no
+  implied cross-host clock alignment.
 - The channel tolerates missing optional clock metadata, but the enclosing
   observer still requires its own time-namespace metadata at startup.
 
@@ -861,6 +863,7 @@ slow reader of its output holds them back rather than failing one.
 | --- | --- |
 | 2 | Two meanings, told apart by the rows: a run that started (a `ready` row) and ended normally, its coverage partial as always, with its `end` row; or a refusal to start (an invalid plan, missing privilege or a dead parent, an object that does not open or load), with a `status` row saying which |
 | 3 | An output or collector failure, a malformed row included |
+| 126, 127 | The collector never ran (`native_collector_not_executable`): it is not executable here, or the loader found no `libelf.so.1`, `libz.so.1` or C library it was built against |
 
 The observer itself exits 0 for a complete capture and 2 for an incomplete one
 once started; a launch config it refuses ends it with an error (exit 1).

@@ -144,11 +144,22 @@ def bind_hp_tcp(address: str) -> None:
     tent_config.save(conf)
 
 
+def select_tent() -> None:
+    """Make Mooncake's Transfer Engine in this process use TENT, whose
+    configuration the managed bindings write. The engine selects TENT when
+    MC_USE_TENT or MC_USE_TEV1 is present, whatever its value; neither set, its
+    classic engine would run and ignore that configuration."""
+    if "MC_USE_TENT" not in os.environ and "MC_USE_TEV1" not in os.environ:
+        os.environ["MC_USE_TENT"] = "1"
+
+
 def keep_tent_tcp() -> None:
     """Keep TENT's RDMA transport off for a TCP run of simulated execution's
     real transfers (``kv_transport`` tcp, with or without
-    ``rank_addresses``): TENT enables it whenever it sees an RDMA NIC. An
-    MC_TENT_CONF enabling it is refused; other settings are kept."""
+    ``rank_addresses``): TENT is selected, and it enables RDMA whenever it sees
+    an RDMA NIC. An MC_TENT_CONF enabling it is refused; other settings are
+    kept."""
+    select_tent()
     conf = tent_config.load() or {}
     rdma = tent_config.lookup(conf, "transports/rdma/enable")
     if rdma is not None and rdma[1] is not False:
@@ -322,7 +333,7 @@ def bind_tent_rdma(address: str, device: RdmaDevice) -> dict:
             f"Managed RDMA on {device.ucx} sets TENT's transports itself; "
             f"remove {', '.join(contradictions)}."
         )
-    os.environ.setdefault("MC_USE_TENT", "1")
+    select_tent()
     for key, value in expected:
         tent_config.store(conf, key, value)
     tent_config.save(conf)
