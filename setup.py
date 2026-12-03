@@ -200,9 +200,18 @@ def bundle_tcmalloc(build_lib: str) -> None:
 
 
 class CMakeExtension(Extension):
-    def __init__(self, name: str, cmake_lists_dir: str = ".", **kwa) -> None:
+    def __init__(
+        self,
+        name: str,
+        cmake_lists_dir: str = ".",
+        best_effort: bool = False,
+        **kwa,
+    ) -> None:
         super().__init__(name, sources=[], py_limited_api=not is_freethreaded(), **kwa)
         self.cmake_lists_dir = os.path.abspath(cmake_lists_dir)
+        # Built on its own: a toolchain that cannot build it leaves it out,
+        # with a warning, and the rest of the build goes on.
+        self.best_effort = best_effort
 
 
 class cmake_build_ext(build_ext):
@@ -351,6 +360,7 @@ class cmake_build_ext(build_ext):
             os.makedirs(self.build_temp)
 
         targets = []
+        best_effort = []
 
         def target_name(s: str) -> str:
             return s.removeprefix("vllm.").removeprefix("vllm_flash_attn.")
@@ -358,21 +368,44 @@ class cmake_build_ext(build_ext):
         # Build all the extensions
         for ext in self.extensions:
             self.configure(ext)
-            targets.append(target_name(ext.name))
+            if getattr(ext, "best_effort", False):
+                best_effort.append(ext)
+            else:
+                targets.append(target_name(ext.name))
 
         num_jobs, _ = self.compute_num_jobs()
 
-        build_args = [
-            "--build",
-            ".",
-            f"-j={num_jobs}",
-            *[f"--target={name}" for name in targets],
-        ]
+        if targets:
+            build_args = [
+                "--build",
+                ".",
+                f"-j={num_jobs}",
+                *[f"--target={name}" for name in targets],
+            ]
 
-        subprocess.check_call(["cmake", *build_args], cwd=self.build_temp)
+            subprocess.check_call(["cmake", *build_args], cwd=self.build_temp)
+
+        not_built = set()
+        for ext in best_effort:
+            name = target_name(ext.name)
+            try:
+                subprocess.check_call(
+                    ["cmake", "--build", ".", f"-j={num_jobs}", f"--target={name}"],
+                    cwd=self.build_temp,
+                )
+            except subprocess.CalledProcessError as error:
+                not_built.add(ext.name)
+                logger.warning(
+                    "%s was not built (%s): this toolchain cannot build it, or "
+                    "CMake left its target out. What needs it says so when used.",
+                    ext.name,
+                    error,
+                )
 
         # Install the libraries
         for ext in self.extensions:
+            if ext.name in not_built:
+                continue
             # Install the extension into the proper location
             outdir = Path(self.get_ext_fullpath(ext.name)).parent.absolute()
 
@@ -1129,6 +1162,7 @@ class precompiled_wheel_utils:
                             "vllm/cumem_allocator.abi3.so",
                             "vllm/spinloop.abi3.so",
                             "vllm/fs_io_C.abi3.so",
+                            "vllm/_kv_profiler.abi3.so",
                             # ROCm-specific libraries
                             "vllm/_rocm_C.abi3.so",
                         }
@@ -1558,7 +1592,12 @@ if not _is_xpu():
     ext_modules.append(CMakeExtension(name="vllm.spinloop"))
     ext_modules.append(CMakeExtension(name="vllm.fs_io_C"))
     if sys.platform.startswith("linux") and not is_freethreaded():
-        ext_modules.append(CMakeExtension(name="vllm._kv_profiler"))
+        # The KV profiler's recorder: not needed to serve, so a toolchain
+        # that cannot build it (it is C++20) does not fail the build. The
+        # profiler names the missing extension when it is enabled.
+        ext_modules.append(
+            CMakeExtension(name="vllm._kv_profiler", optional=True, best_effort=True)
+        )
 
 if _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))

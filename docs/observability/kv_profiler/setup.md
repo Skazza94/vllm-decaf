@@ -13,9 +13,13 @@ record, the configuration options, and how peer clocks are aligned.
 
 ## Building the native recorder
 
-The normal vLLM build compiles the `_kv_profiler` extension. A
-`VLLM_USE_PRECOMPILED=1` install does not, because the upstream wheel has none:
-build just this standalone target instead.
+The normal vLLM build compiles the `_kv_profiler` extension. It is built on
+its own and is not needed to serve: a toolchain that cannot build it (it is
+C++20) leaves it out with a warning, and the rest of the build goes on.
+
+A `VLLM_USE_PRECOMPILED=1` install takes the extension from the wheel when the
+wheel has it. The upstream wheel has none: build just this standalone target
+instead.
 
 An enabled profiler without the extension fails at startup with an error that
 prints the build commands for its own interpreter and prefix. To work them out

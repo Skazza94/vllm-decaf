@@ -1170,7 +1170,9 @@ def test_export_reconciles_final_sequence_against_complete_footer(recorders, tmp
     assert capture["missing_sequences"] and capture["loss"]
 
 
-def test_root_build_ext_and_component_install_load_the_extension(tmp_path):
+def _build_recorder_extension(tmp_path, check="present", **environment):
+    """Run the root setup.py's own `build_ext` for the recorder alone, in a
+    copy of the tree; (build directory, install directory, log path)."""
     configured = os.environ.get("KV_PROFILER_SOURCE_ROOT")
     source = Path(configured) if configured else Path(__file__).parents[3]
     # setup.py writes version metadata; keep implementation sources read-only.
@@ -1201,9 +1203,10 @@ builder = distribution.get_command_obj("build_ext")
 print("builder MRO:", [c.__name__ for c in type(builder).__mro__])
 assert any(c.__name__ == "cmake_build_ext" for c in type(builder).__mro__)
 builder.ensure_finalized()
-builder.build_temp, builder.build_lib = sys.argv[1:]
+builder.build_temp, builder.build_lib = sys.argv[1:3]
 builder.build_extensions()
-assert (Path(builder.build_lib) / "vllm/_kv_profiler.abi3.so").is_file()
+built = (Path(builder.build_lib) / "vllm/_kv_profiler.abi3.so").is_file()
+assert built == (sys.argv[3] == "present"), built
 """
     environment = dict(
         os.environ,
@@ -1216,10 +1219,12 @@ assert (Path(builder.build_lib) / "vllm/_kv_profiler.abi3.so").is_file()
         MAX_JOBS="2",
         CMAKE_ARGS="-DVLLM_TARGET_DEVICE=empty",
         FETCHCONTENT_BASE_DIR=str(tmp_path / "dependencies"),
+        **environment,
     )
-    with (tmp_path / "build-ext.log").open("w") as log:
+    log_path = tmp_path / "build-ext.log"
+    with log_path.open("w") as log:
         subprocess.run(
-            [sys.executable, "-c", command, str(build), str(installed)],
+            [sys.executable, "-c", command, str(build), str(installed), check],
             cwd=shadow,
             env=environment,
             stdout=log,
@@ -1227,6 +1232,31 @@ assert (Path(builder.build_lib) / "vllm/_kv_profiler.abi3.so").is_file()
             check=True,
             timeout=120,
         )
+    return build, installed, log_path
+
+
+def test_a_toolchain_that_cannot_build_the_recorder_does_not_fail_the_build(tmp_path):
+    """The recorder is not needed to serve: when the compiler cannot build
+    it, the build goes on without it and says so."""
+    compiler = shutil.which(os.environ.get("CXX", "c++"))
+    if compiler is None:
+        pytest.skip("no C++ compiler")
+    wrapper = tmp_path / "cxx"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *recorder.cpp*) echo "recorder.cpp: no" >&2; exit 1;; esac\n'
+        f'exec {compiler} "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    _, installed, log = _build_recorder_extension(
+        tmp_path, check="absent", CXX=str(wrapper)
+    )
+    assert not (installed / "vllm/_kv_profiler.abi3.so").exists()
+    assert "vllm._kv_profiler was not built" in log.read_text()
+
+
+def test_root_build_ext_and_component_install_load_the_extension(tmp_path):
+    build, installed, _ = _build_recorder_extension(tmp_path)
     component = tmp_path / "component-install"
     with (tmp_path / "component.log").open("w") as log:
         subprocess.run(

@@ -327,6 +327,18 @@ docker build -f docker/Dockerfile.cpu --target vllm-openai \
   -t vllm:cpu .
 ```
 
+On arm64:
+
+- A simulation on a CPU host runs vLLM's Triton model runner, and Triton's CPU
+  backend is published for x86-64 only: it is not expected to run on an arm64
+  CPU host, and has not been tried there.
+- The image's KV transfer stages (UCX, libfabric, Mooncake and NIXL from
+  source) and `docker/Dockerfile.aisim` (its wheel pinned for both
+  architectures) hold nothing specific to x86-64, but an arm64 build of them
+  has not been run.
+- The KV profiler's recorder and observer are architecture-neutral; the eBPF
+  tooling image (`tools/kv-profiler-ebpf-image`) is built for x86-64 only.
+
 ### What the CPU platform keeps from the GPU deployment
 
 - **Ranks need no devices**, so a layout larger than any one GPU host runs on

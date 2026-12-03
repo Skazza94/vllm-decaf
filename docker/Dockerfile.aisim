@@ -1,4 +1,4 @@
 FROM vllm:cpu
 
-RUN printf '%s\n' 'aisim==0.15.0.dev202611140000000105 --hash=sha256:2893b0bc21f37b343b9bfaccc02dea58dd5df08a7b484bb3a3fc2df3c9ba0e67' | \
+RUN printf '%s\n' 'aisim==0.15.0.dev202611140000000105 --hash=sha256:2893b0bc21f37b343b9bfaccc02dea58dd5df08a7b484bb3a3fc2df3c9ba0e67 --hash=sha256:e7abfa7288c122e040760b5c253b15de6124f159a771392bf8741465b03e256a' | \
     /opt/venv/bin/python -m pip install --no-cache-dir --no-deps --require-hashes --extra-index-url https://pypi.nvidia.com -r /dev/stdin

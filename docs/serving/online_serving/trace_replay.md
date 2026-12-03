@@ -9,6 +9,8 @@ Trace replay forces the engine to emit a predetermined token sequence during dec
 
 Trace replay reserves a per-request trace buffer, so it is off by default. Enable it with `--enable-trace-replay` (or `LLM(..., enable_trace_replay=True)`). Requests that ask for trace replay are rejected when it is not enabled.
 
+The OpenAI-compatible server takes the trace as the `trace_decode_token_ids` field of a `/v1/completions` or `/v1/chat/completions` request. It is a declared field on every server: a request that carries it to a server started without `--enable-trace-replay` (or `--simulate-forward`, which enables it) is refused with a 400, never served with the field ignored.
+
 ## Usage
 
 ```python
