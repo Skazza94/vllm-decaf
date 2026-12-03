@@ -482,7 +482,6 @@ def test_the_page_escapes_what_a_capture_names(viewer_module, l1_run):
 def test_summary_reused_relations(l1_run):
     run, _ = l1_run
     assert run.summary["tool"] == "vllm.kv_profiling.summary"
-    assert run.summary_source["source"] == "rebuilt"
     # two confirmed transfers plus one orphan-request observation transfer
     # that no scheduler recorded
     assert len(run.transports) == 3
@@ -750,25 +749,6 @@ def test_transport_evidence_reaches_the_summary_and_the_transport_view(
     assert "libfabric_providers" not in run.api_run()["absent_sources"]
 
 
-def test_a_changed_evidence_document_forces_a_rebuild(viewer_module, tmp_path):
-    run_dir = write_l1_transfer_fixture(tmp_path / "fp", request="req-fp")
-    document = run_dir / "ucx-protocols" / "decode" / "decode0.json"
-    document.parent.mkdir(parents=True)
-    document.write_text(json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
-                                    "unavailable": "first"}))  # fmt: skip
-    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
-    saved = {**run.summary,
-             "viewer_input_fingerprints": run.api_run()["input_fingerprints"]}
-    (run_dir / "summary.json").write_text(json.dumps(saved, default=str))
-    again = viewer_module.ViewerApp([str(run_dir)]).run(0)
-    assert again.summary_source["source"] == "saved"
-    document.write_text(json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
-                                    "unavailable": "second"}))  # fmt: skip
-    changed = viewer_module.ViewerApp([str(run_dir)]).run(0)
-    assert changed.summary_source["source"] == "rebuilt"
-    assert "changed" in changed.summary_source["detail"]
-
-
 _WRONG_SHAPE = ('{"schema": 1, "source": "UCX_PROTO_INFO", '
                 '"endpoint_configurations": [null]}')
 _NESTED = json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
@@ -784,7 +764,7 @@ def test_an_unreadable_evidence_document_stays_an_input_of_unknown_content(
     """Truncated, of the wrong shape, or a dangling link: the run still loads,
     the document is reported, and it reaches the summary as an unreadable
     stand-in (which withholds every proof it could cover) rather than being
-    dropped; its fingerprint says it was unreadable."""
+    dropped."""
     run_dir = write_l1_transfer_fixture(tmp_path / "bad", request="req-bad")
     path = run_dir / "ucx-protocols" / "decode" / "decode0.json"
     path.parent.mkdir(parents=True)
@@ -807,10 +787,6 @@ def test_an_unreadable_evidence_document_stays_an_input_of_unknown_content(
     assert standin["document"]["unreadable"] is True
     (diagnostic,) = meta["transport"]["diagnostics"]
     assert "unreadable" in diagnostic["reason"]
-    fingerprint = meta["input_fingerprints"]["evidence"][
-        "ucx-protocols/decode/decode0.json"]  # fmt: skip
-    assert (fingerprint.startswith("unreadable") if content is None
-            else len(fingerprint) == 64)  # fmt: skip
 
 
 def test_a_libfabric_document_with_a_malformed_field_is_an_unreadable_input(
@@ -828,43 +804,6 @@ def test_a_libfabric_document_with_a_malformed_field_is_an_unreadable_input(
     assert "unreadable" in diagnostic["reason"]
 
 
-def test_a_summary_saved_under_another_transport_interpretation_is_rebuilt(
-    viewer_module, tmp_path
-):
-    run_dir = write_l1_transfer_fixture(tmp_path / "ver", request="req-ver")
-    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
-    fingerprints = run.api_run()["input_fingerprints"]
-    for version in (None, viewer_module.SUMMARY.TRANSPORT_INTERPRETATION - 1):
-        saved = {**run.summary, "viewer_input_fingerprints": fingerprints,
-                 "transport_interpretation": version}  # fmt: skip
-        (run_dir / "summary.json").write_text(json.dumps(saved, default=str))
-        again = viewer_module.ViewerApp([str(run_dir)]).run(0)
-        assert again.summary_source["source"] == "rebuilt"
-        assert "transport interpretation" in again.summary_source["detail"]
-
-
-def test_the_served_fingerprints_are_those_the_summary_was_built_from(
-    viewer_module, tmp_path
-):
-    """A document changed after the run loaded does not change the
-    fingerprints served with its summary (so a saved copy never pairs new
-    inputs with an old result); reopening rebuilds."""
-    run_dir = write_l1_transfer_fixture(tmp_path / "snap", request="req-snap")
-    document = run_dir / "ucx-protocols" / "decode" / "decode0.json"
-    document.parent.mkdir(parents=True)
-    document.write_text(json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
-                                    "unavailable": "first"}))  # fmt: skip
-    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
-    before = run.api_run()["input_fingerprints"]
-    document.write_text(json.dumps({"schema": 1, "source": "UCX_PROTO_INFO",
-                                    "unavailable": "second"}))  # fmt: skip
-    assert run.api_run()["input_fingerprints"] == before
-    (run_dir / "summary.json").write_text(json.dumps(
-        {**run.summary, "viewer_input_fingerprints": before}, default=str))
-    again = viewer_module.ViewerApp([str(run_dir)]).run(0)
-    assert again.summary_source["source"] == "rebuilt"
-
-
 def test_a_push_producers_transfers_are_shown_as_write_batches(viewer_module):
     import tempfile
 
@@ -874,36 +813,16 @@ def test_a_push_producers_transfers_are_shown_as_write_batches(viewer_module):
     assert keyed and all(w["operation"] == "WRITE" for w in keyed)
 
 
-def test_saved_summary_verified_then_used(viewer_module, tmp_path):
+def test_a_summary_file_in_the_run_directory_is_not_an_input(viewer_module, tmp_path):
+    """The summary is built from the captures: a ``summary.json`` beside them,
+    whatever it holds, changes nothing."""
     run_dir = write_l1_transfer_fixture(tmp_path / "sv", request="req-sav")
-    app = viewer_module.ViewerApp([str(run_dir)])
-    run = app.run(0)
-    meta = run.api_run()
-    # A bare summary has no input fingerprints: the viewer rebuilds.
-    (run_dir / "summary.json").write_text(json.dumps(run.summary))
-    app2 = viewer_module.ViewerApp([str(run_dir)])
-    run2 = app2.run(0)
-    assert run2.summary_source["source"] == "rebuilt"
-    assert "fingerprints" in run2.summary_source["detail"]
-    # With the fingerprint block it is verified and reused.
-    saved = dict(run.summary)
-    saved["viewer_input_fingerprints"] = meta["input_fingerprints"]
-    (run_dir / "summary.json").write_text(json.dumps(saved, default=str))
-    app3 = viewer_module.ViewerApp([str(run_dir)])
-    run3 = app3.run(0)
-    assert run3.summary_source == {"source": "saved", "detail":
-                                   "verified (input fingerprints)"}
-    # A capture that grows or changes forces a rebuild even with the block.
-    _SEQ["n"] += 5
-    extra = l1_event("notify_observed", 3_333, request_ref=1)
-    data = run_dir / "d" / "events.jsonl"
-    rows = data.read_text().splitlines()
-    rows.insert(len(rows) - 1, json.dumps(extra))
-    data.write_text("\n".join(rows) + "\n")
-    app4 = viewer_module.ViewerApp([str(run_dir)])
-    run4 = app4.run(0)
-    assert run4.summary_source["source"] == "rebuilt"
-    assert "changed" in run4.summary_source["detail"]
+    built = viewer_module.ViewerApp([str(run_dir)]).run(0).summary
+    stale = json.dumps({**built, "transfers": []}, default=str)
+    (run_dir / "summary.json").write_text(stale)
+    again = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    assert again.summary["transfers"] == built["transfers"] != []
+    assert not again.problems
 
 
 def test_repeated_scheduler_generation_same_request_id(viewer_module,
@@ -1007,28 +926,6 @@ def test_http_endpoints(viewer_module, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
-
-
-def test_calibration_change_forces_rebuild(viewer_module, tmp_path):
-    """Changing only a calibration mapping invalidates the saved summary:
-    the sidecars are part of the input fingerprints."""
-    run_dir = write_l1_transfer_fixture(tmp_path / "cc", request="req-cc")
-    app = viewer_module.ViewerApp([str(run_dir)])
-    run = app.run(0)
-    meta = run.api_run()
-    saved = dict(run.summary)
-    saved["viewer_input_fingerprints"] = meta["input_fingerprints"]
-    (run_dir / "summary.json").write_text(json.dumps(saved, default=str))
-    app2 = viewer_module.ViewerApp([str(run_dir)])
-    assert app2.run(0).summary_source["source"] == "saved"
-    # touch only the mapping file (any byte): rebuild
-    mapping_path = run_dir / "a" / "calibration-0.json"
-    mapping = json.loads(mapping_path.read_text())
-    mapping["model"] = "re-touched"
-    mapping_path.write_text(json.dumps(mapping))
-    app3 = viewer_module.ViewerApp([str(run_dir)])
-    run3 = app3.run(0)
-    assert run3.summary_source["source"] == "rebuilt"
 
 
 def test_foreign_layer_capture_excluded(viewer_module, tmp_path):
@@ -2024,24 +1921,6 @@ def test_request_timeline_fields_come_from_the_summary_timelines(l1_run):
     t = fields(reference, [], [])
     assert t["available"] is False and "no request timeline" in t["reason"]
     assert run.features()["ttft"] == "not recorded in this run's captures"
-
-
-def test_a_saved_summary_without_the_timeline_sequences_is_rebuilt(l1_run):
-    """A summary saved before the timelines carried their record sequences
-    cannot place rows: the viewer rebuilds from the captures instead of
-    serving it, even when its input fingerprints match."""
-    run, _ = l1_run
-    l1 = [capture for capture in run.captures if capture.layer == "l1"]
-    saved = json.loads(json.dumps(run.summary))
-    saved["viewer_input_fingerprints"] = run.input_fingerprints()
-    saved["timelines"] = [{"request": "r", "sequences": {"first": 0, "end": None}}]
-    saved["joins"] = []
-    assert run._verify_saved(saved, l1)[1] == "verified (input fingerprints)"
-    for old in ({**saved, "timelines": [{"request": "r"}]},
-                {k: v for k, v in saved.items() if k != "timelines"},
-                {**saved, "joins": [{"consumer_request": "r"}]}):
-        served, reason = run._verify_saved(old, l1)
-        assert served is None and "predates the timeline record sequences" in reason
 
 
 def test_page_shows_the_timeline_columns_axis_and_header(viewer_module, l1_run):

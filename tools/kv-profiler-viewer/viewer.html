@@ -662,7 +662,7 @@ function table() {
   $("tcount").textContent =
     `${rows.length} requests${pairSel ? " · " + (D.pair_labels?.[pairSel] || pairSel) : ""}`
     + (D.runkv.observations ? ` · ${D.runkv.observations} other observations listed separately` : "")
-    + ` · ${META.summary_source.source} summary · click a header to sort`;
+    + " · click a header to sort";
   let maxR = 0;
   for (const r of rows) if (r.read_ms.length) maxR = Math.max(maxR, ...r.read_ms);
   $("tbl").innerHTML = `<thead><tr>${COLS.map(([k, n]) =>

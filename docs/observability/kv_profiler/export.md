@@ -224,27 +224,10 @@ is reported as a problem and stays an input as an unreadable stand-in. Its
 content is unknown, it withholds every READ proof it could cover, and the page
 still loads.
 
-### When a saved `summary.json` is reused
+### Where the summary comes from
 
-The viewer builds a run's summary from its captures when it opens the run. A
-`summary.json` in the run directory takes its place only when it carries
-`viewer_input_fingerprints` that match the inputs as found then. The summary
-command does not write them, so a summary saved with `--output` is rebuilt.
-They hold content hashes of:
-
-- each L1 capture and each collector (L2) capture;
-- the evidence documents;
-- the sidecars: every calibration manifest, its resolved named mapping file,
-  and the JSON files beside each L1 capture (its `profiler.json` among them).
-
-The fingerprints served with the summary, at `/api/run`, are those taken when
-it was built.
-
-The run is rebuilt from the captures when the saved summary has:
-
-- no fingerprints, or fingerprints that differ;
-- recorded sources other than the captures present;
-- no timeline `sequences`, or no `producer_handoff_sequence` on the joins.
+The viewer builds a run's summary from its captures each time it opens the
+run. A `summary.json` in the run directory is not read.
 
 ### Clocks and alignment
 

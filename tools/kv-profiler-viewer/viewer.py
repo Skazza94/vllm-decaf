@@ -292,7 +292,6 @@ class Run:
         raw = []
         self.calibration_files = []
         self.calibration_status = []
-        self.calibration_hashes = {}
         for capture in l1_captures:
             manifest_path = capture.path.parent / "calibration.json"
             if not manifest_path.exists():
@@ -310,10 +309,6 @@ class Run:
                     "remote_generation": peer.get("remote_generation"),
                     "status": peer.get("status"),
                 }
-                # the manifest itself is a fingerprinted input, wherever it
-                # sits
-                self.calibration_hashes[
-                    str(manifest_path)] = _fingerprint(manifest_path)
                 if peer.get("status") != "ok":
                     entry["aligned"] = False
                     self.calibration_status.append(entry)
@@ -326,9 +321,6 @@ class Run:
                                  reason="named mapping file missing")
                     self.calibration_status.append(entry)
                     continue
-                # the mapping the viewer actually loads is fingerprinted at
-                # its resolved path (named mappings may sit in subdirectories)
-                self.calibration_hashes[str(path)] = _fingerprint(path)
                 try:
                     payload = dict(json.loads(path.read_text()))
                     # A start-only mapping (no end anchor) is valid: offset
@@ -428,77 +420,6 @@ class Run:
                 if e["remote_generation"]}
 
     # ------------------------------------------------------------ summary
-    def _l1_inputs(self, captures):
-        return [c for c in captures if c.layer == "l1"]
-
-    def _verify_saved(self, saved, l1):
-        """A saved summary serves only with its inputs' fingerprints.
-
-        Without fingerprints for every source the viewer rebuilds: the same
-        process ids can reappear after captures grow or a calibration file
-        changed, and the counts alone cannot prove the inputs identical.
-        """
-        if not isinstance(saved, dict) or saved.get("tool") != (
-            "vllm.kv_profiling.summary"
-        ):
-            return None, "no saved summary document"
-        if saved.get("transport_interpretation") != SUMMARY.TRANSPORT_INTERPRETATION:
-            return None, ("saved under another transport interpretation: "
-                          "rebuilding with the current one")  # fmt: skip
-        if saved.get("run_id") != self.run_id:
-            return None, "run id differs"
-        sources = saved.get("sources") or []
-        saved_procs = sorted(s.get("process_id") for s in sources)
-        live_procs = sorted(c.process_id for c in l1)
-        if saved_procs != live_procs:
-            return None, "recorded sources differ from the captures present"
-        # A summary saved before the timeline record sequences existed cannot
-        # place a row in its scheduler occurrence: rebuild from the captures.
-        if "timelines" not in saved or any(
-            "sequences" not in t for t in saved.get("timelines") or []
-        ) or any(
-            "producer_handoff_sequence" not in j for j in saved.get("joins") or []
-        ):
-            return None, ("the saved summary predates the timeline record "
-                          "sequences this viewer needs")  # fmt: skip
-        fingerprints = saved.get("viewer_input_fingerprints")
-        if not isinstance(fingerprints, dict):
-            return None, "no input fingerprints: rebuilding is preferred"
-        live = self.input_fingerprints()
-        if fingerprints != live:
-            return None, ("a capture, calibration or sidecar changed since "
-                          "the summary was saved")
-        return saved, "verified (input fingerprints)"
-
-    def _input_sidecar_fingerprints(self):
-        """Calibration manifests, the resolved mappings they name, and each
-        L1 capture's profiler.json: summary-relevant inputs beyond the rows."""
-        out = {}
-        for capture in self.captures:
-            if capture.layer != "l1" or capture.problems:
-                continue
-            for path in capture.path.parent.glob("*.json"):
-                out[str(path.parent.parent.name) + "/" +
-                    path.parent.name + "/" + path.name] = \
-                    _fingerprint(path)
-        out.update(self.calibration_hashes)
-        return out
-
-    def _snapshot_fingerprints(self):
-        return {
-            "l1": {c.process_id: c.fingerprint for c in self.captures
-                   if c.layer == "l1" and not c.problems},
-            "l2": {c.process_id: c.fingerprint for c in self.captures
-                   if c.layer == "l2" and not c.problems},
-            "evidence": dict(sorted(self.evidence_fingerprints.items())),
-            "sidecars": self._input_sidecar_fingerprints(),
-        }
-
-    def input_fingerprints(self):
-        """The inputs' fingerprints as this run's summary was built from them
-        (taken once, at build), never re-read from disk."""
-        return self._fingerprints
-
     def build(self):
         captures, skipped = discover(self.dir)
         self.problems.extend({"kind": "unreadable_input", **item}
@@ -554,49 +475,18 @@ class Run:
         # The summary gets the L1 files, the L2 collector captures, the
         # transport evidence documents and the named mapping files.
         self._discover_evidence()
-        # One snapshot: the fingerprints a saved summary is checked against,
-        # and the ones served with this summary, are those of the inputs it
-        # is built from (evidence hashed from the very bytes loaded).
-        self._fingerprints = self._snapshot_fingerprints()
         l2 = [c for c in captures if c.layer == "l2"]
         mapping_paths = self.calibration_files
-        self.summary_source = None
-        saved_path = self.dir / "summary.json"
-        saved = None
-        saved_reason = None
         try:
-            saved = json.loads(saved_path.read_text())
-        except (OSError, ValueError):
-            saved = None
-        if saved is not None:
-            saved, why = self._verify_saved(saved, l1)
-            if saved is None:
-                saved_reason = why
-            else:
-                self.summary_source = {"source": "saved", "detail": why}
-        if saved is None:
-            try:
-                saved = SUMMARY.summarize(
-                    [c.path for c in l1 + l2],
-                    calibration=mapping_paths or None,
-                    reference_clock=self.reference_clock,
-                    ucx_protocols=self.ucx_docs or None,
-                    libfabric_providers=self.fi_docs or None,
-                )
-                self.summary_source = (
-                    {"source": "rebuilt", "detail": saved_reason}
-                    if saved_reason else {"source": "rebuilt"}
-                )
-            except (ValueError, KeyError, TypeError) as error:
-                raise ViewerError(
-                    f"the run cannot be summarized: {error}"
-                ) from error
-        else:
-            # still need not_available consistency
-            pass
-        if saved is not None and self.summary_source is None:
-            self.summary_source = {"source": "rebuilt"}
-        self.summary = saved
+            self.summary = SUMMARY.summarize(
+                [c.path for c in l1 + l2],
+                calibration=mapping_paths or None,
+                reference_clock=self.reference_clock,
+                ucx_protocols=self.ucx_docs or None,
+                libfabric_providers=self.fi_docs or None,
+            )
+        except (ValueError, KeyError, TypeError) as error:
+            raise ViewerError(f"the run cannot be summarized: {error}") from error
         self._index_timelines()
         self._collect_layer_rows()
         self._assemble()
@@ -850,11 +740,11 @@ class Run:
     def _discover_evidence(self):
         """The run's transport evidence documents: ``ucx-protocols/`` (UCX
         protocol tables) and ``libfabric-providers/`` (LIBFABRIC rail
-        records), each read once, hashed from those bytes and checked by the
-        summary's own shape check. One that cannot be read or checked is a
+        records), each read once and checked by the summary's own shape
+        check. One that cannot be read or checked is a
         problem and stays an input as an unreadable stand-in (its content
         unknown, so it withholds every proof it could cover), never fatal."""
-        self.ucx_docs, self.fi_docs, self.evidence_fingerprints = [], [], {}
+        self.ucx_docs, self.fi_docs = [], []
         for pattern, check, source, target, kind in (
             ("ucx-protocols/**/*.json", SUMMARY.ucx_protocols_document,
              "UCX_PROTO_INFO", self.ucx_docs, "ucx_document"),
@@ -862,16 +752,12 @@ class Run:
              "NIXL_LIBFABRIC_LOG", self.fi_docs, "libfabric_document"),
         ):  # fmt: skip
             for doc_path in sorted(self.dir.rglob(pattern)):
-                name = str(doc_path.relative_to(self.dir))
                 try:
                     data = doc_path.read_bytes()
                 except OSError as error:
-                    self.evidence_fingerprints[name] = (
-                        f"unreadable: {type(error).__name__}")
                     self._problem(kind, f"{doc_path}: {error}")
                     target.append(SUMMARY.unreadable_document(source, doc_path, error))
                     continue
-                self.evidence_fingerprints[name] = hashlib.sha256(data).hexdigest()
                 try:
                     target.append(check(json.loads(data), str(doc_path)))
                 except (ValueError, TypeError) as error:
@@ -3011,8 +2897,6 @@ class Run:
                 for entry in self.calibration_status
             ],
             "captures": captures,
-            "input_fingerprints": self.input_fingerprints(),
-            "summary_source": self.summary_source,
             "problems": self.problems + self.summary.get("problems", []),
             "not_available": self.summary.get("not_available", []),
             "transport": self.transport_view(),
