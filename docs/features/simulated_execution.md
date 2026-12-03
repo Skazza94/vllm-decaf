@@ -329,9 +329,10 @@ docker build -f docker/Dockerfile.cpu --target vllm-openai \
 
 On arm64:
 
-- A simulation on a CPU host runs vLLM's Triton model runner, and Triton's CPU
-  backend is published for x86-64 only: it is not expected to run on an arm64
-  CPU host, and has not been tried there.
+- A simulation on a CPU host runs vLLM's Triton model runner. vLLM's CPU
+  requirements install Triton's CPU backend on x86-64 only (the backend is
+  published for arm64 too): a simulation on an arm64 CPU host needs it
+  installed, and has not been tried.
 - The image's KV transfer stages (UCX, libfabric, Mooncake and NIXL from
   source) and `docker/Dockerfile.aisim` (its wheel pinned for both
   architectures) hold nothing specific to x86-64, but an arm64 build of them
