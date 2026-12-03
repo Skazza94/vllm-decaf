@@ -1378,6 +1378,10 @@ def execute(run: Run, output: Path | None = None) -> dict:
     """Start the services and llm-d's router, run the workload, collect and
     check; returns the verdict (also in ``<output>/verdict.json``). Raises
     AssertionError when a check fails, after collecting."""
+    if output is not None and output.exists() and any(output.iterdir()):
+        # Files are copied out of the containers into it and then judged: what an earlier run left would be judged
+        # as this run's wherever a copy brings nothing.
+        raise ValueError(f"the results directory {output} is not empty: give each run a directory of its own")
 
     from . import llmd  # it imports this module
 
@@ -1727,11 +1731,13 @@ def check_mooncake_clocks(output: Path, run: Run, verdict: dict) -> None:
         if server.get("state") != "available" or advertised.get("state") != "ok":
             problems.append(f"Mooncake clocks: prefill engine {engine}'s clock was not served and advertised "
                             f"(server {server}, advertised {advertised})")
+    handoffs = 0
     for folder, meta in captures("decode", "scheduler").items():
         where = f"Mooncake clocks: decode scheduler {folder.name[:8]}"
         path = folder / "calibration.json"
         try:
             contacted, unresolved = recorded_handoff_peers(folder / "events.jsonl")
+            handoffs += len(contacted) + unresolved
             manifest = json.loads(path.read_text())
             peers = manifest["peers"]
             if not isinstance(peers, list) or not all(isinstance(peer, dict) for peer in peers):
@@ -1784,6 +1790,11 @@ def check_mooncake_clocks(output: Path, run: Run, verdict: dict) -> None:
                    for x in samples):
                 problems.append(f"{where}: {engine}'s mapping file ({peer['calibration_file']}) holds samples of "
                                 f"another run or clock pair")
+    # Requests were served and no decode scheduler recorded a handoff: there was nothing to verify above, which is
+    # not the same as every calibration being right.
+    if verdict.get("requests") and not handoffs:
+        problems.append(f"Mooncake clocks: no decode scheduler recorded a handoff, though the benchmark completed "
+                        f"{verdict['requests']} request(s): no calibration was verified")
 
 
 def api_server_slots(run: Run, side: Side) -> list[str]:
@@ -1962,6 +1973,12 @@ def check(bench: dict, prefill_steps: list[str], decode_steps: list[str], router
     errors = [error for error in bench.get("errors", []) if error]
     if bench.get("completed") != w.num_prompts or errors:
         problems.append(f"{bench.get('completed')} of {w.num_prompts} request(s) completed; errors: {errors[:3]}")
+    # Every request returns exactly its output length (the benchmark ignores end-of-sequence tokens; with speculative
+    # decoding a last step's surplus drafts are clipped): a shorter answer is a request cut short.
+    lengths = bench.get("output_lens") or []
+    if len(lengths) != w.num_prompts or any(n != w.output_len for n in lengths):
+        problems.append(f"output lengths {sorted(set(lengths))} of {len(lengths)} request(s), not "
+                        f"{w.output_len} each")
 
     sides = {"prefill": run.prefill, "decode": run.decode}
     # Several owners of requests per side: DP ranks, or instances.
@@ -2416,8 +2433,8 @@ def _prefix_hit_totals(ranks: dict[str, dict[tuple[int, int], dict]]) -> dict[st
 
 
 def _speculation(bench: dict, decode: dict[tuple[int, int], list[dict]], run: Run) -> dict:
-    """Speculative decoding's evidence: every request returned exactly its
-    output length (a last step's surplus drafts clipped); decode scheduled
+    """Speculative decoding's evidence (every request's output length is
+    `check`'s, for every run): decode scheduled
     drafts, and each of a step's drafted requests has exactly one acceptance
     record (`spec_acceptance`) in its owning DP rank's log, for that step:
     its drafts, and accepted drafts within them, the step's own count where
@@ -2426,10 +2443,6 @@ def _speculation(bench: dict, decode: dict[tuple[int, int], list[dict]], run: Ru
 
     spec = run.server.speculative
     problems = []
-    lengths = bench.get("output_lens") or []
-    if len(lengths) != run.workload.num_prompts or any(n != run.workload.output_len for n in lengths):
-        problems.append(f"output lengths {sorted(set(lengths))} of {len(lengths)} request(s), not "
-                        f"{run.workload.output_len} each")
 
     def count(value: object) -> bool:
         return isinstance(value, int) and not isinstance(value, bool) and value >= 0
@@ -4891,7 +4904,8 @@ def _monitored(run: Run, output: Path, benchmark) -> dict:
         try:
             if "begin_ns" in window and "end_ns" in window and owned is not None and ended is not None:
                 judgement = contamination.judge(samples, (window["begin_ns"], window["end_ns"]), owned, ended,
-                                                lifecycle=lifecycle, read_errors=read_errors)
+                                                lifecycle=lifecycle, read_errors=read_errors,
+                                                interval_s=sampler.interval_s if sampler is not None else None)
             else:
                 judgement = {"status": "unknown", "reasons": ["the window or an ownership snapshot is missing"],
                              "intervals": 0}

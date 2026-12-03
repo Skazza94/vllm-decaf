@@ -1,10 +1,12 @@
 """A simple, cheap monitor of foreign CPU use on the measured CPUs, and the rule that judges a run with it.
 
 A latency comparison is only worth reading if nothing but the campaign's own containers used the measured CPUs
-(0-13) while the benchmark ran. The monitor is deliberately small: one stdlib process on a CPU outside the measured
-set (15) that, once a second, reads the per-CPU lines of ``/proc/stat`` and the ``cpu.stat`` of the owned containers'
-cgroups, and timestamps both readings. **Nothing here scans ``/proc`` per process** (a richer sampler exceeded its own
-read bound under load and blocked a whole campaign).
+while the benchmark ran. The measured CPUs are those the run's containers may run on (the union of their cgroups'
+effective CPU sets), whatever the host: nothing here names a CPU or a cgroup layout. The monitor is deliberately
+small: one stdlib process, on a CPU outside the measured set when this process is allowed one, that, once a second,
+reads the per-CPU lines of ``/proc/stat`` and the ``cpu.stat`` of the owned containers' cgroups, and timestamps both
+readings. **Nothing here scans ``/proc`` per process** (a richer sampler exceeded its own read bound under load and
+blocked a whole campaign).
 
 *Foreign busy* of an interval is the CPU time the measured CPUs spent in user, nice and system mode (``/proc/stat``)
 minus the owned containers' user and system time (their cgroups): time spent by something that is not ours. Interrupt
@@ -18,7 +20,7 @@ decision is *exceeded* only if the estimate minus its bound is over the threshol
 bound is under it, and otherwise **unknown**; an unknown can never make a run clean. Accounting that is inconsistent
 beyond its own bound (owned usage above the host's busy time) is unknown, never clamped into evidence of cleanliness.
 Missing or reset counters, lost coverage of either end of the client's benchmark, owned cgroups that are not disjoint,
-whose identities changed or whose effective CPU sets are not inside 0-13 are unknown as well."""
+that were not found, whose identities changed or whose effective CPU sets are empty or changed are unknown as well."""
 
 import json
 import math
@@ -28,8 +30,6 @@ import sys
 import time
 from pathlib import Path
 
-MEASURED_CPUS = tuple(range(14))
-MONITOR_CPU = 15
 INTERVAL_S = 1.0
 MEAN_THRESHOLD_CPU = 0.20
 SAMPLE_THRESHOLD_CPU = 0.75
@@ -37,21 +37,26 @@ GAP_S = 3.0
 SLOW_READ_MS = 250.0
 SLOW_FRACTION = 0.10
 TICK_S = 1.0 / os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 0.01
-CGROUP_ROOT = "/sys/fs/cgroup/system.slice"
-CONSTANTS = {"measured_cpus": [0, 13], "monitor_cpu": MONITOR_CPU, "interval_s": INTERVAL_S,
+# The unified (v2) cgroup hierarchy: a container's cgroup is read from the kernel (its init's ``/proc/<pid>/cgroup``),
+# under whatever driver and layout the host's container runtime uses.
+CGROUP_MOUNT = "/sys/fs/cgroup"
+CONSTANTS = {"interval_s": INTERVAL_S,
              "mean_threshold_cpu": MEAN_THRESHOLD_CPU, "sample_threshold_cpu": SAMPLE_THRESHOLD_CPU,
              "gap_s": GAP_S, "slow_read_ms": SLOW_READ_MS,
              "slow_fraction": SLOW_FRACTION}
 
-# The sampler process: stdlib only, run pinned to MONITOR_CPU. Arguments: the output file, the file listing the owned
-# cgroups, the interval. It stops when ``<out>.stop`` exists. Each record holds both readings' instants (begin and end of
-# each read, on CLOCK_MONOTONIC) and the raw counters; nothing is interpreted here.
+# The sampler process: stdlib only. Arguments: the output file, the file listing the owned cgroups, the interval, the
+# starter's pid, the measured CPUs (a JSON list) and the CPU to run on (empty: wherever it is allowed). It stops when
+# ``<out>.stop`` exists. Each record holds both readings' instants (begin and end of each read, on CLOCK_MONOTONIC) and
+# the raw counters; nothing is interpreted here.
 SAMPLER = r"""
 import json, os, sys, time
 
 out, owned, interval = sys.argv[1], json.load(open(sys.argv[2])), float(sys.argv[3])
-cpus = set(range(14))
-parent = int(sys.argv[4]) if len(sys.argv) > 4 else os.getppid()  # the starter's pid, given by the starter: no race with its death
+parent = int(sys.argv[4])  # the starter's pid, given by the starter: no race with its death
+cpus = set(json.loads(sys.argv[5]))
+if sys.argv[6]:
+    os.sched_setaffinity(0, {int(sys.argv[6])})
 tick = time.monotonic()
 index = 0
 with open(out, "a", buffering=1) as handle:
@@ -102,9 +107,35 @@ def _cpu_set(text: str) -> set[int]:
     return found
 
 
+def measured_cpus(snapshot) -> set[int]:
+    """The measured CPUs of a run: those its containers may run on, the union of their effective CPU sets."""
+    found: set[int] = set()
+    for entry in (snapshot or {}).values():
+        try:
+            found |= _cpu_set(entry["cpus"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return found
+
+
+def interval_for(cpus: int) -> float:
+    """The sampling interval at which one sample can still be decided. Each reading of ``/proc/stat`` is quantized to a
+    tick a CPU, so an interval's bound grows with the measured CPUs while its length does not: the interval is long
+    enough to keep that bound well under the sample threshold (one second up to a few tens of CPUs, longer above)."""
+    return max(INTERVAL_S, float(math.ceil(4 * cpus * TICK_S / SAMPLE_THRESHOLD_CPU)))
+
+
+def monitor_cpu(measured: set[int], allowed=None) -> int | None:
+    """A CPU for the sampler outside the measured ones, among those this process may use (the highest); None when
+    every allowed CPU is measured: the sampler then runs among them, its own small use counted as foreign."""
+    allowed = os.sched_getaffinity(0) if allowed is None else set(allowed)
+    spare = allowed - set(measured)
+    return max(spare) if spare else None
+
+
 def _snapshot_problems(snapshot, label: str) -> list[str]:
-    """Why one snapshot of the owned containers cannot be trusted: empty, malformed, nested or shared cgroups, an
-    effective CPU set that is unreadable, empty or reaches outside the measured CPUs. Each snapshot is judged on its own."""
+    """Why one snapshot of the owned containers cannot be trusted: empty, malformed, nested or shared cgroups, a cgroup
+    that was not found, an effective CPU set that is unreadable or empty. Each snapshot is judged on its own."""
     if not isinstance(snapshot, dict) or not snapshot:
         return [f"{label}: no owned container"]
     problems = []
@@ -113,14 +144,18 @@ def _snapshot_problems(snapshot, label: str) -> list[str]:
         if not (isinstance(entry, dict) and all(isinstance(entry.get(k), str) for k in ("path", "started", "cpus"))):
             problems.append(f"{label}: container {str(cid)[:12]} has a malformed record")
             continue
+        if not entry["path"]:
+            problems.append(f"{label}: container {cid[:12]}: its cgroup was not found under {CGROUP_MOUNT} "
+                            "(the monitor reads the unified cgroup v2 hierarchy)")
+            continue
         paths.append(entry["path"].rstrip("/") + "/")
         try:
             effective = _cpu_set(entry["cpus"])
         except ValueError:
             problems.append(f"{label}: container {cid[:12]}: unreadable effective CPU set {entry['cpus']!r}")
             continue
-        if not effective or effective - set(MEASURED_CPUS):
-            problems.append(f"{label}: container {cid[:12]}: effective CPUs {entry['cpus']!r} are empty or not inside 0-13")
+        if not effective:
+            problems.append(f"{label}: container {cid[:12]}: its effective CPU set is empty or unreadable")
     if len(set(paths)) != len(paths):
         problems.append(f"{label}: two owned containers share a cgroup")
     ordered = sorted(set(paths))
@@ -217,10 +252,10 @@ CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "ste
 CG_FIELDS = ("user_usec", "system_usec", "nr_throttled")
 
 
-def _busy_rows(sample: dict):
+def _busy_rows(sample: dict, cpus):
     """The measured CPUs' eight counters each, as ``{cpu: [8 ints]}``; None if a CPU is missing or a counter malformed."""
     rows = {}
-    for cpu in MEASURED_CPUS:
+    for cpu in cpus:
         row = sample["cpu"].get(str(cpu))
         if not (isinstance(row, list) and len(row) == 8 and all(type(v) is int and v >= 0 for v in row)):
             return None
@@ -243,7 +278,7 @@ def _resets(a_cpu, b_cpu, a_cg, b_cg) -> list[str]:
     """Every counter that went backwards between two readings, found one by one BEFORE anything is summed (a fall in one
     counter offset by a rise in another must not pass)."""
     found = []
-    for cpu in MEASURED_CPUS:
+    for cpu in a_cpu:
         for name, before, after in zip(CPU_FIELDS, a_cpu[cpu], b_cpu[cpu]):
             if after < before:
                 found.append(f"CPU {cpu} {name} fell from {before} to {after}")
@@ -263,7 +298,8 @@ def _decide(rate: float, bound: float, threshold: float) -> str:
 
 
 def judge(samples: list[dict], window: tuple[int, int], start: dict, end: dict, *, lifecycle=None, read_errors=(),
-          mean_threshold: float = MEAN_THRESHOLD_CPU, sample_threshold: float = SAMPLE_THRESHOLD_CPU) -> dict:
+          mean_threshold: float = MEAN_THRESHOLD_CPU, sample_threshold: float = SAMPLE_THRESHOLD_CPU,
+          interval_s: float | None = None) -> dict:
     """Judge one window: ``samples`` are the sampler's records, ``window`` the client benchmark's own begin and end
     (CLOCK_MONOTONIC nanoseconds, bracketing the whole benchmark command), ``start``/``end`` the owned containers'
     identities at both ends, ``lifecycle`` the sampler's termination evidence (``Sampler.stop``), ``read_errors`` what the
@@ -279,15 +315,9 @@ def judge(samples: list[dict], window: tuple[int, int], start: dict, end: dict, 
         # Without admissible evidence the subtraction means nothing: neither clean nor contaminated can be said.
         return {"status": "unknown", "reasons": reasons, "intervals": 0}
     ids = sorted(start)
-    capacity = 0.0
-    for entry in start.values():
-        try:
-            effective = _cpu_set(entry["cpus"])
-        except ValueError:
-            continue
-        if effective <= set(MEASURED_CPUS):
-            capacity += len(effective)
-    capacity = min(float(len(MEASURED_CPUS)), capacity)
+    measured = sorted(measured_cpus(start))
+    # What the owned cgroups can use at once: each its own CPUs, all of them no more than the measured ones.
+    capacity = min(float(len(measured)), float(sum(len(_cpu_set(entry["cpus"])) for entry in start.values())))
     begin_ns, end_ns = window
     ordered = samples
     before = [i for i, s in enumerate(ordered) if max(s["h"][1], s["c"][1]) <= begin_ns]
@@ -300,14 +330,16 @@ def judge(samples: list[dict], window: tuple[int, int], start: dict, end: dict, 
     if len(span) < 2:
         return {"status": "unknown", "reasons": reasons + ["fewer than two samples cover the window"], "intervals": 0}
     gaps = [_mid(b["h"]) - _mid(a["h"]) for a, b in zip(span, span[1:])]
-    if max(gaps) > GAP_S:
+    # a gap is three sampling intervals without a sample (the interval is the recording's own, see ``interval_for``)
+    interval_s = interval_for(len(measured)) if interval_s is None else interval_s
+    if max(gaps) > GAP_S * interval_s / INTERVAL_S:
         reasons.append(f"a gap of {max(gaps):.2f} s between samples inside the window")
     slow = [s for s in span if (max(s["h"][1], s["c"][1]) - min(s["h"][0], s["c"][0])) / 1e6 > SLOW_READ_MS]
     if len(slow) > SLOW_FRACTION * len(span):
         reasons.append(f"{len(slow)} of {len(span)} samples took more than {SLOW_READ_MS:g} ms to read")
     rows = []
     for a, b in zip(span, span[1:]):
-        ha, hb, oa, ob = _busy_rows(a), _busy_rows(b), _cg_rows(a, ids), _cg_rows(b, ids)
+        ha, hb, oa, ob = _busy_rows(a, measured), _busy_rows(b, measured), _cg_rows(a, ids), _cg_rows(b, ids)
         if None in (ha, hb):
             reasons.append("a measured CPU is missing or malformed in the readings")
             continue
@@ -327,7 +359,7 @@ def judge(samples: list[dict], window: tuple[int, int], start: dict, end: dict, 
             reasons.append("samples out of order")
             continue
         foreign = (hb[0] - ha[0]) - (ob[0] - oa[0])
-        bound = capacity * (_mismatch_s(a) + _mismatch_s(b)) + 2 * len(MEASURED_CPUS) * TICK_S
+        bound = capacity * (_mismatch_s(a) + _mismatch_s(b)) + 2 * len(measured) * TICK_S
         rows.append({"dt": dt, "foreign": foreign, "bound": bound, "other": hb[1] - ha[1],
                      "owned": ob[0] - oa[0], "throttled": ob[1] - oa[1]})
     if not rows:
@@ -342,14 +374,14 @@ def judge(samples: list[dict], window: tuple[int, int], start: dict, end: dict, 
         if rate + bound < 0:
             row["inconsistent"] = True
     if verdicts["exceeded"]:
-        exceeded.append(f"{verdicts['exceeded']} one-second sample(s) above {sample_threshold} CPU")
+        exceeded.append(f"{verdicts['exceeded']} sample(s) above {sample_threshold} CPU")
     if verdicts["unknown"]:
         reasons.append(f"{verdicts['unknown']} sample(s) could not be decided against {sample_threshold} CPU")
     if any(row.get("inconsistent") for row in rows):
         reasons.append("owned usage is above the host's busy time beyond the accounting's own bound (inconsistent)")
     total = sum(row["dt"] for row in rows)
     mean = sum(row["foreign"] for row in rows) / total
-    mean_bound = (capacity * (_mismatch_s(span[0]) + _mismatch_s(span[-1])) + 2 * len(MEASURED_CPUS) * TICK_S) / total
+    mean_bound = (capacity * (_mismatch_s(span[0]) + _mismatch_s(span[-1])) + 2 * len(measured) * TICK_S) / total
     mean_decision = _decide(mean, mean_bound, mean_threshold)
     if mean_decision == "exceeded":
         exceeded.append(f"the window's mean foreign busy {mean:.3f} CPU is above {mean_threshold} CPU")
@@ -365,7 +397,8 @@ def judge(samples: list[dict], window: tuple[int, int], start: dict, end: dict, 
             "mean_foreign_cpu": mean, "mean_bound_cpu": mean_bound, "max_sample_foreign_cpu": worst,
             "other_cpu_mean": sum(row["other"] for row in rows) / total,
             "owned_cpu_mean": sum(row["owned"] for row in rows) / total, "samples": len(span),
-            "slow_reads": len(slow), "window_s": (end_ns - begin_ns) / 1e9, "capacity_cpu": capacity}
+            "slow_reads": len(slow), "window_s": (end_ns - begin_ns) / 1e9, "capacity_cpu": capacity,
+            "measured_cpus": measured, "interval_s": interval_s}
 
 
 # ------------------------------------------------------------------------------------------- host-side helpers
@@ -379,11 +412,12 @@ def owned_containers(topology: str) -> dict[str, dict]:
     ids = shell.run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"label={LABEL}={topology}"]).split()
     found = {}
     for cid in ids:
-        info = shell.run(["docker", "inspect", "-f", "{{.State.StartedAt}}|{{.State.Running}}", cid]).strip()
-        started, _, running = info.partition("|")
-        path = f"{CGROUP_ROOT}/docker-{cid}.scope"
+        info = shell.run(["docker", "inspect", "-f", "{{.State.StartedAt}}|{{.State.Running}}|{{.State.Pid}}",
+                          cid]).strip()
+        started, running, pid = (info.split("|") + ["", ""])[:3]
+        path = cgroup_of(pid)
         try:
-            cpus = Path(path, "cpuset.cpus.effective").read_text().strip()
+            cpus = Path(path, "cpuset.cpus.effective").read_text().strip() if path else ""
         except OSError:
             cpus = ""
         if running == "true":
@@ -391,22 +425,40 @@ def owned_containers(topology: str) -> dict[str, dict]:
     return found
 
 
+def cgroup_of(pid, proc: str = "/proc", mount: str = CGROUP_MOUNT) -> str:
+    """The cgroup directory of a process in the unified hierarchy, as the kernel names it (``0::<path>`` in its
+    ``cgroup`` file); empty when it has none there (a host on cgroup v1) or cannot be read."""
+    try:
+        lines = Path(proc, str(pid), "cgroup").read_text().splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        if line.startswith("0::"):
+            path = mount + line[3:]
+            return path if Path(path).is_dir() else ""
+    return ""
+
+
 class Sampler:
     """The sampler process, started and stopped around a window, with the evidence of how it ended."""
 
-    def __init__(self, directory: Path, owned: dict[str, dict], interval_s: float = INTERVAL_S):
+    def __init__(self, directory: Path, owned: dict[str, dict], interval_s: float | None = None):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.out = self.directory / "samples.jsonl"
         (self.directory / "owned-list.json").write_text(json.dumps({cid: e["path"] for cid, e in owned.items()}))
-        self.owned, self.interval_s, self.process = owned, interval_s, None
+        self.owned, self.process = owned, None
+        self.measured = sorted(measured_cpus(owned))
+        self.interval_s = interval_for(len(self.measured)) if interval_s is None else interval_s
+        self.cpu = monitor_cpu(set(self.measured))
 
     def start(self) -> None:
         for name in ("samples.jsonl", "samples.jsonl.stop", "sampler.json"):
             (self.directory / name).unlink(missing_ok=True)
         self.process = subprocess.Popen(
-            ["taskset", "-c", str(MONITOR_CPU), sys.executable, "-c", SAMPLER, str(self.out),
-             str(self.directory / "owned-list.json"), str(self.interval_s), str(os.getpid())],
+            [sys.executable, "-c", SAMPLER, str(self.out), str(self.directory / "owned-list.json"),
+             str(self.interval_s), str(os.getpid()), json.dumps(self.measured),
+             "" if self.cpu is None else str(self.cpu)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def wait_first(self, timeout_s: float = 5.0) -> None:
@@ -423,7 +475,8 @@ class Sampler:
         """Stop it (one more sample begins after the stop request, so the window's end is bracketed), reap it, and save how
         it ended (``sampler.json``): started, exit status, whether it had to be killed, whether it was reaped."""
         (self.directory / "samples.jsonl.stop").touch()
-        lifecycle = {"started": self.process is not None, "returncode": None, "forced_kill": False, "reaped": False}
+        lifecycle = {"started": self.process is not None, "returncode": None, "forced_kill": False, "reaped": False,
+                     "monitor_cpu": self.cpu, "measured_cpus": self.measured, "interval_s": self.interval_s}
         if self.process is not None:
             try:
                 lifecycle["returncode"] = self.process.wait(timeout=timeout_s)

@@ -456,6 +456,9 @@ class ProfilerConfig(unittest.TestCase):
                 peers.append(dict(peers[0]))
             elif change == "never handed off":
                 peers.append({"engine_id": "prefill-q_dp0", "status": "failed"})
+            if change == "nothing recorded":  # a scheduler whose capture holds no handoff, and no peer
+                rows, peers = rows[:1], []
+                (folder / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
             if change == "unresolved handoffs":  # the dictionary lost: nothing to verify against
                 rows = [row for row in rows if row.get("type") != "dictionary_fragment"]
                 peers = []
@@ -472,6 +475,15 @@ class ProfilerConfig(unittest.TestCase):
                 verdict = {"problems": []}
                 pd.check_mooncake_clocks(Path(tmp), run, verdict)
                 self.assertEqual(verdict["problems"] == [], change is None, verdict["problems"])
+        # Nothing recorded is nothing verified: a problem when the run served requests, and only then.
+        for change, served, clean in (("nothing recorded", 4, False), ("nothing recorded", 0, True), (None, 4, True)):
+            with self.subTest(change=change, served=served), tempfile.TemporaryDirectory() as tmp:
+                write(Path(tmp), change)
+                verdict = {"problems": [], "requests": served}
+                pd.check_mooncake_clocks(Path(tmp), run, verdict)
+                self.assertEqual(verdict["problems"] == [], clean, verdict["problems"])
+                if not clean:
+                    self.assertIn("no decode scheduler recorded a handoff", verdict["problems"][0])
         # anchors: an end without a start cannot align the producer; a start-only mapping can (drift unknown)
         for label, anchors, clean in (("end only", ("end",), False), ("start only", ("start",), True)):
             with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
@@ -774,7 +786,7 @@ def checked(request: str, ok: bool = True, **more) -> dict:
 
 
 GOOD = {
-    "bench": {"completed": 2, "errors": ["", ""], "mean_ttft_ms": 50.0},
+    "bench": {"completed": 2, "errors": ["", ""], "output_lens": [16, 16], "mean_ttft_ms": 50.0},
     "prefill": ONE_RANK + allocated("a", "b") + line(kv_transfers={"send": {"count": 2, "bytes": 2000, "failed": 0}}),
     "decode": ONE_RANK + line(kv_check=checked("a")) + line(kv_check=checked("b")),
     "routers": {"control": 50, "data0": 2100},
@@ -791,6 +803,23 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(verdict["problems"], [])
         self.assertEqual(verdict["kv_bytes_checked"], 2000)
         self.assertEqual(verdict["transfers"], {"count": 2, "bytes": 2000, "failed": 0})
+
+    def test_an_answer_cut_short_is_a_problem_of_any_run(self) -> None:
+        """Every request returns its output length, with or without speculative decoding: a shorter answer, or a
+        result without the lengths, is not a clean run."""
+        for label, bench in (("one short", {"output_lens": [16, 3]}), ("one missing", {"output_lens": [16]}),
+                             ("none reported", {"output_lens": None})):
+            with self.subTest(label):
+                problems = self.verdict(bench={**GOOD["bench"], **bench})["problems"]
+                self.assertTrue(any("output lengths" in p and "not 16 each" in p for p in problems), problems)
+
+    def test_a_results_directory_that_holds_files_is_refused(self) -> None:
+        """What a run judges is copied into its directory: files of an earlier run there would be judged as its
+        own wherever a copy brings nothing. Refused before anything starts."""
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "bench.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "is not empty"):
+                pd.execute(RUN, Path(directory))
 
     def test_each_failure_is_reported(self) -> None:
         cases = {
@@ -1153,7 +1182,7 @@ class GroupCheckTests(unittest.TestCase):
         prefill = (GROUPS_LAYOUT + allocated("a", "b") + prefill_events
                    + line(kv_transfers={"send": {"count": 2, "bytes": moved, "failed": 0}}))
         decode = GROUPS_LAYOUT + pulls + FIRST_STEPS + decode_events + "".join(line(kv_check=c) for c in checks)
-        return pd.check({"completed": 2, "errors": []}, [prefill], [decode],
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [prefill], [decode],
                         {"control": 50, "data0": moved + 100}, RUN)
 
     def test_groups_are_checked_and_their_evidence_kept(self) -> None:
@@ -1258,7 +1287,7 @@ class GroupCheckTests(unittest.TestCase):
             prefill = (layout + allocated("a", "b")
                        + line(kv_transfers={"send": {"count": 2, "bytes": moved, "failed": 0}}))
             decode = layout + pulls + FIRST_STEPS + "".join(line(kv_check=c) for c in checks)
-            return pd.check({"completed": 2, "errors": []}, [prefill], [decode],
+            return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [prefill], [decode],
                             {"control": 50, "data0": moved + 100}, RUN)
 
         self.assertEqual(verdict(0)["problems"], [])
@@ -1365,7 +1394,7 @@ class HybridCheckTests(unittest.TestCase):
         prefill = (layout + allocated("a", "b") + prefill_steps
                    + line(kv_transfers={"send": {"count": 2, "bytes": moved, "failed": 0}}))
         decode = layout + pulls + decode_steps + "".join(line(kv_check=c) for c in checks)
-        return pd.check({"completed": 2, "errors": []}, [prefill], [decode],
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [prefill], [decode],
                         {"control": 1, "data0": moved + 100}, RUN)
 
     def test_a_hybrid_handoff_passes_with_its_evidence(self) -> None:
@@ -1481,7 +1510,7 @@ class HybridCheckTests(unittest.TestCase):
             decode = [layout(0) + stepped("a", "d", 32, 1, 33) + stepped("b", "d", 32, 1, 33)
                       + hybrid_pull("b", offset=300) + line(kv_check=hybrid_check("b")),
                       layout(1) + hybrid_pull("a", attention=(0, a_pages)) + line(kv_check=a)]
-            return pd.check({"completed": 2, "errors": []}, [prefill], decode,
+            return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [prefill], decode,
                             {"control": 1, "data0": moved + 100}, dp_run(1, 2))
 
         right = verdict(2)
@@ -1528,7 +1557,7 @@ class HybridCheckTests(unittest.TestCase):
             with self.subTest(case=case):
                 prefills = [prefill if not run.decode.data_parallel_size > 1 else
                             prefill.replace(HYBRID_LAYOUT, layout(0))]
-                verdict = pd.check({"completed": 2, "errors": []}, prefills, decode,
+                verdict = pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefills, decode,
                                    {"control": 1, "data0": 2100}, run)
                 self.assertEqual(verdict["kv_checks"], 0)
                 if not messages:
@@ -1547,7 +1576,7 @@ class RecheckTests(SyntheticRouting, unittest.TestCase):
         if not timing:  # saved before server.timing existed (the roofline's runs)
             saved["server"] = {k: v for k, v in saved["server"].items() if k not in ("timing", "timing_args")}
         (directory / "run.json").write_text(json.dumps(saved, default=str))
-        (directory / "bench.json").write_text(json.dumps({"completed": 2, "errors": []}))
+        (directory / "bench.json").write_text(json.dumps({"completed": 2, "errors": [], "output_lens": [16] * 2}))
         (directory / "routers.json").write_text(json.dumps({"control": 50, "data0": moved + 100}))
         (directory / "tent.json").write_text("{}")
         # The one prefill engine's bootstrap evidence (DP 1, TP 1: the engine hosts its worker).
@@ -1623,7 +1652,7 @@ class TensorParallelCheckTests(unittest.TestCase):
     def verdict(self, logs=None, routers=None, tents=None, run=TP2) -> dict:
         logs = logs or [rank_logs(0), rank_logs(1)]
         tents = tents or {"prefill": [tent(), tent()], "decode": [tent(0), tent(0)]}
-        return pd.check({"completed": 2, "errors": []}, [p for p, _ in logs], [d for _, d in logs],
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [p for p, _ in logs], [d for _, d in logs],
                         routers or {"control": 50, "data0": 2100, "data1": 2100}, run, tents)
 
     def test_each_rank_is_checked_on_its_own_rail(self) -> None:
@@ -1723,7 +1752,7 @@ class DataParallelCheckTests(unittest.TestCase):
         prefill = prefill or [dp_layout(0) + allocated("a") + sent(1000), dp_layout(1) + allocated("b") + sent(1000)]
         decode = decode or [dp_layout(0) + line(kv_check=checked("a")) + line(kv_check=checked("b"))]
         run = run or dp_run(len(prefill), len(decode))
-        return pd.check({"completed": 2, "errors": []}, prefill, decode,
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefill, decode,
                         routers or {"control": 50, "data0": 2100}, run)
 
     def test_each_request_has_one_producer_and_one_consumer(self) -> None:
@@ -1980,7 +2009,7 @@ class InstanceCheckTests(unittest.TestCase):
         prefill = prefill or [dp_layout(0) + allocated("a") + sent(1000), dp_layout(0) + allocated("b") + sent(1000)]
         decode = decode or [dp_layout(0) + line(kv_check=checked("a")), dp_layout(0) + line(kv_check=checked("b"))]
         run = run or instances_run(["p0", "p1"][:len(prefill)], ["d0", "d1"][:len(decode)])
-        return pd.check({"completed": 2, "errors": []}, prefill, decode, {"control": 50, "data0": 2100}, run, tent)
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefill, decode, {"control": 50, "data0": 2100}, run, tent)
 
     def test_each_request_has_one_producing_and_one_consuming_instance(self) -> None:
         verdict = self.verdict()
@@ -2035,11 +2064,11 @@ class InstanceCheckTests(unittest.TestCase):
         prefill = [dp_layout(0) + allocated("a", "b") + sent(2000), dp_layout(1)]
         decode = [dp_layout(0) + line(kv_check=checked("a")) + line(kv_check=checked("b"))]
         run = dp_run(2, 1)
-        verdict = pd.check({"completed": 2, "errors": []}, prefill, decode, {"control": 1, "data0": 2100}, run,
+        verdict = pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefill, decode, {"control": 1, "data0": 2100}, run,
                            {"prefill": [tent_counters(2000), tent_counters(None)], "decode": [tent_counters(None)]})
         self.assertEqual(verdict["problems"], [])
         self.assertEqual(verdict["idle_ranks"], ["prefill DP rank 1 rank 0"])
-        problems = pd.check({"completed": 2, "errors": []}, prefill, decode, {"control": 1, "data0": 2100}, run,
+        problems = pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefill, decode, {"control": 1, "data0": 2100}, run,
                             {"prefill": [tent_counters(None), tent_counters(None)],
                              "decode": [tent_counters(None)]})["problems"]
         self.assertTrue(any("DP rank 0: prefill's TENT metrics lack tent_write_bytes_total" in p for p in problems),
@@ -2066,10 +2095,10 @@ class InstanceCheckTests(unittest.TestCase):
         prefill = [dp_layout(0) + allocated("a") + sent(1000), dp_layout(0) + allocated("b") + sent(1000)]
         decode = [dp_layout(0) + line(kv_check=checked("a")), dp_layout(0) + line(kv_check=checked("b"))]
         routers = {"control": 450, "data0": 2100}
-        problems = pd.check({"completed": 2, "errors": []}, prefill, decode, routers, run)["problems"]
+        problems = pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefill, decode, routers, run)["problems"]
         self.assertTrue(any("control network carried 450 bytes, too much" in p for p in problems), problems)
         # 450 bytes received at the router: 300 of them to or from the gateway.
-        verdict = pd.check({"completed": 2, "errors": []}, prefill, decode, routers, run, None, None,
+        verdict = pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefill, decode, routers, run, None, None,
                            self.exemption())
         self.assertEqual(verdict["problems"], [])
         self.assertEqual(verdict["control_network"], {"bytes": 450, "front_end_bytes": 300,
@@ -2077,7 +2106,7 @@ class InstanceCheckTests(unittest.TestCase):
         # What is left must still stay under the guard.
         exempt = self.exemption()
         exempt["ports"]["c"]["rx"] += 100
-        problems = pd.check({"completed": 2, "errors": []}, prefill, decode, routers, run, None, None,
+        problems = pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefill, decode, routers, run, None, None,
                             exempt)["problems"]
         self.assertTrue(any("carried 250 bytes besides the front end's 300" in p for p in problems), problems)
 
@@ -2123,7 +2152,7 @@ class InstanceCheckTests(unittest.TestCase):
                 change(exempt)
                 self.assertRegex("; ".join(pd.control_evidence(exempt, run)[2]), message)
                 # And through the checks: a problem, never a pass.
-                problems = pd.check({"completed": 2, "errors": []}, prefill, decode,
+                problems = pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefill, decode,
                                     {"control": 450, "data0": 2100}, run, None, None, exempt)["problems"]
                 self.assertRegex("; ".join(problems), message)
         # The exempt node is the run's gateway, whatever the saved one says.
@@ -2185,7 +2214,7 @@ class PackedCheckTests(unittest.TestCase):
                   + line(kv_transfers={"load": {"count": 2, "bytes": loaded, "failed": 0}})
                   + "".join(line(kv_check=c) for c in checks))
         prefill = layout + allocated("a", "b") + "".join(stepped(r, "p", 0, prompt - 1, prompt - 1) for r in ("a", "b"))
-        return pd.check({"completed": 2, "errors": []}, [prefill], [decode], {"control": 1, "data0": loaded + 100},
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [prefill], [decode], {"control": 1, "data0": loaded + 100},
                         NIXL)
 
     def test_checked_pages_and_moved_blocks_reconcile(self) -> None:
@@ -2253,7 +2282,7 @@ class PackedCheckTests(unittest.TestCase):
                   + "".join(line(kv_check=c) for c in checks))
         prefill = packed_layout() + allocated("a", "b") + "".join(stepped(r, "p", 0, 1, 1) for r in ("a", "b"))
         short = pd.Run(**{**NIXL.__dict__, "workload": pd.Workload(num_prompts=2, input_len=1)})
-        verdict = pd.check({"completed": 2, "errors": []}, [prefill], [decode], {"control": 1, "data0": 180},
+        verdict = pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [prefill], [decode], {"control": 1, "data0": 180},
                            short)
         self.assertEqual(verdict["problems"], [])
 
@@ -2272,7 +2301,7 @@ class NixlCheckTests(unittest.TestCase):
         tents = {"prefill": [{"tent_registered_buffer_bytes": 1600}],
                  "decode": [decode_tent if decode_tent is not None else {
                      "tent_read_bytes_total": 2000, "tent_registered_buffer_bytes": 1600}]}
-        return pd.check({"completed": 2, "errors": []}, [ONE_RANK + allocated("a", "b")], [decode],
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [ONE_RANK + allocated("a", "b")], [decode],
                         routers or {"control": 50, "data0": 2100}, run, tents)
 
     def test_decode_reads_the_bytes_it_checks(self) -> None:
@@ -2853,7 +2882,8 @@ class PrefixCachingCheckTests(unittest.TestCase):
                    + line(kv_transfers={"send": {"count": 2, "bytes": moved, "failed": 0}}))
         decode = (FULL_LAYOUT + decode_steps + decode_admissions + decode_events
                   + "".join(line(kv_check=c) for c in decode_checks))
-        return pd.check({"completed": run.workload.num_prompts, "errors": []}, [prefill], [decode],
+        return pd.check({"completed": run.workload.num_prompts, "errors": [],
+                         "output_lens": [run.workload.output_len] * run.workload.num_prompts}, [prefill], [decode],
                         {"control": 50, "data0": moved + 100}, run)
 
     def assertProblem(self, verdict: dict, *messages: str) -> None:
@@ -2877,7 +2907,7 @@ class PrefixCachingCheckTests(unittest.TestCase):
         self.assertProblem(verdict, "1 request(s) hit a cached prefix at prefill, fewer than the 2 expected")
         self.assertEqual(verdict["prefix_routing"]["expected_at_prefill"], 2)
         # Without prefix caching there is nothing to report.
-        self.assertIsNone(pd.check({"completed": 2, "errors": []}, [GROUPS_LAYOUT + allocated("a", "b") + line(
+        self.assertIsNone(pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [GROUPS_LAYOUT + allocated("a", "b") + line(
             kv_transfers={"send": {"count": 2, "bytes": 8}})], [GROUPS_LAYOUT], {"control": 1, "data0": 10},
             RUN)["prefix_routing"])
 
@@ -3359,7 +3389,7 @@ class HpTcpEvidenceTests(unittest.TestCase):
     def verdict(self, writes: str, prefill_tent=None, run=RUN) -> dict:
         prefill = ONE_RANK + allocated("a", "b") + writes
         tents = {"prefill": [{**tent(), **(prefill_tent or {})}], "decode": [tent(0)]}
-        return pd.check({"completed": 2, "errors": []}, [prefill], [GOOD["decode"]],
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [prefill], [GOOD["decode"]],
                         {"control": 50, "data0": 2100}, run, tents)
 
     def hp_tcp(self, verdict: dict) -> dict:
@@ -3445,7 +3475,7 @@ class HpTcpEvidenceTests(unittest.TestCase):
             kv_check=checked("a")) + line(kv_check=checked("b"))
         tents = {"prefill": [{"tent_registered_buffer_bytes": 1600, "tent_transport_attempts_total": 7}],
                  "decode": [{"tent_read_bytes_total": 2000, "tent_registered_buffer_bytes": 1600}]}
-        nixl = pd.check({"completed": 2, "errors": []}, [ONE_RANK + allocated("a", "b")], [decode],
+        nixl = pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, [ONE_RANK + allocated("a", "b")], [decode],
                         {"control": 50, "data0": 2100}, NIXL, tents)
         self.assertEqual(nixl["problems"], [])
         evidence = self.hp_tcp(nixl)
@@ -3637,7 +3667,7 @@ class HeterogeneousTpTests(unittest.TestCase):
             prefill, decode, ports = change(prefill, decode, ports)
         if tent_change:
             tent_change(tents)
-        return pd.check({"completed": 2, "errors": []}, prefill, decode, {"control": 50, "kv": moved + 500},
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, prefill, decode, {"control": 50, "kv": moved + 500},
                         self.run_for(prefill_tp, decode_tp, kv_heads, nixl, global_heads), tents, ports)
 
     def test_heads_resharded_either_way_over_both_connectors(self) -> None:
@@ -4193,7 +4223,7 @@ class HeterogeneousTpDataParallelTests(unittest.TestCase):
             {"prefill": sizes[0], "decode": sizes[1]}, dps, nixl)
         if change:
             prefill, decode, ports = change(prefill, decode, ports)
-        return pd.check({"completed": len(owners), "errors": []}, prefill, decode,
+        return pd.check({"completed": len(owners), "errors": [], "output_lens": [16] * len(owners)}, prefill, decode,
                         {"control": 1, "kv": moved + 500},
                         self.run_for(sizes, kv_heads, nixl, dps, len(owners)), tents, ports)
 
@@ -4509,7 +4539,7 @@ class NixlTcpBackendTests(SyntheticRouting, unittest.TestCase):
 
     def verdict(self, backend=None, change=None):
         run, p, d, ports, moved, tents = self.fixture(backend, change)
-        return pd.check({"completed": 2, "errors": []}, p, d, {"control": 50, "kv": moved + 500},
+        return pd.check({"completed": 2, "errors": [], "output_lens": [16] * 2}, p, d, {"control": 50, "kv": moved + 500},
                         run, tents if pd.uses_tent(run.server) else None, ports)
 
     def test_tcp_full_accounting_and_missing_identity(self):
@@ -4603,7 +4633,7 @@ class NixlTcpBackendTests(SyntheticRouting, unittest.TestCase):
         (out/"control-ports.json").write_text(json.dumps({"nodes":["gw"],"bytes":0,"ports":{"p0":{"node":"c","rx":50,"tx":0},"p1":{"node":"p","rx":0,"tx":25},"p2":{"node":"d","rx":0,"tx":25},"p3":{"node":"gw","rx":0,"tx":0}}}))
         for role,texts in (("prefill",p),("decode",d)):
             for rank,text in enumerate(texts):(out/getattr(run,role).step_log(role,0,rank)).write_text(text)
-        for file,data in (("bench.json",{"completed":2,"errors":[]}),("routers.json",{"control":50,"kv":moved+500}),("router-ports.json",ports)):
+        for file,data in (("bench.json",{"completed":2,"errors":[],"output_lens":[16,16]}),("routers.json",{"control":50,"kv":moved+500}),("router-ports.json",ports)):
             (out/file).write_text(json.dumps(data))
         self.assertEqual(pd.recheck(out)["problems"],[])
         with patch.object(topology,"exec_in",side_effect=AssertionError("must not fetch TENT")):
@@ -4625,7 +4655,7 @@ class NixlTcpBackendTests(SyntheticRouting, unittest.TestCase):
         (out/"control-ports.json").write_text(json.dumps({"nodes":["gw"],"bytes":0,"ports":{"p0":{"node":"c","rx":50,"tx":0},"p1":{"node":"p","rx":0,"tx":25},"p2":{"node":"d","rx":0,"tx":25},"p3":{"node":"gw","rx":0,"tx":0}}}))
         for role,texts in (("prefill",p),("decode",d)):
             for rank,text in enumerate(texts):(out/getattr(run,role).step_log(role,0,rank)).write_text(text)
-        for file,data in (("bench.json",{"completed":2,"errors":[]}),("routers.json",{"control":50,"kv":moved+500}),("router-ports.json",ports)):
+        for file,data in (("bench.json",{"completed":2,"errors":[],"output_lens":[16,16]}),("routers.json",{"control":50,"kv":moved+500}),("router-ports.json",ports)):
             (out/file).write_text(json.dumps(data))
         self.assertFalse((out/"tent.json").exists())
         verdict=pd.recheck(out)
@@ -4642,7 +4672,7 @@ class NixlTcpBackendTests(SyntheticRouting, unittest.TestCase):
         state={"nodes":{name:{"container":name,"interfaces":{"control":{"address":"10.250.0.1"}}}
                         for name in ("p","d","c")}}
         def collect(*_):
-            (output/"bench.json").write_text(json.dumps({"completed":2,"errors":[]}))
+            (output/"bench.json").write_text(json.dumps({"completed":2,"errors":[],"output_lens":[16,16]}))
             for role,texts in (("prefill",p),("decode",d)):
                 for rank,text in enumerate(texts):(output/getattr(run,role).step_log(role,0,rank)).write_text(text)
         def addresses(*_):return ["10.1.0.1"]*4
@@ -5137,7 +5167,7 @@ class DecodeContextParallelTests(unittest.TestCase):
         tents = {"prefill": [registered, registered],
                  "decode": [None if not answered[r] else {**registered, "tent_read_bytes_total": 10 * payloads[r]}
                             if read_series[r] else registered for r in range(2)]}
-        return pd.check({"completed": 1, "errors": [""]}, prefill, decode,
+        return pd.check({"completed": 1, "errors": [""], "output_lens": [16]}, prefill, decode,
                         {"control": 1, "data0": 200, "data1": 100}, run, tents)
 
     def test_a_notify_only_rank_passes_the_complete_verdict(self) -> None:
@@ -5216,7 +5246,7 @@ class DecodeContextParallelTests(unittest.TestCase):
             tents["decode"].append({**tent, "tent_read_bytes_total": 10 * len(moved)} if moved else tent)
         if change:
             change(prefill, decode, tents)
-        return pd.check({"completed": 1, "errors": [""]}, prefill, decode, {"control": 1, "kv": 10_000}, run,
+        return pd.check({"completed": 1, "errors": [""], "output_lens": [16]}, prefill, decode, {"control": 1, "kv": 10_000}, run,
                         tents)
 
     def test_unequal_tp_pairs_pass_the_complete_verdict_by_nixls_mapping(self) -> None:
@@ -5361,7 +5391,7 @@ class DecodeContextParallelTests(unittest.TestCase):
                                                       {**tent, "tent_read_bytes_total": 20}]}
         if change:
             change(prefill, decode, tents)
-        return pd.check({"completed": 2, "errors": ["", ""]}, prefill, decode,
+        return pd.check({"completed": 2, "errors": ["", ""], "output_lens": [16, 16]}, prefill, decode,
                         {"control": 1, "data0": 200, "data1": 200}, run, tents)
 
     def test_a_prefix_hit_leaves_its_pages_out_of_the_pull_and_the_transfer_accounting(self) -> None:
@@ -5597,6 +5627,21 @@ class EndpointObserverCapabilities(unittest.TestCase):
         self.assertEqual(caps({"CapAdd": ["IPC_LOCK"], "CapDrop": ["IPC_LOCK"]}), ([], ["IPC_LOCK"]))
         self.assertEqual(caps({"CapAdd": None, "CapDrop": None}), ([], []))
         self.assertEqual(caps({}), ([], []))
+
+    def test_the_observer_carries_its_endpoints_topology_label(self):
+        """The harness finds its containers by their topology label (`down`, the contamination monitor's owned
+        set): the observer takes its endpoint's, and none is invented for an endpoint that has none."""
+        from harness.endpoint_observer import observer_command
+        from harness.topology import LABEL
+
+        def labels(description):
+            command = observer_command("o", "srv", {"Image": "img", **description}, [12], "/in", Path("/out"))
+            return [command[i + 1] for i, arg in enumerate(command) if arg == "--label"]
+
+        self.assertEqual(labels({"Config": {"Labels": {LABEL: "lab", "other": "x"}}}),
+                         [f"{LABEL}=lab", "e2e.role=observer"])
+        for bare in ({}, {"Config": {}}, {"Config": {"Labels": None}}, {"Config": {"Labels": {"other": "x"}}}):
+            self.assertEqual(labels(bare), [])
 
     def test_an_opted_in_ebpf_endpoint_gives_its_observer_only_bpf_perfmon_and_the_artifacts(self):
         """The opt-in eBPF collector needs CAP_BPF and CAP_PERFMON (never CAP_SYS_ADMIN) and its built artifact

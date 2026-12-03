@@ -282,7 +282,7 @@ class RankRoutingEvidenceTests(unittest.TestCase):
         for name, records in (("x-gateway-epp.log", epp), ("x-decode0-sidecar.log", sidecar),
                               ("x-gateway-envoy.log", envoy)):
             (directory / name).write_text("".join(json.dumps(r) + "\n" for r in records))
-        (self.output / "bench.json").write_text(json.dumps({"completed": 2, "errors": []}))
+        (self.output / "bench.json").write_text(json.dumps({"completed": 2, "errors": [], "output_lens": [16] * 2}))
         logs: dict[tuple[str, int], list[str]] = {(role, dp): [] for role in ("prefill", "decode") for dp in (0, 1)}
         for request, (prefill, decode) in ran.items():
             engine = f"cmpl-{request}-0-abcd1234"

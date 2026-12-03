@@ -98,6 +98,24 @@ def router_bytes(parsed: spec.Spec, network: str) -> int:
 
 
 @NEEDS_DOCKER
+class LinkCheckScriptTests(unittest.TestCase):
+    def test_a_sender_nothing_listens_to_says_so(self) -> None:
+        """The link check's sender retries refused connections: when nothing ever listens it ends with that, not
+        with an error of its own."""
+        import socket
+        import subprocess
+        import sys
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]  # free, and closed again: connections to it are refused
+        done = subprocess.run([sys.executable, "-c", topology.CHECK_SEND, "127.0.0.1", "127.0.0.1", str(port), "16"],
+                              capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"nothing listened on 127.0.0.1:{port}", done.stderr)
+        self.assertNotIn("NameError", done.stderr)
+
+
 class StarTopologyTests(unittest.TestCase):
     SPEC = spec.parse({
         "name": "e2e-selftest",

@@ -275,6 +275,12 @@ def observer_command(name, container, description, cpus, input_path, output, pro
     host = description.get("HostConfig") or {}
     added = sorted(_capabilities(host.get("CapAdd")) & set(INHERITED_CAPABILITIES))
     dropped = sorted(_capabilities(host.get("CapDrop")))
+    # The endpoint's topology, as the harness labels its containers: `down` then finds an observer left by an
+    # interrupted run, and the contamination monitor counts its work as the run's own.
+    from .topology import LABEL
+
+    owner = ((description.get("Config") or {}).get("Labels") or {}).get(LABEL)
+    labels = ("--label", f"{LABEL}={owner}", "--label", "e2e.role=observer") if owner else ()
     return [
         "docker",
         "create",
@@ -282,6 +288,7 @@ def observer_command(name, container, description, cpus, input_path, output, pro
         "never",
         "--name",
         name,
+        *labels,
         "--network",
         f"container:{container}",
         "--pid",

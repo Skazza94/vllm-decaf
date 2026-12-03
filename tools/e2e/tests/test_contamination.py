@@ -32,7 +32,8 @@ def owned(ids=IDS, cpus=CPUS):
     return {cid: {"path": f"/sys/fs/cgroup/system.slice/docker-{cid}.scope", "started": "t0", "cpus": cpus} for cid in ids}
 
 
-def series(seconds=20, *, foreign=0.0, owned_cpu=3.0, hold=None, delays=None, start_ns=100 * NS, step=1.0):
+def series(seconds=20, *, foreign=0.0, owned_cpu=3.0, hold=None, delays=None, start_ns=100 * NS, step=1.0,
+           cpus=range(14)):
     """Sampler records at one-second intervals: the measured CPUs' busy time grows by ``owned_cpu + foreign`` CPU-s a
     second, the owned cgroups' by ``owned_cpu``. ``foreign`` may be a function of the second; ``delays[i]`` delays sample i's
     cgroup reading (a read that lands later) by that many seconds, during which the owned cgroups keep working."""
@@ -45,8 +46,8 @@ def series(seconds=20, *, foreign=0.0, owned_cpu=3.0, hold=None, delays=None, st
             own_total += owned_cpu
         delay = (delays or {}).get(i, 0.0)
         own_read = own_total + owned_cpu * delay  # the owned counters read late include the extra work
-        busy_each = busy_total / 14
-        cpu = {str(k): [int(busy_each / c.TICK_S), 0, 0, 1000, 0, 0, 0, 0] for k in range(14)}
+        busy_each = busy_total / len(cpus)
+        cpu = {str(k): [int(busy_each / c.TICK_S), 0, 0, 1000, 0, 0, 0, 0] for k in cpus}
         share = own_read / len(IDS)
         cg = {cid: {"user_usec": int(share * 1e6 * 0.8), "system_usec": int(share * 1e6 * 0.2), "nr_throttled": 0} for cid in IDS}
         rows.append({"i": i, "h": [t, t + 1_000_000], "c": [t + 1_000_000 + int(delay * NS), t + 2_000_000 + int(delay * NS)],
@@ -71,11 +72,11 @@ class Judgement(unittest.TestCase):
     def test_a_decisive_foreign_load_is_contaminated_by_the_sample_threshold_and_by_the_mean(self):
         burst = self.judge(series(foreign=lambda i: 3.0 if i == 10 else 0.0))
         self.assertEqual(burst["status"], "contaminated")
-        self.assertTrue(any("one-second sample" in r for r in burst["reasons"]), burst["reasons"])
+        self.assertTrue(any("sample(s) above" in r for r in burst["reasons"]), burst["reasons"])
         steady = self.judge(series(foreign=0.5))  # under 0.75 in every sample, above 0.20 on average
         self.assertEqual(steady["status"], "contaminated")
         self.assertTrue(any("mean foreign busy" in r for r in steady["reasons"]), steady["reasons"])
-        self.assertFalse(any("one-second sample" in r for r in steady["reasons"]))
+        self.assertFalse(any("sample(s) above" in r for r in steady["reasons"]))
 
     def test_a_load_just_under_the_thresholds_is_unknown_never_clean(self):
         near = self.judge(series(foreign=0.19))
@@ -88,7 +89,7 @@ class Judgement(unittest.TestCase):
         rows = series(owned_cpu=1.0, foreign=lambda i: 0.85 if i == 11 else 0.0, delays={11: 0.2})
         a, b = rows[10], rows[11]
         def host(sample):
-            return sum(r[0] + r[1] + r[2] for r in c._busy_rows(sample).values()) * c.TICK_S
+            return sum(r[0] + r[1] + r[2] for r in c._busy_rows(sample, range(14)).values()) * c.TICK_S
 
         def own(sample):
             return sum(r["user_usec"] + r["system_usec"] for r in c._cg_rows(sample, IDS).values()) / 1e6
@@ -149,7 +150,60 @@ class Judgement(unittest.TestCase):
         # a step-only interval inside the window is not what is judged: the whole client window is
         self.assertEqual(J(rows, (rows[5]["h"][1] + 1, rows[-6]["h"][0] - 1), owned(), owned())["status"], "clean")
 
-    def test_the_owned_set_must_be_disjoint_stable_and_inside_the_measured_cpus(self):
+    def test_the_measured_cpus_are_the_runs_containers_own_on_any_host(self):
+        """The CPUs judged are those the owned containers may run on, whatever they are: the same load on other CPUs,
+        or on more of them, is judged the same, and the judgement says which CPUs it measured."""
+        def at(cpus, foreign):
+            """Samples at the interval the sampler takes for these CPUs: 3 owned CPUs busy, ``foreign`` beside them."""
+            step = c.interval_for(len(cpus))
+            return series(cpus=cpus, step=step, owned_cpu=3.0 * step, foreign=foreign * step)
+
+        for label, text, cpus in (("a few", "2-5", range(2, 6)), ("more", "0-31", range(32)),
+                                  ("many", "0-63", range(64)), ("scattered", "1,3,40-41", (1, 3, 40, 41))):
+            with self.subTest(label):
+                rows, own = at(cpus, 0.0), owned(cpus=text)
+                clean = J(rows, window_of(rows), own, own)
+                self.assertEqual((clean["status"], clean["measured_cpus"]), ("clean", list(cpus)), clean)
+                loud = at(cpus, 2.0)
+                self.assertEqual(J(loud, window_of(loud), own, own)["status"], "contaminated")
+        # Many CPUs: a reading's tick quantization grows with them, so the sampler takes longer intervals, at which
+        # a sample can still be decided (at one second it could not, and no run on such a host would ever be clean).
+        self.assertEqual((c.interval_for(4), c.interval_for(14), c.interval_for(64)), (1.0, 1.0, 4.0))
+        many, wide = owned(cpus="0-63"), range(64)
+        at_one_second = series(cpus=wide)
+        self.assertEqual(J(at_one_second, window_of(at_one_second), many, many, interval_s=1.0)["status"], "unknown")
+        # Containers on different CPUs: their union is measured.
+        split = owned()
+        split[IDS[0]]["cpus"], split[IDS[1]]["cpus"] = "0-6", "7-13"
+        rows = series()
+        self.assertEqual(J(rows, window_of(rows), split, split)["measured_cpus"], list(range(14)))
+
+    def test_the_sampler_takes_a_cpu_outside_the_measured_ones_when_it_is_allowed_one(self):
+        self.assertEqual(c.monitor_cpu({0, 1, 2}, allowed={0, 1, 2, 3, 7}), 7)
+        self.assertIsNone(c.monitor_cpu({0, 1, 2}, allowed={0, 1, 2}))
+        self.assertIsNone(c.monitor_cpu(set(range(64)), allowed=set(range(8))))
+
+    def test_a_containers_cgroup_is_the_one_the_kernel_names(self):
+        """Whatever the runtime's cgroup driver or layout: the unified hierarchy's line of the container's init."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for pid, text in (("11", "0::/system.slice/docker-abc.scope\n"), ("12", "0::/docker/abc\n"),
+                              ("13", "12:cpu,cpuacct:/docker/abc\n1:name=systemd:/docker/abc\n"),
+                              ("14", "0::/kubepods/gone\n")):
+                (root / "proc" / pid).mkdir(parents=True)
+                (root / "proc" / pid / "cgroup").write_text(text)
+            for path in ("system.slice/docker-abc.scope", "docker/abc"):
+                (root / "cg" / path).mkdir(parents=True)
+            found = [c.cgroup_of(pid, str(root / "proc"), str(root / "cg")) for pid in ("11", "12", "13", "14", "99")]
+            self.assertEqual(found, [str(root / "cg/system.slice/docker-abc.scope"), str(root / "cg/docker/abc"),
+                                     "", "", ""])
+        missing = owned()
+        missing[IDS[0]]["path"] = ""
+        rows = series()
+        reasons = J(rows, window_of(rows), missing, missing)["reasons"]
+        self.assertTrue(any("its cgroup was not found" in r for r in reasons), reasons)
+
+    def test_the_owned_set_must_be_disjoint_stable_and_covered_by_the_recording(self):
         rows = series()
         window = window_of(rows)
         nested = owned()
@@ -327,7 +381,7 @@ class Review48(unittest.TestCase):
             (root / "owned.json").write_text("{}")
             launcher = (
                 "import subprocess, sys, os\n"
-                f"p = subprocess.Popen([sys.executable, '-c', {c.SAMPLER!r}, {str(root / 'samples.jsonl')!r}, {str(root / 'owned.json')!r}, '0.1', str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"p = subprocess.Popen([sys.executable, '-c', {c.SAMPLER!r}, {str(root / 'samples.jsonl')!r}, {str(root / 'owned.json')!r}, '0.1', str(os.getpid()), '[0]', ''], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                 "print(p.pid, flush=True)\nos._exit(0)\n")
             parent = subprocess.run([sys.executable, "-c", launcher], capture_output=True, text=True, timeout=30)
             pid = int(parent.stdout.split()[0])
@@ -349,8 +403,13 @@ class SamplerProcess(unittest.TestCase):
             (cgroup / "cpu.stat").write_text("usage_usec 10\nuser_usec 7\nsystem_usec 3\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n")
             (root / "owned.json").write_text(json.dumps({"x": str(cgroup), "gone": str(root / "missing")}))
             out = root / "samples.jsonl"
-            process = subprocess.Popen([sys.executable, "-c", c.SAMPLER, str(out), str(root / "owned.json"), "0.2"])
-            time.sleep(1.0)
+            here = sorted(os.sched_getaffinity(0))
+            measured, spare = here[:2], here[-1]
+            process = subprocess.Popen([sys.executable, "-c", c.SAMPLER, str(out), str(root / "owned.json"), "0.2",
+                                        str(os.getpid()), json.dumps(measured), str(spare)])
+            time.sleep(0.5)
+            self.assertEqual(os.sched_getaffinity(process.pid), {spare}, "the sampler runs on the CPU it was given")
+            time.sleep(0.5)
             asked = time.monotonic_ns()
             Path(str(out) + ".stop").touch()
             process.wait(timeout=10)
@@ -358,7 +417,7 @@ class SamplerProcess(unittest.TestCase):
             self.assertEqual(errors, [])
         self.assertGreaterEqual(len(rows), 3)
         first = rows[0]
-        self.assertEqual(sorted(first["cpu"], key=int), [str(i) for i in range(14)])
+        self.assertEqual(sorted(first["cpu"], key=int), [str(i) for i in measured])
         self.assertEqual(first["cg"]["x"], {"user_usec": 7, "system_usec": 3, "nr_throttled": 0})
         self.assertIsNone(first["cg"]["gone"])
         self.assertTrue(first["h"][0] <= first["h"][1] <= first["c"][0] <= first["c"][1])
@@ -408,6 +467,7 @@ class RunIntegration(unittest.TestCase):
                 Path(directory).mkdir(parents=True, exist_ok=True)
                 self.directory = directory
                 self.out = Path(directory) / "samples.jsonl"
+                self.interval_s = 1.0
 
             def start(self):
                 pass
@@ -461,6 +521,8 @@ class RunIntegration(unittest.TestCase):
             self.assertLessEqual(saved["begin_ns"], saved["end_ns"])
             self.assertEqual(judgement["status"], "clean", judgement)
             self.assertEqual(judgement["constants"]["mean_threshold_cpu"], 0.20)
+            self.assertEqual(judgement["measured_cpus"], list(range(14)))
+            self.assertNotIn("measured_cpus", judgement["constants"])
             quiet = Path(directory) / "off"
             quiet.mkdir()
             self.assertEqual(pd._monitored(self.run_with(), quiet, lambda: calls.append(2)), {})

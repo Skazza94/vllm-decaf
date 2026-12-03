@@ -356,11 +356,22 @@ Latency comparisons use two workload options of the harness.
 
 ### The contamination monitor
 
-The monitor is one stdlib process on a CPU outside the measured CPUs (15; the
-measured ones are 0-13). Once a second it reads the per-CPU lines of
-`/proc/stat` and the `cpu.stat` of the topology's own containers' cgroups,
-each reading with its own begin and end instants. It never scans `/proc` per
-process.
+The measured CPUs are those the topology's own containers may run on: the union
+of their cgroups' effective CPU sets, read at the start. The monitor is one
+stdlib process, on a CPU outside them when the harness is allowed one
+(otherwise among them, its own small use counted as foreign). At each interval
+it reads the per-CPU lines of `/proc/stat` and the `cpu.stat` of those
+containers' cgroups, each reading with its own begin and end instants. It never
+scans `/proc` per process.
+
+- Nothing names a CPU or a cgroup layout: a container's cgroup is the one the
+  kernel reports for it in the unified (v2) hierarchy, whatever the runtime's
+  cgroup driver. A host on cgroup v1 gives *unknown*.
+- The interval is one second up to a few tens of measured CPUs and longer
+  above. A reading's tick quantization grows with the CPUs, and a sample must
+  stay decidable against its threshold.
+- The measured CPUs, the sampler's CPU and the interval are saved with the
+  judgement (`monitor/judgement.json`, `monitor/sampler.json`).
 
 The *foreign busy* time of an interval is the user, nice and system time of
 the measured CPUs minus the owned cgroups' user and system time. Interrupt and
@@ -372,7 +383,7 @@ and the cgroups do not account it.
 The judgement's thresholds are:
 
 - mean foreign busy above 0.20 CPU;
-- any 1 s sample above 0.75 CPU;
+- any one sample above 0.75 CPU;
 - a throttled owned cgroup.
 
 The judgement is saved with its raw samples (`monitor/`, `bench-window.json`)
@@ -395,11 +406,11 @@ These are *unknown* as well:
 - accounting that is inconsistent beyond its own bound;
 - a reset or missing counter;
 - a measured CPU that is absent;
-- a gap above 3 s;
+- a gap above three sampling intervals;
 - many slow reads;
 - samples that do not bracket both ends of the client's benchmark;
-- owned cgroups that are not disjoint, whose identities changed between the
-  two ends, or whose effective CPU sets reach outside 0-13.
+- owned cgroups that are not disjoint, that were not found, whose identities
+  changed between the two ends, or whose effective CPU sets are empty.
 
 #### Fine print: strict evidence
 
@@ -413,8 +424,8 @@ recording. Each of these is *unknown*:
   checked one counter at a time before anything is summed, so a fall offset by
   another counter's rise is found;
 - an ownership snapshot that is invalid on its own (each snapshot is validated
-  separately: non-empty, disjoint cgroups, non-empty effective CPU sets inside
-  0-13);
+  separately: non-empty, disjoint cgroups that were found, non-empty effective
+  CPU sets);
 - an ownership snapshot that differs from the other (a changed id, start
   instant, cgroup path or effective CPU assignment).
 

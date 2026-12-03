@@ -228,6 +228,8 @@ for _ in range(200):
         break
     except ConnectionRefusedError:
         time.sleep(0.02)
+else:
+    sys.exit(f"nothing listened on {host}:{port} within 4 s (connections from {source} refused)")
 sender.sendall(b"x" * size)
 sender.shutdown(socket.SHUT_WR)
 sender.recv(1)
