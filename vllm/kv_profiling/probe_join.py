@@ -141,6 +141,59 @@ def _with_tcp_events(samples, admitted):
     return result
 
 
+def _plan(meta, engine, rank, observed, offer, group, aliases) -> dict:
+    """What one worker can match in one probe capture, whatever the transfer:
+    whether some sampled socket is another owner's, whether the capture is of
+    another host or namespace, and the worker's own socket samples with their
+    intervals (projected onto the reference clock when the two captures are
+    not of one clock domain, with the projection's uncertainty)."""
+    admitted, socket_samples = offer
+    # one clock domain: the same boot and clock source, and the same time
+    # namespace (None on a kernel without them, where every process reads the
+    # host's monotonic clock)
+    boot, _, source = _domain(meta)
+    same = _domain(meta) == _domain(observed) and bool(boot and source)
+    plan = {
+        "same": same,
+        "other_owner": False,
+        "owned": False,
+        "elsewhere": (
+            not meta.get("boot_id")
+            or observed.get("boot_id") != meta.get("boot_id")
+            or observed.get("net_namespace") != meta.get("net_namespace")
+        ),
+        "unprojected": False,
+        "samples": [],
+    }
+    for sample in socket_samples:
+        flow = sample["transport"]["tcp"]
+        if not any(
+            owner.get("engine_id") == engine
+            and owner.get("rank") == rank
+            and owner.get("pid") == meta.get("pid")
+            and owner.get("start_ticks") == meta.get("start_ticks")
+            and owner.get("net_namespace") == meta.get("net_namespace")
+            and owner.get("pid_namespace") == meta.get("pid_namespace")
+            for owner in _owners(flow, admitted)
+        ):
+            plan["other_owner"] = True
+            continue
+        plan["owned"] = True
+        if plan["elsewhere"]:
+            continue
+        begin, end, uncertainty = sample["sample_begin_ns"], sample["sample_end_ns"], 0
+        if not same:
+            clock = aliases.get(observed["clock_id"], observed["clock_id"])
+            ends = [group.project(clock, t) if group else None for t in (begin, end)]
+            if any(item is None for item in ends):
+                plan["unprojected"] = True
+                continue
+            begin, end = ends[0].time_ns, ends[1].time_ns
+            uncertainty = max(p.uncertainty_ns for p in ends)
+        plan["samples"].append((sample, flow, begin, end, uncertainty))
+    return plan
+
+
 def candidates(core_paths, probe_paths, group=None):
     """Associate only validated local engine/rank owners and projected intervals.
 
@@ -164,6 +217,26 @@ def candidates(core_paths, probe_paths, group=None):
         item[0]["process_id"]: inspect_trace(path, probe=True)
         for path, item in zip(probe_paths, probes)
     }
+    # Per probe capture, once: its admissions' owners and its socket samples
+    # (eBPF events offered as such). Per worker and probe, once: which of
+    # those samples the worker owns, on its host, and their intervals on the
+    # reference clock. A transfer then only compares intervals.
+    offers, plans = {}, {}
+
+    def offered(number):
+        if number not in offers:
+            samples = probes[number][1]
+            admitted = _admitted_owners(samples)
+            offers[number] = (
+                admitted,
+                [
+                    sample
+                    for sample in _with_tcp_events(samples, admitted)
+                    if sample.get("scope") == "socket"
+                ],
+            )
+        return offers[number]
+
     results = []
     for meta, rows, _, _, missing in core:
         context = meta.get("context", {})
@@ -187,7 +260,7 @@ def candidates(core_paths, probe_paths, group=None):
             }
             if missing:
                 reasons.add("core_sequence_loss")
-            for observed, samples, _, _, _ in probes:
+            for number, (observed, _, _, _, _) in enumerate(probes):
                 if "probe_schema" not in observed:
                     raise ValueError("expected endpoint probe stream")
                 expected_role = {"kv_producer": "prefill", "kv_consumer": "decode"}.get(
@@ -201,57 +274,34 @@ def candidates(core_paths, probe_paths, group=None):
                     "probe: " + problem
                     for problem in probe_health[observed["process_id"]]["problems"]
                 )
-                # one clock domain: the same boot and clock source, and the same
-                # time namespace (None on a kernel without them, where every
-                # process reads the host's monotonic clock)
-                boot, _, source = _domain(meta)
-                same = _domain(meta) == _domain(observed) and bool(boot and source)
-                admitted = _admitted_owners(samples)
-                for sample in _with_tcp_events(samples, admitted):
-                    if sample.get("scope") != "socket":
+                plan = plans.get((meta["process_id"], number))
+                if plan is None:
+                    plan = plans[meta["process_id"], number] = _plan(
+                        meta, engine, rank, observed, offered(number), group, aliases
+                    )
+                if plan["other_owner"]:
+                    reasons.add("ownership_unavailable_or_other_engine")
+                if not plan["owned"]:
+                    continue
+                if plan["elsewhere"]:
+                    reasons.add("host_or_namespace_mismatch")
+                    continue
+                left, right, transfer_uncertainty = start, row["time_ns"], 0
+                if not plan["same"]:
+                    clock = aliases.get(meta["clock_id"], meta["clock_id"])
+                    ends = [
+                        group.project(clock, t) if group else None
+                        for t in (left, right)
+                    ]
+                    if any(item is None for item in ends):
+                        reasons.add("unaligned_clocks")
                         continue
-                    flow = sample["transport"]["tcp"]
-                    owners = _owners(flow, admitted)
-                    if not any(
-                        owner.get("engine_id") == engine
-                        and owner.get("rank") == rank
-                        and owner.get("pid") == meta.get("pid")
-                        and owner.get("start_ticks") == meta.get("start_ticks")
-                        and owner.get("net_namespace") == meta.get("net_namespace")
-                        and owner.get("pid_namespace") == meta.get("pid_namespace")
-                        for owner in owners
-                    ):
-                        reasons.add("ownership_unavailable_or_other_engine")
-                        continue
-                    if (
-                        not meta.get("boot_id")
-                        or observed.get("boot_id") != meta.get("boot_id")
-                        or observed.get("net_namespace") != meta.get("net_namespace")
-                    ):
-                        reasons.add("host_or_namespace_mismatch")
-                        continue
-                    left, right = start, row["time_ns"]
-                    begin, end = sample["sample_begin_ns"], sample["sample_end_ns"]
-                    uncertainty = 0
-                    if not same:
-                        projected = [
-                            group.project(aliases.get(m["clock_id"], m["clock_id"]), t)
-                            if group
-                            else None
-                            for m, t in (
-                                (meta, left),
-                                (meta, right),
-                                (observed, begin),
-                                (observed, end),
-                            )
-                        ]
-                        if any(item is None for item in projected):
-                            reasons.add("unaligned_clocks")
-                            continue
-                        left, right, begin, end = [p.time_ns for p in projected]
-                        uncertainty = max(
-                            p.uncertainty_ns for p in projected[:2]
-                        ) + max(p.uncertainty_ns for p in projected[2:])
+                    if plan["unprojected"]:
+                        reasons.add("unaligned_clocks")
+                    left, right = ends[0].time_ns, ends[1].time_ns
+                    transfer_uncertainty = max(p.uncertainty_ns for p in ends)
+                for sample, flow, begin, end, sample_uncertainty in plan["samples"]:
+                    uncertainty = transfer_uncertainty + sample_uncertainty
                     if end + uncertainty < left or begin - uncertainty > right:
                         continue
                     match = found.setdefault(

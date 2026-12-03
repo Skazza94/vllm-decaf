@@ -513,7 +513,18 @@ function draw() {
   cv._g = { W, X };
 }
 function BIN_MS() { return (D.bin_ms || 100) * 1e6; }
-function maxInflight() { return Math.max(1, ...Object.values(D.inflight).flat().map(p => p[1] || 0)); }
+// The largest of a run's values, by a loop: a whole run does not fit in one
+// call's arguments. Once per loaded run (the points do not change).
+let inflightMax = null, inflightOf = null;
+function maxInflight() {
+  if (inflightOf !== D) {
+    let most = 1;
+    for (const points of Object.values(D.inflight))
+      for (const point of points) if ((point[1] || 0) > most) most = point[1];
+    inflightMax = most; inflightOf = D;
+  }
+  return inflightMax;
+}
 let slowThreshold = null;
 function kSlow(msValue) {
   if (slowThreshold == null && D.runkv.read_p50_ms != null)
@@ -649,7 +660,8 @@ function table() {
     `${rows.length} requests${pairSel ? " · " + (D.pair_labels?.[pairSel] || pairSel) : ""}`
     + (D.runkv.observations ? ` · ${D.runkv.observations} other observations listed separately` : "")
     + ` · ${META.summary_source.source} summary · click a header to sort`;
-  const maxR = Math.max(0, ...rows.map(r => r.read_ms.length ? Math.max(...r.read_ms) : 0));
+  let maxR = 0;
+  for (const r of rows) if (r.read_ms.length) maxR = Math.max(maxR, ...r.read_ms);
   $("tbl").innerHTML = `<thead><tr>${COLS.map(([k, n]) =>
     `<th data-k="${k}" ${k === sortKey ? `aria-sort="${sortDir > 0 ? "ascending" : "descending"}"` : ""}>${esc(n)}</th>`).join("")}</tr></thead><tbody>` +
     rows.map(r => `<tr data-k="${esc(r.key.scheduler_process_id)}|${esc(r.key.request)}|${esc(r.key.occurrence)}">` +

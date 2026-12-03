@@ -149,6 +149,13 @@ class Timelines:
     def __init__(self, sources, joins, group, alias, problems, not_available):
         self.sources = sources
         self.joins = joins
+        # the joins of one consumer request, in their order
+        self._joins_of = {}
+        for join in joins:
+            self._joins_of.setdefault(
+                (join["consumer_source"], _hashable(join["consumer_request"])), []
+            ).append(join)
+        self._entries_of = {}
         self.clocks = Clocks(group, alias)
         self.problems = problems
         self.not_available = not_available
@@ -266,6 +273,15 @@ class Timelines:
                 "every observation is kept and the step is not complete",
             )
         rows.append((row["begin_ns"], row["end_ns"], source))
+
+    def _entries(self, scheduler):
+        """A scheduler's request entries by request, in their order."""
+        entries = self._entries_of.get(scheduler.index)
+        if entries is None:
+            entries = self._entries_of[scheduler.index] = {}
+            for entry in scheduler.requests:
+                entries.setdefault(_hashable(entry["request"]), []).append(entry)
+        return entries
 
     def _index_writes(self):
         """Mooncake's producer-side inventory: every write batch once, with its
@@ -1377,8 +1393,7 @@ class Timelines:
             return []
         handoffs = [
             handoff
-            for entry in scheduler.requests
-            if entry["request"] == request
+            for entry in self._entries(scheduler).get(_hashable(request), ())
             for handoff in entry["handoffs"]
             if handoff["direction"] == "incoming"
             and handoff.get("sequence") is not None
@@ -1691,10 +1706,8 @@ class Timelines:
     ):
         matching = [
             join
-            for join in self.joins
-            if join["consumer_source"] == scheduler.index
-            and join["consumer_request"] == request
-            and join.get("consumer_handoff_sequence") is not None
+            for join in self._joins_of.get((scheduler.index, _hashable(request)), ())
+            if join.get("consumer_handoff_sequence") is not None
             and span.lo <= join["consumer_handoff_sequence"]
             and (span.hi is None or join["consumer_handoff_sequence"] < span.hi)
         ]
@@ -1772,6 +1785,14 @@ class Timelines:
                 result["producer_pending_ns"] = min(max(lp[0], 0), wait)
                 result["prepared_to_producer_handoff_ns"] = lp[0]
         return result
+
+
+def _hashable(identity):
+    """A recorded identity as a dictionary key: its text, or its bytes (the
+    decoder gives those as a one-entry mapping)."""
+    if isinstance(identity, dict):
+        return tuple(sorted(identity.items()))
+    return identity
 
 
 def _item_index(item):

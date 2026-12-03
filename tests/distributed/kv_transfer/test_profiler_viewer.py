@@ -255,6 +255,120 @@ def write_l1_transfer_fixture(tmp_path, clock_d=None, clock_p=None,
     return base
 
 
+def write_many_requests(base, count):
+    """A run of ``count`` requests, one READ each: a frontend, a consumer
+    scheduler and worker, a producer scheduler, and a start and end
+    calibration, in the recorder's row shapes."""
+    from uuid import uuid4
+
+    clock_d, clock_p, run_id = str(uuid4()), str(uuid4()), str(uuid4())
+    start_d, start_p, step = 1_000_000_000_000_000, 2_000_000_000_000_000, 2_000_000
+    fragments = [dict_fragment(1, "engine-p")]
+    front, sched, work, prod = [], [], [], []
+    for i in range(count):
+        request, handoff = 2 + 2 * i, 3 + 2 * i
+        t, tp = start_d + i * step, start_p + i * step
+        fragments += [dict_fragment(request, f"req-{i}"),
+                      dict_fragment(handoff, f"handoff-{i}")]  # fmt: skip
+        front.append(l1_event("request_bind", t + 500, request_ref=request,
+                              subject=1, aux0=1))  # fmt: skip
+        sched += [
+            l1_event("request_bind", t + 1000, request_ref=request, subject=1),
+            l1_event("handoff", t + 2000, request_ref=request, handoff_ref=request,
+                     peer_ref=1, subject=0, aux0=5, aux1=8),
+            l1_event("recv_finished_all", t + 900_000, request_ref=request, subject=2),
+        ]  # fmt: skip
+        work += [
+            l1_event("transfer_bind", t + 10_000, request_ref=request,
+                     handoff_ref=handoff, peer_ref=1, transfer=i + 1,
+                     selected_descriptors=4, aux0=0),
+            l1_event("prepared", t + 11_000, transfer=i + 1),
+            l1_event("post_begin", t + 12_000, transfer=i + 1),
+            l1_event("post_return", t + 50_000, transfer=i + 1, duration0_ns=38_000),
+            l1_event("complete_observed", t + 450_000, transfer=i + 1, subject=1,
+                     bytes=1_000_000, selected_descriptors=64, merged_descriptors=60,
+                     duration0_ns=38_000, aux0=30, aux1=400),
+            l1_event("transfer_retire", t + 460_000, transfer=i + 1),
+        ]  # fmt: skip
+        prod += [
+            l1_event("request_bind", tp + 2500, request_ref=request, subject=1),
+            l1_event("handoff", tp + 3000, request_ref=request, peer_ref=1,
+                     subject=1, aux0=5, aux1=8),
+        ]  # fmt: skip
+
+    def capture(name, events, meta):
+        rows = [meta]
+        for sequence, row in enumerate((*fragments, *events), 2):
+            rows.append({**row, "sequence": sequence})
+        rows.append({"schema": 1, "type": "end", "complete": True, "stats": {}})
+        write_capture(base / name / "events.jsonl", rows)
+
+    capture("a", sched, l1_metadata("many-d-sched", clock_d, run_id=run_id))
+    capture("b", work, l1_metadata("many-d-worker", clock_d, role="worker",
+                                   run_id=run_id))  # fmt: skip
+    capture("c", prod, l1_metadata("many-p-sched", clock_p, kv_role="kv_producer",
+                                   engine_id="engine-p", run_id=run_id))  # fmt: skip
+    capture("d", front, l1_metadata("many-d-front", clock_d, role="frontend",
+                                    run_id=run_id))  # fmt: skip
+    end = count * step
+    mapping = {
+        "start": [{"run_id": run_id, "local_generation": clock_d,
+                   "remote_generation": clock_p, "t1": start_d + 100_000,
+                   "t2": start_p + 100_000, "t3": start_p + 100_500,
+                   "t4": start_d + 100_900}],
+        "end": [{"run_id": run_id, "local_generation": clock_d,
+                 "remote_generation": clock_p, "t1": start_d + end + 1,
+                 "t2": start_p + end + 1, "t3": start_p + end + 501,
+                 "t4": start_d + end + 901}],
+        "model": "linear_estimate_not_a_bound",
+    }  # fmt: skip
+    (base / "a" / "calibration.json").write_text(json.dumps({
+        "run_id": run_id, "local_generation": clock_d, "clock_thread": "x",
+        "peers": [{"engine_id": "engine-p", "status": "ok",
+                   "remote_generation": clock_p,
+                   "calibration_file": "calibration-0.json"}],
+    }))  # fmt: skip
+    (base / "a" / "calibration-0.json").write_text(json.dumps(mapping))
+    return base
+
+
+def _lines_run(viewer_module, run_dir):
+    """The lines the viewer and the profiler's modules execute to build and
+    serve a run: a count that does not depend on the machine or its load."""
+    ours = (str(VIEWER.parent), str(VIEWER.parents[2] / "vllm" / "kv_profiling"))
+    lines = [0]
+
+    def local(frame, event, arg):
+        if event == "line":
+            lines[0] += 1
+        return local
+
+    def tracer(frame, event, arg):
+        return local if frame.f_code.co_filename.startswith(ours) else None
+
+    previous = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        run = viewer_module.ViewerApp([str(run_dir)]).run(0)
+        data = run.api_data()
+        run.api_run()
+    finally:
+        sys.settrace(previous)
+    return lines[0], len(data["requests"])
+
+
+def test_building_a_run_takes_work_in_proportion_to_its_requests(
+    viewer_module, tmp_path
+):
+    """Summarizing a run and building its view scan each record a bounded
+    number of times: four times the requests is about four times the work,
+    not sixteen (a scan of the whole run repeated for each request)."""
+    small, few = _lines_run(viewer_module, write_many_requests(tmp_path / "s", 100))
+    large, many = _lines_run(viewer_module, write_many_requests(tmp_path / "l", 400))
+    assert (few, many) == (100, 400)
+    assert large / small < 5, (small, large)
+
+
 def project_expected(base_ns, offset=1_000_000_000_000_000):
     return base_ns - offset
 

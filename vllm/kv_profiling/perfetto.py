@@ -42,11 +42,6 @@ def _rows(path: Path) -> tuple[list, bool]:
     return rows, False
 
 
-def truncated(path: Path) -> bool:
-    """Whether the capture ends in a cut row (see ``_rows``)."""
-    return _rows(path)[1]
-
-
 _EVENT_INTEGERS = frozenset(
     {"context", "request_ref", "handoff_ref", "transfer", "peer_ref", "subject"}
     | {"status", "tid", "post_pass"}
@@ -95,8 +90,10 @@ def _check_row(row) -> None:
             refuse(field)
 
 
-def _load(path: Path):
-    rows, _ = _rows(path)
+def _load(path: Path, with_cut: bool = False):
+    """A capture's metadata, events, dictionary, rows and whether sequences
+    are missing; with ``with_cut``, also whether its last row was cut."""
+    rows, cut = _rows(path)
     if not rows or not isinstance(rows[0], dict) or rows[0].get("type") != "metadata":
         raise ValueError("trace metadata missing")
     meta, decoder = rows[0], DictionaryDecoder()
@@ -141,6 +138,8 @@ def _load(path: Path):
             if row.get("complete") and stats.get("tail") != stats.get("head"):
                 missing = True
     # Resolve only after checking every fragment, including conflicting ones.
+    if with_cut:
+        return meta, events, decoder, rows, missing, cut
     return meta, events, decoder, rows, missing
 
 

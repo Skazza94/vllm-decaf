@@ -222,6 +222,14 @@ def engine_registry(captures):
     return registry
 
 
+def _identity_key(value):
+    """A resolved identity as a dictionary key: its text, or its bytes (the
+    decoder gives those as a one-entry mapping); None when unresolved."""
+    if isinstance(value, dict):
+        return tuple(sorted(value.items()))
+    return value
+
+
 def _clock_identity(meta):
     return (meta.get("boot_id"), meta.get("time_namespace"),
             meta.get("clock_source"))
@@ -233,6 +241,7 @@ class Run:
     def __init__(self, run_dir, run_index=0):
         self.dir = Path(run_dir)
         self.index = run_index
+        self._arrivals = {}
         self.problems = []
         self.build()
 
@@ -1179,6 +1188,23 @@ class Run:
                      or 0)
                 )
         producer_ids = {}
+        # The spine rows by what their records name, each list in spine
+        # order (a row once): the scans below take the first row that
+        # matches, as a walk over the whole spine would.
+        by_incoming, by_request, order = {}, {}, {}
+        for position, (tag, row) in enumerate(spine.items()):
+            order[tag] = position
+            by_request.setdefault(
+                _identity_key(row["spine"].get("request")), []
+            ).append(tag)
+            for h in row["spine"].get("handoffs", []):
+                if h.get("direction") != "incoming":
+                    continue
+                rows = by_incoming.setdefault(
+                    _identity_key(h.get("producer_request")), []
+                )
+                if not rows or rows[-1] is not row:
+                    rows.append(row)
         # producer schedulers attach by the spine's incoming handoff identity
         for entry in self.summary.get("requests", []):
             source = self._source_of(entry.get("source"))
@@ -1186,7 +1212,9 @@ class Run:
                 "kv_role"
             ) not in ("kv_producer", "kv_both"):
                 continue
-            for row in spine.values():
+            for row in by_incoming.get(
+                _identity_key(entry.get("request")), ()
+            ):
                 incoming = [
                     h for h in row["spine"].get("handoffs", [])
                     if h.get("direction") == "incoming"
@@ -1223,22 +1251,31 @@ class Run:
         all_edges = {}
         for edges in self.frontend_edges.values():
             all_edges.update(edges)
-        spine_chains = {
-            tag: set(self._ancestors(all_edges,
-                                     row["spine"].get("request")))
-            for tag, row in spine.items()
-        }
+        # the spine rows whose ancestor chain holds an id, in spine order
+        in_chain = {}
+        for tag, row in spine.items():
+            for member in set(self._ancestors(all_edges,
+                                              row["spine"].get("request"))):
+                in_chain.setdefault(_identity_key(member), []).append(tag)
         for entry in self.summary.get("requests", []):
             source = self._source_of(entry.get("source"))
             if source.get("role") != "frontend":
                 continue
             chain = set(self._ancestors(all_edges, entry.get("request")))
-            for tag, row in spine.items():
-                if (row["spine"].get("request") in chain
-                        or entry.get("request") in spine_chains[tag]):
-                    row["frontends"].append({"entry": entry,
-                                             "source": source})
-                    break
+            # the first spine row whose request is in this entry's chain, or
+            # whose own chain holds this entry's request
+            found = [
+                tags[0]
+                for tags in (
+                    *(by_request.get(_identity_key(c)) for c in chain),
+                    in_chain.get(_identity_key(entry.get("request"))),
+                )
+                if tags
+            ]
+            if found:
+                spine[min(found, key=order.__getitem__)]["frontends"].append(
+                    {"entry": entry, "source": source}
+                )
             else:
                 producer_ids[(source.get("process_id"),
                               entry.get("request"),
@@ -1254,18 +1291,19 @@ class Run:
         # joins the spine rows that own a transport with the entry's
         # request and occurrence (exact identity; no owner ⇒ it stays an
         # observation)
+        owning = {}
+        for row in spine.values():
+            for transport in row.get("transports", []):
+                rows = owning.setdefault(
+                    (_identity_key(transport.get("request")),
+                     transport.get("request_occurrence") or 0), []
+                )
+                if not rows or rows[-1] is not row:
+                    rows.append(row)
         for entry, source in self._pending_worker_entries:
             request = entry.get("request")
             occurrence = entry.get("request_occurrence") or 0
-            owners = [
-                row for row in spine.values()
-                if any(
-                    transport.get("request") == request
-                    and (transport.get("request_occurrence") or 0)
-                    == occurrence
-                    for transport in row.get("transports", [])
-                )
-            ]
+            owners = owning.get((_identity_key(request), occurrence), [])
             if owners:
                 for row in owners:
                     row["others"].append(
@@ -1301,34 +1339,44 @@ class Run:
         capture = l1_rows.get(spine_row["source"].get("process_id"))
         if not capture:
             return set()
-        request = spine_row["spine"].get("request")
-        ordered = sorted(capture["events"], key=lambda e: e["sequence"])
-        bind_counts = {}  # resolved request id -> binds seen (occurrence+1)
-        ids = {}
-        for event in ordered:
-            if SUMMARY._is_member(event):
-                continue
-            resolved = capture["decoder"].resolve(
-                event.get("request_ref") or 0
-            )
-            if event.get("kind") == "request_bind" and resolved == request:
-                bind_counts[request] = bind_counts.get(request, 0) + 1
-                continue
-            if event.get("kind") != "handoff":
-                continue
-            shared = capture["decoder"].resolve(
-                event.get("handoff_ref") or 0
-            )
-            if resolved == request and isinstance(shared, str):
-                # the handoff belongs to the occurrence its request's bind
-                # opened: the n-th bind (1-based) is occurrence n-1
-                handoff_occurrence = bind_counts.get(request, 1) - 1
-                ids.setdefault(handoff_occurrence, set()).add(shared)
+        by_request = capture.get("_transfer_ids")
+        if by_request is None:
+            # every request's ids in one pass over the capture, kept with it
+            by_request = capture["_transfer_ids"] = {}
+            ordered = sorted(capture["events"], key=lambda e: e["sequence"])
+            bind_counts = {}  # resolved request id -> binds seen (occurrence+1)
+            names = {}
+
+            def name(ref):
+                if ref not in names:
+                    names[ref] = capture["decoder"].resolve(ref)
+                return names[ref]
+
+            for event in ordered:
+                if SUMMARY._is_member(event):
+                    continue
+                resolved = _identity_key(name(event.get("request_ref") or 0))
+                if event.get("kind") == "request_bind":
+                    bind_counts[resolved] = bind_counts.get(resolved, 0) + 1
+                    continue
+                if event.get("kind") != "handoff":
+                    continue
+                shared = name(event.get("handoff_ref") or 0)
+                if isinstance(shared, str):
+                    # the handoff belongs to the occurrence its request's
+                    # bind opened: the n-th bind (1-based) is occurrence n-1
+                    handoff_occurrence = bind_counts.get(resolved, 1) - 1
+                    by_request.setdefault(resolved, {}).setdefault(
+                        handoff_occurrence, set()
+                    ).add(shared)
+        ids = by_request.get(
+            _identity_key(spine_row["spine"].get("request")), {}
+        )
         if occurrence is None:
             return set().union(*ids.values()) if ids else set()
         return ids.get(occurrence, set())
 
-    def _attach_mooncake_batch(self, transport, spine):
+    def _attach_mooncake_batch(self, transport, by_request):
         """One Mooncake write batch, resolved once per recorded member.
 
         Each member row carries (member request id, shared handoff id); a
@@ -1345,9 +1393,7 @@ class Run:
         unassigned = []
         for member, shared in member_pairs:
             candidates = []
-            for tag, row in spine.items():
-                if row["spine"].get("request") != member:
-                    continue
+            for tag, row in by_request.get(_identity_key(member), ()):
                 occurrence = row["spine"].get("request_occurrence") or 0
                 ids = self._spine_transfer_ids(
                     row, self.l1_rows, occurrence
@@ -1410,9 +1456,18 @@ class Run:
         spine rows match, or a Mooncake member whose shared handoff
         identity no unique incoming producer handoff records) stay
         unassigned — visible on the lanes, attributed to no request."""
+        named, by_request = {}, {}
+        for tag, row in spine.items():
+            named.setdefault(
+                (_identity_key(row["spine"].get("request")),
+                 row["spine"].get("request_occurrence") or 0), []
+            ).append(row)
+            by_request.setdefault(
+                _identity_key(row["spine"].get("request")), []
+            ).append((tag, row))
         for transport in self.transports:
             if transport["mooncake"]:
-                self._attach_mooncake_batch(transport, spine)
+                self._attach_mooncake_batch(transport, by_request)
                 continue
             request = transport.get("request")
             if not request:
@@ -1420,12 +1475,10 @@ class Run:
             occurrence = transport.get("request_occurrence") or 0
             engine = self._engine_of_transport(transport)
             matches = [
-                row for row in spine.values()
-                if row["spine"].get("request") == request
-                and (row["spine"].get("request_occurrence") or 0)
-                == occurrence
-                and self._engine_matches(engine,
-                                         row["source"].get("engine_id"))
+                row
+                for row in named.get((_identity_key(request), occurrence), ())
+                if self._engine_matches(engine,
+                                        row["source"].get("engine_id"))
             ]
             if not matches:
                 continue
@@ -1554,11 +1607,20 @@ class Run:
             span = self.window
             nbins = int((span[1] - span[0]) / (BIN_MS * 1_000_000)) + 1
             lane = [0] * nbins
+            # the intervals that can touch each bin (a bin of slack on both
+            # sides; the exact test stays below), in their order
+            width = BIN_MS * 1_000_000
+            near = [[] for _ in range(nbins)]
+            for interval in intervals:
+                first = max(0, int((interval[0] - span[0]) // width) - 1)
+                last = min(nbins - 1, int((interval[1] - span[0]) // width) + 1)
+                for b in range(first, last + 1):
+                    near[b].append(interval)
             for b in range(nbins):
                 lo = span[0] + b * BIN_MS * 1_000_000
                 hi = lo + BIN_MS * 1_000_000
                 events = []
-                for begin, end in intervals:
+                for begin, end in near[b]:
                     clipped_begin = max(begin, lo)
                     clipped_end = min(end, hi)
                     if clipped_begin >= clipped_end:
@@ -2631,23 +2693,29 @@ class Run:
         data = self.l1_rows.get(process_id)
         if not data or not request:
             return None
-        earliest = None
-        for event in data["events"]:
-            if event.get("kind") != "request_bind":
-                continue
-            if SUMMARY._is_member(event):
-                continue
-            if data["decoder"].resolve(event.get("request_ref") or 0) \
-                    != request:
-                continue
-            projected = self.project(
-                self._capture_by_process(process_id).meta.get("clock_id"),
-                event.get("time_ns"),
-            )[0]
-            if projected is not None:
-                earliest = (projected if earliest is None
-                            else min(earliest, projected))
-        return earliest
+        arrivals = self._arrivals.get(process_id)
+        if arrivals is None:
+            # every request's earliest bind, in one pass over the capture
+            arrivals = self._arrivals[process_id] = {}
+            clock = self._capture_by_process(process_id).meta.get("clock_id")
+            resolved = {}
+            for event in data["events"]:
+                if event.get("kind") != "request_bind":
+                    continue
+                if SUMMARY._is_member(event):
+                    continue
+                ref = event.get("request_ref") or 0
+                if ref not in resolved:
+                    resolved[ref] = data["decoder"].resolve(ref)
+                name = _identity_key(resolved[ref])
+                if name is None:
+                    continue
+                projected = self.project(clock, event.get("time_ns"))[0]
+                if projected is not None and (
+                    name not in arrivals or projected < arrivals[name]
+                ):
+                    arrivals[name] = projected
+        return arrivals.get(_identity_key(request))
 
     def _posting_strip(self, source, tid):
         """Single-strip convenience over :meth:`_posting_strips`."""
@@ -2773,6 +2841,7 @@ class Run:
                 eligible.append(transport["duration_ns"] / 1e6)
             if transport.get("throughput"):
                 throughputs.append(transport["throughput"])
+        median = self._pct(eligible, 50)
         self.runkv = {
             "requests": len(rows),
             "observations": len(self.observations),
@@ -2790,8 +2859,8 @@ class Run:
             "slow_reads": sum(
                 1 for t in self.transports
                 if t["state"] == "completed" and t.get("duration_ns")
-                and self._pct(eligible, 50) is not None
-                and t["duration_ns"] / 1e6 > 2 * self._pct(eligible, 50)
+                and median is not None
+                and t["duration_ns"] / 1e6 > 2 * median
             ),
             "percentile_method": "nearest-rank over eligible completed "
             "transfers (the summary publishes p50/p95/max; p99 here)",

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import timeline
 from .clock import clock_group
-from .perfetto import _clock_aliases, _domain, _load, truncated
+from .perfetto import _clock_aliases, _domain, _load
 from .schema import Failure, Subject
 from .transport import combined, ucx_lane_class
 
@@ -1296,8 +1296,7 @@ def _resolve_transports(sources, collectors, problems):
 
 def load_capture(path: Path):
     """Load one JSONL file with the exporter's rules, plus loss accounting."""
-    meta, events, decoder, rows, missing = _load(path)
-    cut = truncated(path)
+    meta, events, decoder, rows, missing, cut = _load(path, with_cut=True)
     ends = [row for row in rows if row.get("type") == "end"]
     stats = ends[-1].get("stats", {}) if ends else {}
     drops = {
@@ -1374,6 +1373,9 @@ class _Source:
         self.view_unavailable = []
         self.mooncake = self.context.get("connector") == "mooncake"
         self.health = self._adapter_health()
+        # the transfers by request and by handle, built once they are all known
+        self._transfers_by_request = None
+        self._transfers_by_handle = None
         self._classify()
 
     def _classify(self):
@@ -1877,7 +1879,11 @@ class _Source:
         """
         if not rows:
             return {}
-        by_handle = {item["transfer"]: item for item in self.transfers}
+        if self._transfers_by_handle is None:
+            self._transfers_by_handle = {
+                item["transfer"]: item for item in self.transfers
+            }
+        by_handle = self._transfers_by_handle
         batches = []
         posted_bytes = posted_descriptors = 0
         planned_bytes = planned_descriptors = 0
@@ -2262,17 +2268,17 @@ class _Source:
         every transfer of the id; otherwise the recorded order of the binds
         decides.
         """
-        count = self.occurrence_counts.get(raw, 0)
-        if count <= 1:
-            return [
-                item for item in self.transfers
-                if item.get("request_raw") == raw
-            ]
-        return [
-            item for item in self.transfers
-            if item.get("request_raw") == raw
-            and item["request_occurrence"] == index
-        ]
+        if self._transfers_by_request is None:
+            # once: every transfer is built and has its occurrence by now
+            self._transfers_by_request = {}
+            for item in self.transfers:
+                self._transfers_by_request.setdefault(
+                    item.get("request_raw"), []
+                ).append(item)
+        mine = self._transfers_by_request.get(raw, [])
+        if self.occurrence_counts.get(raw, 0) <= 1:
+            return list(mine)
+        return [item for item in mine if item["request_occurrence"] == index]
 
     def _build_request_occurrence(
         self, request, raw, index, total, rows, repeated
@@ -2480,6 +2486,12 @@ class _Source:
         self.requests.append(entry)
 
 
+def _key(value):
+    """A recorded identity as a dictionary key: its text, or its bytes (the
+    decoder gives those as a one-entry mapping)."""
+    return tuple(sorted(value.items())) if isinstance(value, dict) else value
+
+
 def _join_producers(sources):
     """Join consumer handoffs to producers by exact recorded identities.
 
@@ -2509,6 +2521,22 @@ def _join_producers(sources):
     producer_engines = {
         source.engine_id for source in sources if source.engine_id
     }
+    # the outgoing handoffs by what an incoming one is joined on, in order
+    outgoing_by = {}
+    for item in outgoing:
+        producer_source, producer_entry, producer_handoff = item
+        outgoing_by.setdefault(
+            (
+                producer_source.engine_id,
+                producer_source.mooncake,
+                _key(
+                    producer_handoff.get("transfer_id")
+                    if producer_source.mooncake
+                    else producer_entry["request"]
+                ),
+            ),
+            [],
+        ).append(item)
     joins = []
     unavailable = []
     for consumer_source, entry, handoff in incoming:
@@ -2538,17 +2566,7 @@ def _join_producers(sources):
                 }
             )
             continue
-        all_matches = [
-            (producer_source, producer_entry, producer_handoff)
-            for producer_source, producer_entry, producer_handoff in outgoing
-            if producer_source.engine_id == peer
-            and producer_source.mooncake == by_transfer
-            and (
-                producer_handoff.get("transfer_id") == remote
-                if by_transfer
-                else producer_entry["request"] == remote
-            )
-        ]
+        all_matches = outgoing_by.get((peer, by_transfer, _key(remote)), [])
         # Occurrence ordinals are local; they are not correlation evidence
         # across processes. If several outgoing handoffs carry the same
         # recorded identity, the join stays ambiguous until recorded
@@ -2645,6 +2663,15 @@ def _cross_process_spans(sources, joins, group, alias, not_available):
                 }
             )
         return []
+    # every posted transfer by the identities a join names, in input order
+    posted = {}
+    for source in sources:
+        for item in source.transfers:
+            if item["posted_time_ns"] is not None:
+                posted.setdefault(
+                    (_key(item["handoff"]), _key(item["peer"]), _key(item["request"])),
+                    [],
+                ).append((item, source))
     spans = []
     for join in joined:
         consumer_engine = sources[join["consumer_source"]].engine_id
@@ -2662,16 +2689,15 @@ def _cross_process_spans(sources, joins, group, alias, not_available):
         producer = sources[join["producer_sources"][0]]
         posts = [
             (item, sources[item["source"]])
-            for source in sources
-            for item in source.transfers
-            if item["handoff"] == join["producer_request"]
-            and item["peer"] == join["producer_engine"]
-            and item["request"] == join["consumer_request"]
-            and (
-                consumer_engine is None
-                or source.engine_id == consumer_engine
+            for item, source in posted.get(
+                (
+                    _key(join["producer_request"]),
+                    _key(join["producer_engine"]),
+                    _key(join["consumer_request"]),
+                ),
+                (),
             )
-            and item["posted_time_ns"] is not None
+            if consumer_engine is None or source.engine_id == consumer_engine
         ]
         if not posts or join["producer_handoff_time_ns"] is None:
             not_available.append(
