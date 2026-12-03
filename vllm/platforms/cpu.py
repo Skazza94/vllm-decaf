@@ -612,11 +612,13 @@ class CpuPlatform(Platform):
         # VllmConfig.__post_init__ and would undo the hybrid alignment below.
         cache_config = vllm_config.cache_config
         if not cache_config.user_specified_block_size:
-            # A simulation takes the minimum, the closest to the GPU default.
+            from vllm.config.cache import CacheConfig
+
+            # A simulation starts where the GPU platforms do.
             simulated = vllm_config.simulation_config.simulate_forward
             cache_config.block_size = cls._preferred_block_size_for_backends(
                 backend_classes,
-                _CPU_ATTN_BLOCK_MULTIPLE if simulated else 128,
+                CacheConfig.DEFAULT_BLOCK_SIZE if simulated else 128,
                 vllm_config,
             )
         if not model_config.is_hybrid:

@@ -742,6 +742,26 @@ def test_simulate_forward_prefill_context_parallel(
 
 
 @pytest.mark.skipif(not current_platform.is_cpu(), reason="Tests the CPU platform.")
+def test_simulated_engine_starts_from_the_gpu_default_block_size(
+    vllm_runner: type[VllmRunner], qwen3_0_6b_dir
+) -> None:
+    """Without ``--block-size`` a simulation models the 64-token blocks a GPU
+    deployment would use, not the CPU attention kernel's 32."""
+    from vllm.config import CacheConfig
+
+    with vllm_runner(
+        qwen3_0_6b_dir,
+        skip_tokenizer_init=True,
+        simulate_forward=True,
+        # Unset, as the platform resolves it (the runner sets one by default).
+        block_size=None,
+        kv_cache_memory_bytes=1024**3,
+        max_model_len=1024,
+    ) as vllm_model:
+        cache_config = vllm_model.llm.llm_engine.vllm_config.cache_config
+        assert cache_config.block_size == CacheConfig.DEFAULT_BLOCK_SIZE == 64
+
+
 def test_simulate_forward_cpu_hybrid_prefix_cache_multi_rank(
     vllm_runner: type[VllmRunner],
 ) -> None:

@@ -352,11 +352,10 @@ On arm64:
 - **MLA** keeps its chunked prefill and prefix caching, and its blocks are not
   forced to the CPU MLA kernel's 16 tokens.
 - **Block size**: the KV block size must be a multiple of 16, a GPU's
-  smallest. Without `--block-size` a simulation starts from 32 tokens, the
-  CPU attention kernel's size, where the GPU platforms start from 64; a hybrid
-  model's attention block is then aligned from that start (800 tokens where a
-  GPU deployment picks 832, for example). Pass `--block-size` to match the
-  deployment being modelled.
+  smallest. Without `--block-size` a simulation starts from 64 tokens, as the
+  GPU platforms do (not from the CPU attention kernel's 32), and a hybrid
+  model's attention block is aligned from that start (832 tokens for
+  Qwen3.5-27B, for example).
 - **Attention backends**: layers still pick the CPU platform's backends and
   kernels. `--decode-context-parallel-size` above 1 builds in a simulation, whose
   CPU backend keeps vLLM's DCP bookkeeping, for dense MLA (also with real NIXL

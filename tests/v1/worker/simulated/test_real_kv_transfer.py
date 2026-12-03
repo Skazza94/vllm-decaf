@@ -473,7 +473,7 @@ def qwen3_5_27b_model_dir(tmp_path_factory):
     provider compares against (16 key heads and 48 value heads of 128; 4
     attention KV heads of head_dim 256, a page 4,096 B a token at TP 1 and
     1,024 at TP 4; 48 gated delta-net layers beside 16 full attention
-    ones). Its attention blocks are 800 tokens (416 at TP 8; a page must
+    ones). Its attention blocks are 832 tokens (448 at TP 8; a page must
     cover a state's page), 400 when asked at TP 8."""
     directory = tmp_path_factory.mktemp("qwen3-5-27b")
     if not REAL:
@@ -2238,10 +2238,10 @@ def qwen3_5_27b_attention_block_sizes(qwen3_5_27b_model_dir, tmp_path_factory):
 @pytest.mark.parametrize(
     "tp, asked, want",
     [
-        (1, "auto", 800),
-        (2, "auto", 800),
-        (4, "auto", 800),
-        (8, "auto", 416),
+        (1, "auto", 832),
+        (2, "auto", 832),
+        (4, "auto", 832),
+        (8, "auto", 448),
         (1, "400", 800),
         (2, "400", 800),
         (4, "400", 800),
@@ -2262,10 +2262,11 @@ def test_qwen3_5_27b_picks_its_attention_block_sizes(
     qwen3_5_27b_attention_block_sizes, tp, asked, want
 ):
     """The published Qwen3.5-27B's attention blocks from the real
-    initialization (the CPU platform's simulated rule, the hybrid
-    alignment): automatic 800 at TP 1/2/4 and 416 at TP 8 (its 4 KV heads
-    replicated), an explicit 400 aligned back to 800 where a page must cover
-    a state's page and kept at TP 8 (its state page fits)."""
+    initialization (a simulation starts from 64 tokens, as the GPU
+    platforms do, then the hybrid alignment): automatic 832 at TP 1/2/4 and
+    448 at TP 8 (its 4 KV heads replicated), an explicit 400 aligned back to
+    800 where a page must cover a state's page and kept at TP 8 (its state
+    page fits)."""
     assert qwen3_5_27b_attention_block_sizes[(tp, asked)] == want
 
 
@@ -2278,8 +2279,8 @@ def test_qwen3_5_27bs_attention_block_sizes_predict_the_tp_pairs(
     layout splits over both sizes, the 4 KV heads split or replicate evenly —
     and the handshake's block-size rule (`validate_state_peer`: this
     instance's block or a divisor of it, checked before any READ, bytes
-    checked or not) pairs exactly the six without TP 8, all 800 blocks; TP
-    8's automatic 416 divides 800 neither way. The rule itself is
+    checked or not) pairs exactly the six without TP 8, all 832 blocks; TP
+    8's automatic 448 divides 832 neither way. The rule itself is
     exercised at the real handshake by the refusal test (a larger producer
     refused); the six TP8 verdicts await the e2e handshakes (stage 3)."""
     from vllm.v1.worker.simulated import state_layout as sl
@@ -2322,14 +2323,14 @@ def _mtp_sizes(by_tp_depth):
 QWEN3_5_MTP_BLOCK_SIZES = {
     "Qwen3.5-27B": _mtp_sizes(
         {
-            1: [800] * 3 + [832] * 2,
-            2: [800] * 3 + [832] * 2,
-            4: [800] * 3 + [832] * 2,
-            8: [416] * 5,
+            1: [832] * 5,
+            2: [832] * 5,
+            4: [832] * 5,
+            8: [448] * 5,
         }
     ),
     "Qwen3.5-35B-A3B": _mtp_sizes(
-        {1: [1056] + [1088] * 4, 2: [1056] + [1088] * 4, 4: [544] * 5, 8: [288] * 5}
+        {1: [1088] * 5, 2: [1088] * 5, 4: [576] * 5, 8: [320] * 5}
     ),
 }
 # (prefill TP, decode TP, depth) whose prefill block does not divide the
@@ -2516,16 +2517,16 @@ def test_qwen3_5s_mtp_pairs_unequal_tp_as_it_pairs_without(
                     else f"prefill block {peer} not dividing decode's {block}"
                 )
         assert len(ledger) == 120
-        # The engine's sizes, pinned: depth 4 widens the 27B's state page past
-        # 800 tokens' attention, depth 2 the 35B-A3B's past 1056.
+        # The engine's sizes, pinned: no depth widens a state page past the
+        # block the alignment picks from 64 tokens.
         assert sizes == QWEN3_5_MTP_BLOCK_SIZES[name]
         refused = {row for row, why in ledger.items() if why}
         assert {(p, d, k) for p, d, k, _ in refused} == QWEN3_5_MTP_REFUSED[name]
         assert all((p, d, k, not x) in refused for p, d, k, x in refused)
-    # Every pair into TP 8's 416; out of it only below depth 4 (800 blocks).
+    # Every pair into or out of TP 8's 448, which divides 832 neither way.
     assert QWEN3_5_MTP_REFUSED["Qwen3.5-27B"] == {
         (p, 8, k) for p in (1, 2, 4) for k in range(1, 6)
-    } | {(8, d, k) for d in (1, 2, 4) for k in (1, 2, 3)}
+    } | {(8, d, k) for d in (1, 2, 4) for k in range(1, 6)}
 
 
 NEMOTRON_3_ULTRA_LAYERS = (
@@ -2691,10 +2692,10 @@ def nemotron_ultra_mtp_block_sizes(nemotron_ultra_model_dir, tmp_path_factory):
 
 NEMOTRON_MTP_BLOCK_SIZES = _mtp_sizes(
     {
-        1: [8352, 8384, 8416, 8448, 8480],
-        2: [8352, 8384, 8416, 8448, 8480],
-        4: [4192, 4192, 4224, 4224, 4256],
-        8: [2112, 2112, 2112, 2112, 2144],
+        1: [8384, 8384, 8448, 8448, 8512],
+        2: [8384, 8384, 8448, 8448, 8512],
+        4: [4224, 4224, 4224, 4224, 4288],
+        8: [2112, 2112, 2112, 2112, 2176],
     }
 )
 # (prefill TP, decode TP, depth) whose prefill block does not divide the
@@ -2822,25 +2823,25 @@ def test_nemotron_hs_mtp_pairs_unequal_tp_as_it_pairs_without(
             )
     assert len(ledger) == 120
     # The engine's sizes, pinned: the depths widen TP 1's and 2's state page
-    # past 8,352 tokens (both keep the same attention block), TP 4's past
-    # 4,192 (depth 3) and TP 8's past 2,112 (depth 5).
+    # past 8,384 tokens (depth 3) and 8,448 (depth 5), both keeping the same
+    # attention block, TP 4's past 4,224 and TP 8's past 2,112 (depth 5).
     assert sizes == NEMOTRON_MTP_BLOCK_SIZES
     refused = {row for row, why in ledger.items() if why}
     assert {(p, d, k) for p, d, k, _ in refused} == NEMOTRON_MTP_REFUSED
     assert all((p, d, k, not x) in refused for p, d, k, x in refused)
     # The pairing map, pinned: TP 1 and 2 are one and the same block at
     # every depth; TP 4's halves of them only where its block divides
-    # (4,192 into 8,384 at depth 2, 4,224 into 8,448 at depth 4), TP 8's
-    # quarter into TP 1's and 2's 8,448 at depth 4 and into TP 4's 4,224 at
-    # depths 3 and 4; nothing else pairs.
+    # (4,224 into 8,448 at depths 3 and 4), TP 8's quarter into TP 1's and
+    # 2's 8,448 at those depths and its half into TP 4's 4,224 up to depth 4;
+    # nothing else pairs.
     admitted = {
         (1, 2): range(1, 6),
         (2, 1): range(1, 6),
-        (4, 1): (2, 4),
-        (4, 2): (2, 4),
-        (8, 1): (4,),
-        (8, 2): (4,),
-        (8, 4): (3, 4),
+        (4, 1): (3, 4),
+        (4, 2): (3, 4),
+        (8, 1): (3, 4),
+        (8, 2): (3, 4),
+        (8, 4): (1, 2, 3, 4),
     }
     assert NEMOTRON_MTP_REFUSED == {
         (p, d, k)
@@ -3340,6 +3341,8 @@ def test_each_rank_logs_its_own_transfers(
     group = SimpleNamespace(rank_in_group=tp_rank, is_last_rank=True)
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
+    first = SimpleNamespace(rank_in_group=0)
+    monkeypatch.setattr(parallel_state, "get_pcp_group", lambda: first)
     config = SimpleNamespace(
         simulation_config=SimpleNamespace(
             log_path=str(tmp_path / "steps.jsonl"), simulate_forward=True
@@ -7704,8 +7707,8 @@ def nemotron_3_nano_attention_block_sizes(nemotron_3_nano_model_dir, tmp_path_fa
     [
         (1, "auto", 2112),
         (2, "auto", 2112),
-        (4, "auto", 1056),
-        (8, "auto", 544),
+        (4, "auto", 1088),
+        (8, "auto", 576),
         (1, "1088", 2176),
         (2, "1088", 2176),
         (4, "1088", 1088),
@@ -7726,7 +7729,7 @@ def test_nemotron_3_nano_picks_its_attention_block_sizes(
     nemotron_3_nano_attention_block_sizes, tp, asked, want
 ):
     """The published Nemotron-3-Nano's attention blocks at real
-    initialization: automatic 2,112 at TP 1 and 2, 1,056 at TP 4 and 544 at
+    initialization: automatic 2,112 at TP 1 and 2, 1,088 at TP 4 and 576 at
     TP 8 (the automatic page must reach the rank's state page). An
     explicit 1,088 becomes the alignment's own base, so it is kept where
     one such page already covers the state (TP 4 and 8) and doubles to
@@ -7739,7 +7742,7 @@ def test_nixl_peers_pair_nemotron_3_nano_from_prefill_tp8_to_decode_tp4_at_1088(
     tmp_path, dirty
 ):
     """The round's Nemotron-3-Nano candidate over real NIXL: prefill TP 8
-    (544-token attention blocks, the CPU simulation's automatic size) to
+    (544-token attention blocks, what a block size of 32 is aligned to) to
     decode TP 4 reading 1,088 (each consumer block two producer blocks,
     block-size ratio 2). A 1,500-token prompt leaves the second consumer
     block's last producer sub-block uncovered; NIXL zeroes it, the states
@@ -7862,9 +7865,10 @@ def test_nixl_peers_refuse_nemotron_3_nanos_unequal_blocks(
     tmp_path, check, producer_tp, consumer_tp, peer_size, instance_size
 ):
     """The refusals issue 25 item 3 must keep, in both directions:
-    Nemotron-3-Nano prefill TP 4 (1,056-token attention blocks) to decode
-    TP 8 (automatic 544) — the decode block is smaller and does not divide;
-    prefill TP 8 (544) to decode TP 4 (automatic 1,056) — neither divides.
+    Nemotron-3-Nano prefill TP 4 (1,056-token attention blocks, aligned
+    from a block size of 32) to decode TP 8 (544) — the decode block is
+    smaller and does not divide; prefill TP 8 (544) to decode TP 4 (1,056) —
+    neither divides.
     The consumer's handshake refuses the producer before any READ, whether
     or not it checks bytes."""
     if not REAL:

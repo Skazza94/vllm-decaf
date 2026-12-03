@@ -188,13 +188,23 @@ pair fails at the handshake.
   `conv_kernel - 1 + k` rows, as vLLM allocates it, and the draft's attention
   layer is read with the target's. Decode refuses a producer of another depth
   before any READ, its state sizes differing.
-- Where the two sizes give different attention block sizes (Nemotron-3-Nano:
-  1056 tokens at TP 4, 2112 at TP 2; Qwen3.5-27B: 800 at TP 1, 2 and 4, 416 at
-  TP 8, a requested 400 kept at TP 8 and aligned to 800 below it; 416 and 800
-  pair with neither), only a decode block size that is a multiple of the
-  prefill's, as NIXL supports: each decode block is read as several prefill
-  blocks, the states one to one, each attention page read whole from one
-  producer, including pages holding several KV heads.
+- Where the two sizes give different attention block sizes, only a decode
+  block size that is a multiple of the prefill's, as NIXL supports: each decode
+  block is read as several prefill blocks, the states one to one, each
+  attention page read whole from one producer, including pages holding several
+  KV heads.
+- The automatic sizes rarely divide, so such a pair usually needs
+  `--block-size` (a size is aligned up until a page covers the rank's state
+  page):
+
+    | Model | Automatic sizes | With `--block-size` on both |
+    | --- | --- | --- |
+    | Nemotron-3-Nano | 2112 tokens at TP 1 and 2, 1088 at TP 4, 576 at TP 8: only TP 1 and 2 pair | `1088`: 2176 at TP 1 and 2, 1088 at TP 4 and 8 |
+    | Qwen3.5-27B | 832 at TP 1, 2 and 4, 448 at TP 8: only TP 1, 2 and 4 pair | `400`: 800 at TP 1, 2 and 4, 400 at TP 8 |
+
+  This rule is one condition among this section's: a pair it admits can still
+  be refused by another. A refused pair fails at the handshake, naming both
+  sizes.
 - Coverage combines that producer's head intervals only when they own the
   complete page exactly once, before comparing the native wire chunks. NIXL's
   refusal of head-sharded reads from several producers at unequal kernel block
