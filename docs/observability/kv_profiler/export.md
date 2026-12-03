@@ -161,8 +161,8 @@ directory's captures:
 - per-request rows;
 - the request × time lanes;
 - the record detail;
-- a run switch when several RUN_DIRs are given, each labelled by the transport
-  its records carry.
+- a run switch when several RUN_DIRs are given, each labelled by the last two
+  parts of its directory's path.
 
 The **transport** panel lists each worker's entries:
 
@@ -226,8 +226,11 @@ still loads.
 
 ### When a saved `summary.json` is reused
 
-A saved `summary.json` is reused only when its `viewer_input_fingerprints`
-match the inputs as found when the run is opened. They hold content hashes of:
+The viewer builds a run's summary from its captures when it opens the run. A
+`summary.json` in the run directory takes its place only when it carries
+`viewer_input_fingerprints` that match the inputs as found then. The summary
+command does not write them, so a summary saved with `--output` is rebuilt.
+They hold content hashes of:
 
 - each L1 capture and each collector (L2) capture;
 - the evidence documents;

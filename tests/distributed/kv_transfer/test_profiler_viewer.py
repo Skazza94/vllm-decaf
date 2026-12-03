@@ -698,6 +698,8 @@ def test_absent_sources_and_features(viewer_module, tmp_path):
     assert "l3" in meta["absent_sources"]
     assert "l2" in meta["absent_sources"]
     assert "ucx_protocols" in meta["absent_sources"]
+    # no observer recorded eBPF events: an absent source, like the others
+    assert "ebpf" in meta["absent_sources"]
     assert meta["features"]["ttft"].startswith("not recorded")
     data = run.api_data()
     assert data["requests"][0]["kvwait" if "kvwait" in data["requests"][0]
@@ -1111,6 +1113,12 @@ def test_page_click_handlers(viewer_module, l1_run):
     assert "observations per worker (process scope)" in report["transportObservations"]
     assert report["configFetchedFirst"] and report["configRefetched"]
     assert report["secondRunShown"] and report["lateAnswerIgnored"]
+    # a run's slow-read threshold is its own, computed again when it loads
+    assert report["thresholdRecomputed"] is True
+    # two producers, one pair each: a lane draws its own pair (two areas in
+    # all), and with a pair selected only that pair's lane draws
+    assert report["inflightAreasUnfiltered"] == 2
+    assert report["inflightAreasOfOnePair"] == 1
     # equal-duration operations select by transport key, drawing the
     # clicked operation's own acceptance instant
     assert report["equalDurationDots"] >= 2
@@ -1439,6 +1447,143 @@ def test_irq_rebaseline_on_decrease(viewer_module, tmp_path):
     rates = [p.get("net_rx_per_s") for p in run.irq_lane
              if p.get("net_rx_per_s") is not None]
     assert rates == pytest.approx([10.0, 5.0])
+
+
+def _observer_run(rows, request):
+    """An L1 baseline run with one observer capture of ``rows``."""
+    run_dir = write_l1_transfer_fixture(Path(tempfile.mkdtemp()), request=request)
+    meta = {
+        "schema": 1, "probe_schema": 1, "type": "metadata",
+        "run_id": _LAST["run_id"], "process_id": "p-obs-" + request,
+        "clock_id": str(__import__("uuid").uuid4()),
+        "clock_source": "CLOCK_MONOTONIC", "boot_id": "boot-a",
+        "time_namespace": "time:[1]", "net_namespace": "net:[10]",
+        "pid_namespace": "pid:[100]",
+        "context": {"role": "endpoint_observer", "endpoint_role": "decode",
+                    "endpoint": "decode0"},
+    }
+    end = {"schema": 1, "probe_schema": 1, "type": "end", "complete": True}
+    write_capture(run_dir / "obs" / "events.jsonl", [meta, *rows, end])
+    return run_dir
+
+
+def test_a_softirq_rate_is_the_sum_over_all_its_cpus_or_absent(viewer_module):
+    """NET_RX on two CPUs; CPU 1's counter falls in the second interval. The
+    softirq's rate is the sum over its CPUs: that interval has none (CPU 0's
+    alone would read as the whole), and the next one has both again."""
+    start = 1_000_000_000_000_000
+    rows = [
+        {"type": "event", "kind": "endpoint_metrics", "scope": "interrupts",
+         "entity": "softirqs",
+         "sample_begin_ns": start + index * 1_000_000_000,
+         "sample_end_ns": start + (index + 1) * 1_000_000_000,
+         "observation": {"counter_reset_or_identity_change": False,
+                         "softirqs": [dict(name="NET_RX", cpus=[0, 1],
+                                           counts=list(counts))]}}
+        for index, counts in enumerate([(100, 100), (110, 120), (120, 5), (130, 10)])
+    ]  # fmt: skip
+    run = viewer_module.ViewerApp([str(_observer_run(rows, "req-sq"))]).run(0)
+    rates = [p["net_rx_per_s"] for p in run.irq_lane if "net_rx_per_s" in p]
+    assert rates == pytest.approx([30.0, 15.0])
+
+
+def test_rtt_series_of_one_five_tuple_never_share_an_incarnation(viewer_module):
+    """A socket's counter reset starts a new series, and so does another
+    socket on the same five-tuple: neither lands on the other's number."""
+    start = 1_000_000_000_000_000
+
+    def sample(second, cookie, rtt, reset=False):
+        return {
+            "type": "event", "kind": "endpoint_metrics", "scope": "socket",
+            "entity": "flow", "sample_begin_ns": start + second * 1_000_000_000,
+            "sample_end_ns": start + (second + 1) * 1_000_000_000,
+            "transport": {"tcp": {
+                "cookie": cookie, "local_ip": "10.0.0.1", "local_port": 1,
+                "peer_ip": "10.0.0.2", "peer_port": 2,
+                "fields": {"rtt_us": {"value": rtt, "available": True}}}},
+            "observation": {"continuity": "counter_reset" if reset else "continuous"},
+        }  # fmt: skip
+
+    rows = [sample(0, [0, 1], 100), sample(1, [0, 1], 200, reset=True),
+            sample(2, [0, 2], 300), sample(3, [0, 2], 400)]  # fmt: skip
+    run = viewer_module.ViewerApp([str(_observer_run(rows, "req-rtt"))]).run(0)
+    series = {s["identity"]["incarnation"]: [p["rtt_us"] for p in s["points"]]
+              for s in run.rtt_series}  # fmt: skip
+    assert series == {0: [100], 1: [200], 2: [300, 400]}
+
+
+def test_a_retransmission_is_counted_once_for_a_request(viewer_module, l1_run):
+    """One retransmit event can be a candidate of two of a request's
+    transfers (their windows overlap): it is one retransmission."""
+    run, _ = l1_run
+    event = {"event": "tcp_retransmit_skb", "timestamp_ns": 5,
+             "socket": {"cookie": [0, 1]}}  # fmt: skip
+    other = {"event": "tcp_retransmit_skb", "timestamp_ns": 9,
+             "socket": {"cookie": [0, 1]}}  # fmt: skip
+    state = {"event": "inet_sock_set_state", "timestamp_ns": 5, "socket": {}}
+    transports = [
+        {"t0": 0, "t1": 10, "process_id": "w", "key": "0:1"},
+        {"t0": 5, "t1": 15, "process_id": "w", "key": "0:2"},
+    ]
+    run.probe_candidates = {
+        ("w", "1"): ("unique_temporal_candidate", [], [dict(event), state]),
+        ("w", "2"): ("unique_temporal_candidate", [], [dict(event), other]),
+    }
+    assert run._transfer_candidates(transports)["retx_cand"] == 2
+
+
+def test_the_posting_thread_is_found_among_all_threads_not_the_busiest(
+    viewer_module, l1_run
+):
+    """The page draws the busiest thread strips only; the thread that posted
+    a transfer is looked up among all of them, however idle it was."""
+    run, _ = l1_run
+    worker = next(c for c in run.captures
+                  if c.layer == "l1" and c.context.get("role") == "worker")  # fmt: skip
+
+    def strip(tid, busy):
+        return {
+            "identity": {"boot_id": worker.meta.get("boot_id"),
+                         "net_namespace": worker.meta.get("net_namespace"),
+                         "pid_namespace": worker.meta.get("pid_namespace"),
+                         "pid": worker.meta.get("pid"), "tid": tid,
+                         "thread_start_ticks": 1},
+            "joined_process": True, "points": [], "busy_s": busy,
+        }  # fmt: skip
+
+    strips = [strip(100 + i, 10.0) for i in range(viewer_module.MAX_THREAD_STRIPS)]
+    quiet = strip(7, 0.001)
+    run.all_thread_strips = [*strips, quiet]
+    run.thread_strips = strips
+    assert run._posting_strips(worker.process_id, 7, None) == [quiet]
+
+
+def test_a_reused_request_id_keeps_each_occurrences_records_apart(
+    viewer_module, tmp_path
+):
+    """One scheduler, one request ID used twice: each occurrence's record
+    list holds its own scheduler rows, split where the ID is bound again."""
+    run_dir = write_l1_transfer_fixture(tmp_path, request="req-twice")
+    path = run_dir / "a" / "events.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    later = 1_000_000_000_000_000 + 9_000_000_000
+    again = [
+        l1_event("request_bind", later, request_ref=1, subject=1),
+        l1_event("recv_finished_all", later + 900_000, request_ref=1, subject=2),
+    ]
+    rewrite_capture_rows(path, [*rows[:-1], *again, rows[-1]])
+    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    scheduler = next(c.process_id for c in run.captures
+                     if c.path == path)  # fmt: skip
+    times = {}
+    for occurrence in (0, 1):
+        payload = run.api_records(scheduler, "req-twice", occurrence)
+        times[occurrence] = sorted(
+            r["local_ns"] for r in payload["records"]
+            if r["layer"] == "L1" and r["process_id"] == scheduler
+        )
+    assert times[0] and times[1]
+    assert max(times[0]) < later <= min(times[1])
 
 
 def test_irq_reset_baseline_recovers_next_interval(viewer_module, tmp_path):

@@ -22,6 +22,7 @@ for a synchronous Mooncake WRITE, its terminal status qualifying its bytes.
 """
 
 import argparse
+import bisect
 import hashlib
 import json
 import math
@@ -1812,6 +1813,9 @@ class Run:
                     "busy_s": round(busy, 6),
                 })
         strips.sort(key=lambda s: -s["busy_s"])
+        # all of them answer "which thread posted this transfer"; the page
+        # draws the busiest only
+        self.all_thread_strips = strips
         self.thread_strips = strips[:MAX_THREAD_STRIPS]
         self.thread_strips_truncated = len(strips) > MAX_THREAD_STRIPS
 
@@ -1845,6 +1849,7 @@ class Run:
         series = {}
         by_entity = {}
         counter = {}
+        taken = {}
         for capture in self.rows["l3"]:
             for _line_no, row in capture.rows:
                 if (row.get("kind") != "endpoint_metrics"
@@ -1869,14 +1874,17 @@ class Run:
                     flow.get("peer_ip") or info.get("peer_ip"),
                     flow.get("peer_port") or info.get("peer_port"),
                 )
+                # one number per socket of the five-tuple (its cookie), and a
+                # new one after a counter reset: each taken from the tuple's
+                # own count, so a reset never lands on another socket's
                 incarnation = counter.setdefault(identity, {})
-                if cookie and cookie not in incarnation:
-                    incarnation[cookie] = len(incarnation)
-                number = incarnation.get(cookie, 0)
-                if (row.get("observation") or {}).get("continuity") == \
-                        "counter_reset":
-                    number += 1
-                    incarnation[cookie] = number
+                issued = taken.setdefault(identity, [0])
+                reset = (row.get("observation") or {}).get("continuity") == \
+                    "counter_reset"
+                if cookie not in incarnation or reset:
+                    incarnation[cookie] = issued[0]
+                    issued[0] += 1
+                number = incarnation[cookie]
                 key = identity + (number,)
                 end = row.get("sample_end_ns") or row.get("time_ns")
                 begin = row.get("sample_begin_ns")
@@ -2127,19 +2135,20 @@ class Run:
                 for item in items:
                     name = item.get("name")
                     rates = {}
+                    # the softirq's rate is the sum over its CPUs: published
+                    # only when every one of them has a rate (a CPU without
+                    # a baseline, or whose counter fell, leaves it out)
+                    whole = True
                     for cpu, count in self._irq_cpus("softirqs", item):
                         key = (name, cpu)
                         before, stamp = soft.get(key, (None, None))
                         soft[key] = (count, end)
-                        if stamp is None or before is None:
+                        if (stamp is None or before is None or not end
+                                or end <= stamp or count < before):
+                            whole = False
                             continue
-                        if not end or end <= stamp:
-                            continue
-                        delta = count - before
-                        if delta < 0:
-                            continue
-                        rates[key] = delta / ((end - stamp) / 1e9)
-                    if rates:
+                        rates[key] = (count - before) / ((end - stamp) / 1e9)
+                    if rates and whole:
                         projected = self.project(
                             capture.meta.get("clock_id"), end
                         )[0]
@@ -2639,6 +2648,7 @@ class Run:
         """
         rtt_max = retx = None
         reasons = set()
+        counted = set()
         for transport in transports:
             if transport.get("t0") is None:
                 continue
@@ -2671,7 +2681,13 @@ class Run:
             # retransmits are counted by their event type only; state
             # changes and resets are not retransmissions
             for tcp_event in events:
-                if tcp_event.get("event") == "tcp_retransmit_skb":
+                if tcp_event.get("event") != "tcp_retransmit_skb":
+                    continue
+                # one retransmission, once: it may be a candidate of several
+                # of this request's transfers
+                which = json.dumps(tcp_event, sort_keys=True, default=str)
+                if which not in counted:
+                    counted.add(which)
                     retx = (retx or 0) + 1
         if rtt_max is not None or retx is not None:
             basis = "unique_temporal_candidate"
@@ -2738,7 +2754,7 @@ class Run:
         meta = capture.meta
         lo, hi = interval or (None, None)
         out = []
-        for strip in self.thread_strips:
+        for strip in self.all_thread_strips:
             identity = strip["identity"]
             if identity["tid"] != tid or not strip.get(
                 "joined_process", False
@@ -2976,7 +2992,7 @@ class Run:
             "l1": any(c.layer == "l1" for c in self.captures),
             "l2": bool(self.rows["l2"]),
             "l3": bool(self.rows["l3"]),
-            "ebpf": self.ebpf.get("coverage") != "missing",
+            "ebpf": self.ebpf.get("coverage") != "disabled",
             "ucx_protocols": bool(self.ucx_docs),
             "libfabric_providers": bool(self.fi_docs),
             "client_bench": bool(list(self.dir.rglob("bench.log"))),
@@ -3130,6 +3146,27 @@ class Run:
             ]
         return payload
 
+    def _request_binds(self, process_id):
+        """A capture's request IDs, each with the sequences of its own bind
+        rows in order: where its occurrences begin."""
+        data = self.l1_rows.get(process_id)
+        if not data:
+            return {}
+        binds = data.get("_request_binds")
+        if binds is None:
+            binds = data["_request_binds"] = {}
+            for event in data["events"]:
+                if (event.get("kind") != "request_bind"
+                        or not event.get("request_ref")
+                        or SUMMARY._is_member(event)):
+                    continue
+                name = data["decoder"].resolve(event["request_ref"])
+                if isinstance(name, str):
+                    binds.setdefault(name, []).append(event.get("sequence") or 0)
+            for starts in binds.values():
+                starts.sort()
+        return binds
+
     def api_records(self, scheduler_process_id, request, occurrence):
         """Every record joined to one logical request; real provenance."""
         tag = (scheduler_process_id, request, occurrence)
@@ -3159,6 +3196,32 @@ class Run:
             producer["entry"].get("request")
             for producer in row.get("producer", [])
         }
+        # A request ID used again is several occurrences in one capture,
+        # split by the ID's own bind rows (as the summary splits them): of a
+        # process's rows that name the ID, only those of the occurrences
+        # attached to this request are its records.
+        attached = {spine_source.get("process_id"): {request: {occurrence}}}
+        for part in row.get("producer", []) + row.get("frontends", []) \
+                + row.get("others", []):
+            entry = part.get("entry") or {}
+            attached.setdefault(
+                (part.get("source") or {}).get("process_id"), {}
+            ).setdefault(entry.get("request"), set()).add(
+                entry.get("request_occurrence") or 0
+            )
+
+        def of_this_occurrence(process_id, names, sequence):
+            wanted = attached.get(process_id) or {}
+            binds = self._request_binds(process_id)
+            for name in names:
+                starts = binds.get(name) or ()
+                if len(starts) < 2 or name not in wanted:
+                    return True  # one occurrence, or none known to tell apart
+                index = max(bisect.bisect_right(starts, sequence or 0) - 1, 0)
+                if index in wanted[name]:
+                    return True
+            return False
+
         # each attached transport's worker generation: the handle's rows
         # from its own bind through retirement in that worker's records
         generation_rows = {}
@@ -3211,9 +3274,11 @@ class Run:
                     resolved = data["decoder"].resolve(event.get(ref) or 0)
                     if isinstance(resolved, str):
                         names.add(resolved)
+                named = names & ({request} | producer_ids)
                 match = (
-                    request in names
-                    or names & producer_ids
+                    bool(named) and of_this_occurrence(
+                        process_id, named, event.get("sequence")
+                    )
                     or (
                         event.get("kind") == "request_bind"
                         and SUMMARY._is_member(event)

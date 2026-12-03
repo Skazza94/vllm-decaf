@@ -1316,7 +1316,7 @@ def test_the_frontend_binds_engine_child_and_repeated_ids_exactly(
     parent = ParentRequest(request)
     child, _ = parent.get_child_info(1)
     f.child_parent(child, parent.request_id)
-    f.parent_item("cmpl-foo", "cmpl-foo-0")
+    f.parent_item("cmpl-foo", "cmpl-foo-0", 0)
     monkeypatch.setenv("VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", "1")
     plain = engine_request("cmpl-same")
     InputProcessor.assign_request_id(plain)
@@ -1333,6 +1333,7 @@ def test_the_frontend_binds_engine_child_and_repeated_ids_exactly(
     assert edge["handoff"] == engine[0]["request"]
     (item,) = [e for e in events if e["subject"] == Subject.PARENT_TO_ITEM]
     assert (item["request"], item["handoff"]) == ("cmpl-foo-0", "cmpl-foo")
+    assert item["aux0"] == 0  # the prompt's index, recorded and not read off the ID
 
 
 # ------------------------------------------------------------- exporter
@@ -1596,7 +1597,7 @@ def frontend_batches(kind, first):
     base = [ids("b", i) for i in r]
     return {
         "api_request": [(base[i], ids("d", i), ids("c", i), True) for i in r],
-        "parent_item": [(ids("c", i), ids("i", i)) for i in r],
+        "parent_item": [(ids("c", i), ids("i", i), i) for i in r],
         "external_engine": [(ids("x", i), ids("y", i)) for i in r],
         "child_parent": [(ids("k", i), ids("m", i)) for i in r],
     }[kind]

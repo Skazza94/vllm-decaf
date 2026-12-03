@@ -1018,7 +1018,7 @@ class Timelines:
             "to_external": {},  # engine ID -> [(external ID, time)]
             "to_parent_engine": {},  # child engine ID -> [parent engine ID]
             "item_rows": {},  # item ID -> [(time, parent ID)]
-            "items_of": {},  # parent ID -> [(time, item ID)]
+            "items_of": {},  # parent ID -> [(time, item ID, prompt index)]
             "entries": {},  # parent ID -> [(time, base ID)]
             "headers": {},  # base ID -> [time]
         }
@@ -1034,7 +1034,9 @@ class Timelines:
                 index["entries"].setdefault(name, []).append((time, target))
             elif subject == 3 and target is not None:
                 index["item_rows"].setdefault(name, []).append((time, target))
-                index["items_of"].setdefault(target, []).append((time, name))
+                index["items_of"].setdefault(target, []).append(
+                    (time, name, row["aux0"])
+                )
             elif subject == 4 and target is not None:
                 index["engine_binds"].setdefault(target, []).append((time, name))
                 index["to_external"].setdefault(name, []).append((target, time))
@@ -1057,7 +1059,7 @@ class Timelines:
         entry was not recorded would make them look balanced."""
         entries = sorted(t for t, _ in index["entries"].get(parent, ()))
         firsts = sorted(
-            t for t, item in index["items_of"].get(parent, ()) if _item_index(item) == 0
+            t for t, _, prompt in index["items_of"].get(parent, ()) if prompt == 0
         )
         j = 0
         for entry in entries:
@@ -1111,9 +1113,9 @@ class Timelines:
         # (clients ``batch`` and ``batch-0``), so the parent's own ID is never mixed
         # with prompt IDs, and a parent with no item stage whose ID is also some
         # call's prompt ID cannot tell its engine binds from that call's.
-        externals = {item for _, item in items} if items else {parent}
+        externals = {item for _, item, _ in items} if items else {parent}
         events = [(t, 0, (t, base)) for t, base in index["entries"].get(parent, ())]
-        events += [(t, 1, item) for t, item in items]
+        events += [(t, 1, (item, prompt)) for t, item, prompt in items]
         for external in externals:
             events += [
                 (t, 2, (t, engine))
@@ -1132,7 +1134,7 @@ class Timelines:
             or any(
                 (item in index["entries"] and self._unindexed(index, item))
                 or self._overbound(index, item)
-                for _, item in items
+                for _, item, _ in items
             )
             # This parent's own ID is a prompt ID and some call used it directly.
             or (
@@ -1143,7 +1145,7 @@ class Timelines:
         if withhold:
             # Nothing is assigned: the engine binds of the prompts and of the parent's
             # own ID are all ambiguous.
-            for external in {item for _, item in items} | {parent}:
+            for external in {item for _, item, _ in items} | {parent}:
                 for key in index["engine_binds"].get(external, ()):
                     result[key] = _AMBIGUOUS
             index["blocks"][parent] = result
@@ -1171,7 +1173,7 @@ class Timelines:
                             pending, unknown = [], 0
             index["blocks"][parent] = result
             return result
-        entries, item_ids, engines = [], [], []
+        entries, item_ids, engines, firsts = [], [], [], 0
 
         def close(complete):
             if not engines:
@@ -1190,22 +1192,21 @@ class Timelines:
             if kind == 0:
                 entries.append(key)
             elif kind == 1:
-                item_ids.append(key)
+                item_ids.append(key[0])
+                firsts += key[1] == 0
             else:
                 engines.append(key)
                 # Open until the engine binds balance the item binds and every entry has
                 # its first prompt (an entry with no item bind yet is a call that has
                 # not begun to bind prompts: its events are still to come).
                 balanced = (
-                    len(engines) == len(item_ids)
-                    and sum(1 for item in item_ids if _item_index(item) == 0)
-                    >= len(entries)
+                    len(engines) == len(item_ids) and firsts >= len(entries)
                     if item_ids
                     else len(engines) == len(entries)
                 )
                 if balanced:
                     close(True)
-                    entries, item_ids, engines = [], [], []
+                    entries, item_ids, engines, firsts = [], [], [], 0
         close(False)  # a block that never closed
         index["blocks"][parent] = result
         return result
@@ -1793,12 +1794,6 @@ def _hashable(identity):
     if isinstance(identity, dict):
         return tuple(sorted(identity.items()))
     return identity
-
-
-def _item_index(item):
-    """The prompt index an item ID ends with (``<request ID>-<index>``), or None."""
-    tail = item.rsplit("-", 1)[-1] if isinstance(item, str) else ""
-    return int(tail) if tail.isdigit() else None
 
 
 def _key(identity):

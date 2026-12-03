@@ -533,11 +533,12 @@ class FrontendProfiler(TimelineMixin, _Profiler):
         except Exception as exc:
             self._error(exc)
 
-    def parent_item(self, parent, item):
+    def parent_item(self, parent, item, index):
+        """One prompt of an API request: its ID and its index (``aux0``)."""
         try:
             self._record(
                 _REQUEST_BIND, 0, item, parent, None, None,
-                None, None, None, None, None, None, None,
+                None, None, None, None, None, index, None,
                 self._transport, 0, _PARENT_TO_ITEM,
             )  # fmt: skip
         except Exception as exc:

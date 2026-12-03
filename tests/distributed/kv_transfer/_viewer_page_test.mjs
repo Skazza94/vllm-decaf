@@ -210,6 +210,21 @@ try {
     };
     report.headerByPair = Object.fromEntries(
       [...D.pairs, ""].map(key => [key, headerAfter(key)]));
+    // a run's own slow-read threshold: reloading computes it again
+    slowThreshold = -123;
+    await load();
+    report.thresholdRecomputed = slowThreshold !== -123;
+    // each in-flight lane draws its own producer's pairs (one area a series;
+    // every area asks for the lanes' common scale once)
+    let areas = 0;
+    const scale = maxInflight;
+    maxInflight = () => { areas += 1; return scale(); };
+    D.pairs = ["A→B", "C→B"];
+    D.inflight = { "A→B": [[view[0], 1]], "C→B": [[view[0], 1]] };
+    pairSel = null; areas = 0; draw();
+    report.inflightAreasUnfiltered = areas;
+    pairSel = "A→B"; areas = 0; draw();
+    report.inflightAreasOfOnePair = areas;
   `;
   const combined = scripts.join("\n;\n") + "\n;\n" + driver;
   const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;

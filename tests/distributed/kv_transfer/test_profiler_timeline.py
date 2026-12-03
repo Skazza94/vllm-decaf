@@ -2439,7 +2439,7 @@ def test_overlapping_entries_before_the_binds_are_not_guessed(rig, clock):
 # ---------- the review of agent-3#67: overlapping entries, a second prompt's item bind
 
 
-def replay_frontend(rig, actions, engines):
+def replay_frontend(rig, actions, engines, separator="-"):
     """Drive the frontend's real hooks in time order. ``actions``: (ms, kind, argument)
     with kinds entry / item / bind; every engine also gets a first token and a finish
     after its bind. ``engines``: tag -> (ms queued, external ID); the scheduler queues
@@ -2461,7 +2461,9 @@ def replay_frontend(rig, actions, engines):
             client, number = (
                 argument if isinstance(argument, tuple) else ("same", argument)
             )
-            fd.parent_item(f"cmpl-{client}", f"cmpl-{client}-{number}")
+            fd.parent_item(
+                f"cmpl-{client}", f"cmpl-{client}{separator}{number}", number
+            )
             times.append(ms)
         elif kind == "bind":
             fd.external_engine(engines[argument][1], internal[argument])
@@ -2536,6 +2538,32 @@ def test_a_second_prompt_inherits_the_arrival_of_its_calls_entry(rig, clock):
         900 * ms,
     ]
     assert found["B1"]["stall"]["basis"] == "api_arrival"
+
+
+def test_a_prompts_index_is_the_recorded_one_whatever_its_id_looks_like(rig, clock):
+    """Chat prompts are named ``<request ID>_<index>``, completions' ``-<index>``: a
+    call is told from the next by the index recorded with each prompt's bind, so the
+    second call's prompts take its entry under either naming."""
+    actions = [
+        (100, "entry", None), (110, "item", 0), (120, "item", 1),
+        (150, "bind", "A0"), (170, "bind", "A1"),
+        (900, "entry", None), (910, "item", 0), (920, "item", 1),
+        (950, "bind", "B0"), (970, "bind", "B1"),
+    ]  # fmt: skip
+    engines = {
+        "A0": (160, "cmpl-same_0"),
+        "A1": (180, "cmpl-same_1"),
+        "B0": (960, "cmpl-same_0"),
+        "B1": (980, "cmpl-same_1"),
+    }
+    found = replay_frontend(rig, actions, engines, separator="_")
+    ms = 1_000_000
+    assert [found[t]["api"]["arrival_ns"] for t in engines] == [
+        100 * ms,
+        100 * ms,
+        900 * ms,
+        900 * ms,
+    ]
 
 
 # ---------- the review of agent-3#68: a sibling prompt needs the call to be identified
@@ -2718,7 +2746,7 @@ def test_the_call_blocks_never_misattribute_any_interleaving_of_three_calls():
                 index["entries"].setdefault(parent, []).append((time, f"base-{call}"))
             elif kind == "item":
                 index["items_of"].setdefault(parent, []).append(
-                    (time, f"{parent}-{number}")
+                    (time, f"{parent}-{number}", number)
                 )
                 index["item_rows"].setdefault(f"{parent}-{number}", []).append(
                     (time, parent)
@@ -2893,7 +2921,7 @@ def test_no_order_of_a_prompt_call_a_colliding_direct_call_and_a_third_misattrib
                 entry_of[call] = (time, f"base-{call}")
             elif kind == "item":
                 item = f"{own}-{number}"
-                index["items_of"].setdefault(own, []).append((time, item))
+                index["items_of"].setdefault(own, []).append((time, item, number))
                 index["item_rows"].setdefault(item, []).append((time, own))
             else:
                 direct = call == "B"
@@ -3090,11 +3118,12 @@ def test_a_fuzz_of_reused_and_colliding_ids_with_entries_missing_never_misattrib
         for time, (call_id, kind, a, b) in enumerate(order, start=100):
             if kind == "entry":
                 time_of_entry[call_id] = time
-                rows += [(time, 1, b, b), (time, 2, a, b)]
+                rows += [(time, 1, b, b, None), (time, 2, a, b, None)]
             elif kind == "item":
-                rows.append((time, 3, b, a))
+                # the prompt's index, as the frontend records it with the bind
+                rows.append((time, 3, b, a, int(b.rsplit("-", 1)[1])))
             else:
-                rows.append((time, 4, b, a))
+                rows.append((time, 4, b, a, None))
         events = [
             {
                 "kind": "request_bind",
@@ -3102,8 +3131,9 @@ def test_a_fuzz_of_reused_and_colliding_ids_with_entries_missing_never_misattrib
                 "request_ref": name,
                 "handoff_ref": target,
                 "time_ns": time,
+                "aux0": prompt,
             }
-            for time, subject, name, target in rows
+            for time, subject, name, target, prompt in rows
         ]
         matcher = Timelines.__new__(Timelines)
         matcher._edges = {}

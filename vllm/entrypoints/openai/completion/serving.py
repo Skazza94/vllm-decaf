@@ -241,7 +241,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
             if (
                 kvp := getattr(self.engine_client, "kv_frontend_profiler", None)
             ) is not None:
-                kvp.parent_item(request_id, request_id_item)
+                kvp.parent_item(request_id, request_id_item, i)
 
             self._log_inputs(
                 request_id_item,

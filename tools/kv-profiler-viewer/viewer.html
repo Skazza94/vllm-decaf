@@ -250,6 +250,7 @@ async function load() {
   const [meta, data] = await Promise.all([api("/api/run?" + qs()), api("/api/data?" + qs())]);
   if (run !== RUN) return;
   META = meta; D = data;
+  slowThreshold = null;  // this run's own median, not the one shown before
   view = [D.window.t0, D.window.t1];
   sel = null; pairSel = null;
   runkv(); pairs(); draw(); table();
@@ -420,7 +421,9 @@ function draw() {
         dots.push({ x, y: Y(dpoint.ms), d: dpoint });
       }
     } else if (l.k === "inflight") {
-      const series = Object.entries(D.inflight).filter(([p]) => p.startsWith(l.p + "→") || !pairSel);
+      // this lane's producer only; with a pair selected, that pair only
+      const series = Object.entries(D.inflight)
+        .filter(([p]) => p.startsWith(l.p + "→") && (!pairSel || p === pairSel));
       for (const [pair, pts] of series) area(pts, maxInflight(), pairColor(pair));
     } else if (l.k === "bytes") {
       for (const [pair, pts] of Object.entries(D.gbs))

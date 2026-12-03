@@ -378,7 +378,9 @@ the parent.
 #### Blocks of one parent
 
 The events of one parent are cut into blocks. Each block stays open until its
-engine binds balance its item binds and every entry in it has its first prompt.
+engine binds balance its item binds and every entry in it has its first prompt:
+the item bind recorded with prompt index 0 (the index is recorded with the
+bind, not read off the item ID).
 
 - A block holding exactly one entry and no item ID twice belongs to that call,
   so all its engine binds have that entry.

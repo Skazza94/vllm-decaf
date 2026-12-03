@@ -359,7 +359,7 @@ class OpenAIServingChat(GenerateBaseServing):
             if sub_request_id is not request_id and (
                 kvp := getattr(self.engine_client, "kv_frontend_profiler", None)
             ):
-                kvp.parent_item(request_id, sub_request_id)
+                kvp.parent_item(request_id, sub_request_id, i)
 
             max_tokens = get_max_tokens(
                 max_model_len,
