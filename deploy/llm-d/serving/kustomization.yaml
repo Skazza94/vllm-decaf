@@ -6,3 +6,9 @@ kind: Kustomization
 resources:
 - prefill.yaml
 - decode.yaml
+# The image of every vllm-decaf container this builds, set in one place: the
+# kustomization you apply (a registry the nodes pull from, or another tag).
+images:
+- name: vllm
+  newName: vllm
+  newTag: cpu-aisim

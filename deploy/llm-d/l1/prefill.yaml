@@ -11,21 +11,54 @@ spec:
       terminationGracePeriodSeconds: 60
       containers:
       - name: vllm-prefill
+        # Only the command is set here: the server's arguments stay the
+        # base's (`serving/`), and this script receives them. It adds the
+        # profiler to the base's own --kv-transfer-config (its level, the run
+        # ID and where it writes) and starts `vllm serve` with them.
+        #
         # Each start of this container records into its own generation
         # directory, so a restarted server never mixes with the recordings of
-        # the one before (which stay). The KV transfer config is the base's,
-        # with the profiler; its run ID and output directory are filled in here,
-        # at start (no dependency on the order of the environment). vLLM runs in
-        # its own process group: SIGTERM is passed on, and the container stays
-        # until the whole group (the engine and its workers, which close their
-        # recorders last) has exited, within the grace period.
-        command: [/bin/sh, -c]
-        args:
+        # the one before (which stay). vLLM runs in its own process group:
+        # SIGTERM is passed on, and the container stays until the whole group
+        # (the engine and its workers, which close their recorders last) has
+        # exited, within the grace period.
+        command:
+        - /bin/sh
+        - -c
         - |
           generation="/kvp/profiles/gen-$$(date +%s%N)"
           mkdir -p "$generation"
-          config="$$(printf '%s' "$KV_TRANSFER_CONFIG" | sed -e "s|@GENERATION@|$generation|" -e "s|@RUN_ID@|$KVP_RUN_ID|")"
-          setsid /opt/venv/bin/vllm serve "$@" --kv-transfer-config "$config" &
+          profiled() {
+            printf '%s' "$1" | /opt/venv/bin/python -c 'import json, os, sys
+          config = json.load(sys.stdin)
+          config.setdefault("kv_connector_extra_config", {})["network_profiler"] = {
+              "level": os.environ["KVP_LEVEL"],
+              "run_id": os.environ["KVP_RUN_ID"],
+              "output_dir": sys.argv[1],
+          }
+          print(json.dumps(config))' "$generation"
+          }
+          found=0 value=0
+          for arg do
+            shift
+            if [ "$value" = 1 ]; then
+              arg="$$(profiled "$arg")" || exit 64
+              value=0 found=1
+            else
+              case "$arg" in
+              --kv-transfer-config) value=1 ;;
+              --kv-transfer-config=*)
+                arg="--kv-transfer-config=$$(profiled "$${arg#*=}")" || exit 64
+                found=1 ;;
+              esac
+            fi
+            set -- "$@" "$arg"
+          done
+          if [ "$found" != 1 ]; then
+            echo "the server's arguments hold no --kv-transfer-config to profile" >&2
+            exit 64
+          fi
+          setsid /opt/venv/bin/vllm serve "$@" &
           server=$$!
           trap 'kill -TERM "$server" 2>/dev/null' TERM INT
           wait "$server"; status=$$?
@@ -33,26 +66,14 @@ spec:
           while kill -0 "-$server" 2>/dev/null; do sleep 0.2; done
           exit "$status"
         - sh
-        - Qwen/Qwen3-8B
-        - --host=0.0.0.0
-        - --port=8000
-        - --simulate-forward
-        - --simulation-config
-        - '{"clock": "real", "timing": "aisimulate", "timing_args": {"gpu": "h100"}}'
-        - --kv-cache-memory-bytes=2147483648
-        - --block-size=16
-        - --max-model-len=4096
-        - --max-num-batched-tokens=2048
-        - --max-num-seqs=32
-        - --generation-config=vllm
-        - --enforce-eager
         env:
         - name: KVP_RUN_ID
           valueFrom: {configMapKeyRef: {name: kvp-run, key: run_id}}
+        # The profiler's level; the `profiling` overlay raises it to l3.
+        - name: KVP_LEVEL
+          value: l1
         - name: POD_UID
           valueFrom: {fieldRef: {fieldPath: metadata.uid}}
-        - name: KV_TRANSFER_CONFIG
-          value: '{"kv_connector": "NixlConnector", "kv_role": "kv_producer", "kv_buffer_device": "cpu", "kv_connector_extra_config": {"backends": ["Mooncake"], "network_profiler": {"level": "l1", "run_id": "@RUN_ID@", "output_dir": "@GENERATION@"}}}'
         # At vLLM's default --shutdown-timeout 0 the engine-core process, where
         # the scheduler and worker recorders live, is force-killed on SIGTERM
         # before they close; this is its cleanup grace, above the recorders'

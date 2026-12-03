@@ -41,9 +41,11 @@ run the published model.
 ## Before you apply
 
 1. **The image.** Build `vllm:cpu-aisim` (see the repository README) and make
-   it available to the cluster: push it to a registry the nodes can pull from
-   and set `image` in both files, or load it into the nodes' container
-   runtime.
+   it available to the cluster: load it into the nodes' container runtime, or
+   push it to a registry the nodes can pull from and name it under `images:`
+   in the `kustomization.yaml` of the directory you apply (`serving`, `l1` or
+   `profiling`). That one entry sets every vllm-decaf container, the
+   observer sidecar included.
 2. **Internet access from the pods**, or a Hugging Face mirror: each server
    downloads its model's configuration and tokenizer at startup (a few MB,
    never the weights).
@@ -88,9 +90,9 @@ decode pulled from a prefill pod instead of computing.
 
 As written, KV moves through vLLM's `NixlConnector` on NIXL's Mooncake
 backend (Mooncake's transfer engine over TCP). The other TCP paths are a
-few edits to **both** `serving/prefill.yaml` and `serving/decode.yaml` (with the
-profiler, to the server arguments in `l1/prefill.yaml` and `l1/decode.yaml`,
-which repeat them, and its `KV_TRANSFER_CONFIG` in `l1/` and `profiling/`):
+few edits to **both** `serving/prefill.yaml` and `serving/decode.yaml`. The
+profiling overlays take the server's arguments from those files and add the
+profiler to their `--kv-transfer-config`, so nothing is repeated there:
 
 | KV path | `--kv-transfer-config` | Environment | Sidecar |
 | :--- | :--- | :--- | :--- |
@@ -119,18 +121,33 @@ kubectl apply -n <namespace> -k deploy/llm-d/profiling   # or deploy/llm-d/l1
 ```
 
 **One run per P/D pair.** The prefill and decode pods record one run, so their
-recordings join: the `kvp-run` ConfigMap's `run_id`. Set a new UUID in the
-overlay's `kustomization.yaml` (in `l1`, which `profiling` builds on) for each
-run and apply it again. The ConfigMap's name is a hash of its content, so both
-pod templates change and both Deployments roll out on the new run before the
-next workload. Wait for both rollouts before sending it.
+recordings join: the `kvp-run` ConfigMap's `run_id`, a UUID set in the
+`kustomization.yaml` of `l1` (which `profiling` builds on).
+
+**A new run.** The ConfigMap's name is a hash of its content, so applying a new
+run ID changes both pod templates and would restart prefill and decode
+together. Decode must stop first (see *Ending a run*), so:
+
+1. End the run in progress: delete the decode Deployment and wait for its pods
+   to be gone.
+2. Set the new UUID and apply the overlay again: decode is created on the new
+   run and prefill rolls out to it.
+3. Wait for both rollouts before sending the next workload.
+
+```bash
+kubectl -n <namespace> delete deploy/vllm-decaf-decode --wait
+kubectl apply -n <namespace> -k deploy/llm-d/profiling   # with the new run_id
+kubectl -n <namespace> rollout status deploy/vllm-decaf-prefill deploy/vllm-decaf-decode
+```
 
 **Closing on termination.** At vLLM's default `--shutdown-timeout 0` the
 engine-core process, which holds the scheduler and worker recorders, is
 force-killed on SIGTERM before they close. The `l1` overlay gives it a cleanup
-grace (`VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`, under the pod's
-`terminationGracePeriodSeconds`), and its container exits only once vLLM's whole
-process group, the recorders' writers included, has exited.
+grace (`VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`, 30 s), and its container exits
+only once vLLM's whole process group, the recorders' writers included, has
+exited. The pod's `terminationGracePeriodSeconds` covers it: 60 s in `l1`, and
+120 s in `profiling`, where the observer sidecar is stopped after the server
+and has its own 60 s (`stop_grace_s`). Raise them together.
 
 **Ending a run.** Delete the decode Deployment first and the prefill one after
 its pods are gone: decode takes its end clock calibration against prefill's
@@ -139,6 +156,7 @@ only (drift unknown).
 
 **Where it goes.** Each pod keeps its files on its node after the pod is gone,
 under `/var/lib/vllm-decaf/kvp/<pod UID>/`:
+
 - `profiles/gen-<start>/<run ID>/` holds the L1 recordings. Each start of the
   vLLM container (a restart included) records into a generation of its own, so
   recordings never mix.
@@ -148,9 +166,15 @@ under `/var/lib/vllm-decaf/kvp/<pod UID>/`:
 Any volume that outlives the pod can replace the `hostPath`, for example a
 PersistentVolumeClaim per replica.
 
+- A `hostPath` volume needs a namespace whose Pod Security level allows it
+  (`privileged`; `baseline` and `restricted` refuse the pod).
+- Nothing removes or bounds these files: each run and each restart adds a
+  directory on the node's disk. Remove them when they have been collected.
+
 **The observer** (`profiling`) is a native sidecar (`kv-observer`): an init
 container with `restartPolicy: Always`, in the pod's network namespace and, with
 `shareProcessNamespace: true`, its PID namespace.
+
 - **Start:** it starts before vLLM without holding it back, finds the vLLM
   start whose frontend, scheduler and worker recorders are running, and starts
   the observer.
@@ -171,6 +195,21 @@ vLLM nor Torch (the attempt's `config.json` names its generation):
 python /opt/venv/lib/python3.12/site-packages/vllm/kv_profiling/probe.py \
   --check-capture <attempt> --core-dir <its generation>
 ```
+
+**The layout it expects.** The observer waits for exactly the recorders named
+under `expected` in `observer-<side>.json`, and the pod is not Ready until they
+are all running. As written they are those of one API server and one engine of
+one rank. When the server's arguments change, change them with it:
+
+| `expected` | Count |
+| :--- | :--- |
+| `frontend` | API server processes (`--api-server-count`; one per data-parallel rank with `--data-parallel-multi-port-external-lb`). |
+| `scheduler` | Engines in the pod: its data-parallel ranks (1 without data parallelism). |
+| `worker` | Ranks in the pod: tensor-parallel size times its data-parallel ranks. |
+
+A pod that stays not Ready with a healthy server is usually this: when its
+startup timeout passes, the sidecar's log names the recorders it expected and
+those it found (`kubectl logs <pod> -c kv-observer`).
 
 Requirements of the observer:
 

@@ -3795,9 +3795,38 @@ def test_a_sidecar_without_its_recorders_times_out_without_an_observer(tmp_path)
     sidecar.communicate(timeout=20)
     assert sidecar.returncode == 1
     (attempt,) = (tmp_path / "kvp").glob("attempt-*")
-    assert "timed out waiting for the expected recorders" in (
-        attempt / "sidecar.log").read_text()  # fmt: skip
+    log = (attempt / "sidecar.log").read_text()
+    assert "timed out waiting for the expected recorders" in log
+    assert log.rstrip().endswith("found none")
     assert not (attempt / "config.json").exists()
+
+
+def test_a_sidecar_says_which_recorders_it_found_instead_of_the_expected(tmp_path):
+    """A server of another layout than the sidecar's settings expect (more
+    ranks, say) never makes the pod ready: the timeout names both counts, so
+    which one to change is in the log."""
+    allowed = sorted(os.sched_getaffinity(0))
+    run_id = str(uuid4())
+    owner, _, endpoint_dir = start_recorded_endpoint(
+        tmp_path, allowed[0], run_id=run_id
+    )
+    sidecar = _sidecar(
+        tmp_path, run_id, allowed[-1], startup_timeout_s=3,
+        expected={"frontend": 1, "scheduler": 1, "worker": 2},
+    )  # fmt: skip
+    try:
+        sidecar.communicate(timeout=30)
+        assert sidecar.returncode == 1
+        (attempt,) = (tmp_path / "kvp").glob("attempt-*")
+        log = (attempt / "sidecar.log").read_text()
+        assert "expected recorders {'frontend': 1, 'scheduler': 1, 'worker': 2}" in log
+        assert "found {'frontend': 1, 'scheduler': 1, 'worker': 1} in the newest" in log
+    finally:
+        if sidecar.poll() is None:
+            sidecar.kill()
+            sidecar.wait()
+        (endpoint_dir / "exit").touch()
+        owner.wait(10)
 
 
 def test_a_sidecar_s_failed_observer_fails_the_sidecar(tmp_path):

@@ -196,13 +196,18 @@ class Sidecar:
     def _wait_for_recorders(self, deadline):
         """The current serving generation: its recorders exactly the expected
         ones, every one's process alive. Earlier generations stay on disk."""
+        seen = None  # the newest generation's recorders, as last read
         while time.monotonic() < deadline and not self.terminating:
+            seen = None
             for directory in self._generations():
                 try:
                     found = inventory(directory, self.run_id)
                 except (OSError, ValueError):
                     continue
-                if recorder_counts(found) == self.settings["expected"] and all(
+                counts = recorder_counts(found)
+                if seen is None:
+                    seen = counts
+                if counts == self.settings["expected"] and all(
                     # confirmed running: an unreadable status is not a server
                     _state(entry) == "alive"
                     for entry in found
@@ -210,9 +215,12 @@ class Sidecar:
                     return directory
             time.sleep(POLL_S)
         reason = "terminated" if self.terminating else "timed out"
+        # what was there instead says which of the two to change: the server's
+        # layout, or the counts expected of it
+        found = "none" if seen is None else f"{seen} in the newest serving start"
         self.log(
             f"{reason} waiting for the expected recorders "
-            f"{self.settings['expected']} of run {self.run_id}"
+            f"{self.settings['expected']} of run {self.run_id}; found {found}"
         )
         return None
 

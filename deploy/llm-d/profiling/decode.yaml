@@ -10,9 +10,11 @@ spec:
     spec:
       # The observer reads the serving processes' /proc: one PID namespace.
       shareProcessNamespace: true
-      # Long enough for vLLM to close its recorders and the observer to finish
-      # (the sidecar's stop_grace_s, with margin).
-      terminationGracePeriodSeconds: 90
+      # The kubelet stops the server first and this sidecar after it: long
+      # enough for vLLM to close its recorders (its 30 s cleanup grace) and
+      # then for the observer to finish (the sidecar's stop_grace_s, 60 s),
+      # with margin.
+      terminationGracePeriodSeconds: 120
       initContainers:
       # Guaranteed QoS needs every container's requests equal to its limits.
       - name: routing-proxy
@@ -66,8 +68,8 @@ spec:
       containers:
       - name: vllm-decode
         env:
-        - name: KV_TRANSFER_CONFIG
-          value: '{"kv_connector": "NixlConnector", "kv_role": "kv_consumer", "kv_buffer_device": "cpu", "kv_connector_extra_config": {"backends": ["Mooncake"], "network_profiler": {"level": "l3", "run_id": "@RUN_ID@", "output_dir": "@GENERATION@"}}}'
+        - name: KVP_LEVEL
+          value: l3
         # Integer CPUs and requests equal to limits (Guaranteed QoS): exclusive
         # CPUs under a static CPU manager policy.
         resources:

@@ -11,7 +11,14 @@ configMapGenerator:
 # One run for the prefill and decode pods, so their recordings join: set a new
 # UUID for each run (python -c 'import uuid; print(uuid.uuid4())'). The
 # ConfigMap's name carries a hash of its content, so a new run ID changes both
-# pod templates and re-applying rolls both Deployments out.
+# pod templates: delete the decode Deployment first, then apply (see "A new
+# run" in the README), or the run in progress loses its end calibration.
 - name: kvp-run
   literals:
   - run_id=00000000-0000-4000-8000-000000000001
+# The image of every vllm-decaf container this builds, set in one place: the
+# kustomization you apply (a registry the nodes pull from, or another tag).
+images:
+- name: vllm
+  newName: vllm
+  newTag: cpu-aisim
