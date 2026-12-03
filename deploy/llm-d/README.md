@@ -63,12 +63,16 @@ filler. To see that the request was disaggregated, look at where decode's
 prompt tokens came from:
 
 ```bash
-kubectl -n <namespace> exec deploy/vllm-decaf-decode -c vllm-decode -- \
-  curl -s localhost:8200/metrics | grep prompt_tokens_by_source_total
+for pod in $(kubectl -n <namespace> get pods -l llm-d.ai/role=decode -o name); do
+  kubectl -n <namespace> exec "$pod" -c vllm-decode -- \
+    curl -s localhost:8200/metrics | grep 'by_source_total.*external_kv_transfer'
+done
 ```
 
 `source="external_kv_transfer"` counts the prompt tokens whose KV cache
-decode pulled from a prefill pod instead of computing.
+decode pulled from a prefill pod instead of computing. There are two decode
+pods: the one that served the request counts its prompt tokens, the other
+stays at 0.
 
 ## Make it yours
 
