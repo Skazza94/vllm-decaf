@@ -3049,14 +3049,12 @@ def summarize(
                     {
                         "source": index,
                         "process_id": capture["meta"]["process_id"],
-                        "kind": "identity_table_full",
-                        "detail": f"{dropped} event(s) naming a new identity were "
-                        "dropped: the recorder's identity table (id_slots) or "
-                        "storage (id_bytes) filled, and identities are never "
-                        "reclaimed. Later requests are missing from this "
-                        "capture; size id_slots for the run (about 2 identities "
-                        "per request in a scheduler or worker recorder, 5 in a "
-                        "frontend one)",
+                        "kind": "identity_table_too_small",
+                        "detail": f"{dropped} event(s) were dropped: the "
+                        "identities one event names did not fit the recorder's "
+                        "empty identity table (id_slots) or storage (id_bytes). "
+                        "Raise them: an event names up to 3 identities of up "
+                        "to 512 bytes each",
                     }
                 )
         if source.health:

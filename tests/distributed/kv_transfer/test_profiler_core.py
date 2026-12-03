@@ -166,27 +166,85 @@ def test_wrap_and_stale_acknowledgement_preserve_stream_order(rings):
         ring.ack(0, 0)
 
 
-@pytest.mark.parametrize(
-    "name,kwargs",
-    [
-        ("id_count", {"ids": 2}),
-        ("id_bytes", {"id_bytes": 2}),
-    ],
-)
-def test_id_arena_lasts_until_shutdown_and_exhaustion_does_not_reuse_ids(
-    rings,
-    name,
-    kwargs,
-):
+@pytest.mark.parametrize("kwargs", [{"ids": 2}, {"id_bytes": 2}])
+def test_a_full_identity_table_starts_again_and_never_reuses_an_id(rings, kwargs):
+    """The table remembers what was already written to the capture. Full (by
+    count or by bytes), it starts again empty: the next identity is recorded,
+    and one named before is defined again under a new ID."""
     ring, _ = rings(**kwargs)
-    ring.record(*fields(request="a"))
-    first = take(ring)
-    ring.record(*fields(request="b"))
-    second = take(ring)
-    ring.record(*fields(request="c"))
+    seen = []
+    for name in ("a", "b", "c", "a"):
+        ring.record(*fields(request=name))
+        rows = take(ring)
+        assert resolve(rows).resolve(rows[-1]["request_ref"]) == name
+        seen.append(rows[-1]["request_ref"])
+    assert len(set(seen)) == 4
+    state = ring.stats()
+    assert state["drop_ids"] == 0 and state["events"] == 4
+    assert state["id_restarts"] >= 1 and state["ids_used"] == 4
+
+
+def test_a_run_naming_more_identities_than_the_table_holds_loses_none(rings):
+    """More distinct identities than the largest table: every event is recorded
+    and resolves to its own name."""
+    ring, _ = rings(ids=65536, id_bytes=1 << 21)
+    total = 65536 + 4096
+    decoder = DictionaryDecoder()
+    for index in range(total):
+        ring.record(*fields(request=f"request-{index}"))
+        rows = take(ring)
+        for row in rows[:-1]:
+            decoder.feed(row)
+        assert decoder.resolve(rows[-1]["request_ref"]) == f"request-{index}"
+    state = ring.stats()
+    assert state["events"] == state["ids_used"] == total
+    assert state["drop_ids"] == 0 and state["id_restarts"] == 1
+    assert decoder.aliases() == {}
+
+
+def test_an_event_whose_identities_do_not_fit_an_empty_table_is_dropped(rings):
+    ring, _ = rings(ids=2)
+    ring.record(*fields(request="a", handoff="b", peer=b"c"))
     assert ring.stats()["drop_ids"] == 1
     assert take(ring) == []
-    assert first[-1]["request_ref"] != second[-1]["request_ref"]
+    ring.record(*fields(request="a", handoff="b"))
+    assert ring.stats()["events"] == 1
+
+
+def test_an_identity_defined_again_is_read_under_its_first_id(tmp_path):
+    """A capture whose recorder restarted its table defines some identities
+    twice: the loader reads every reference to one under its first ID, so rows
+    that name it group together."""
+    from vllm.kv_profiling.perfetto import _load
+
+    def fragment(sequence, key, name):
+        return {"schema": 1, "type": "dictionary_fragment", "sequence": sequence,
+                "time_ns": sequence, "id": key, "length": len(name), "offset": 0,
+                "encoding": "utf8", "payload": name.encode().hex()}  # fmt: skip
+
+    def event(sequence, request, peer):
+        return {"schema": 1, "type": "event", "sequence": sequence,
+                "time_ns": sequence, "kind": "request_bind", "tid": 1,
+                "context": 0, "request_ref": request, "handoff_ref": 0,
+                "peer_ref": peer, "transfer": 0, "subject": 0, "status": 0,
+                "transport": {"kind": "tcp"}}  # fmt: skip
+
+    rows = [
+        {"schema": 1, "type": "metadata", "run_id": "r", "process_id": "p",
+         "clock_id": "c", "context": {"role": "worker"}},
+        fragment(1, 1, "req"), fragment(2, 2, "peer"), event(3, 1, 2),
+        fragment(4, 3, "other"), event(5, 3, 2),
+        fragment(6, 70000, "req"), fragment(7, 70001, "peer"), event(8, 70000, 70001),
+    ]  # fmt: skip
+    path = tmp_path / "events.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    _, events, decoder, _, _ = _load(path)
+    assert [(e["request_ref"], e["peer_ref"]) for e in events] == [
+        (1, 2),
+        (3, 2),
+        (1, 2),
+    ]
+    assert decoder.aliases() == {70000: 1, 70001: 2}
 
 
 def test_oversized_and_surrogate_ids_drop_without_partial_publication(rings):

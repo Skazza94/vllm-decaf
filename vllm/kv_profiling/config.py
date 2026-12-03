@@ -68,10 +68,11 @@ class NetworkProfilerConfig:
     shared_dir: str = "/dev/shm"
     ring_records: int = 65536
     id_slots: int = 65536
-    """Distinct identities (request, engine and peer IDs) one recorder can
-    name over its whole run: they are never reclaimed, and an event naming a
-    new one after that is dropped (``drop_ids``). A scheduler or worker
-    recorder uses about 2 per request, a frontend one about 5."""
+    """Distinct identities (request, engine and peer IDs) one recorder
+    remembers at a time: when the table or its storage (``id_bytes``) fills it
+    starts again empty, and an identity named after that is written to the
+    capture once more. A scheduler or worker recorder uses about 2 per request,
+    a frontend one about 5."""
     id_bytes: int = 8 << 20
     handle_slots: int = 4096
     flush: str = "background"

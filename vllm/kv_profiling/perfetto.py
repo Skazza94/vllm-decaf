@@ -90,6 +90,9 @@ def _check_row(row) -> None:
             refuse(field)
 
 
+_REFERENCES = ("request_ref", "handoff_ref", "peer_ref")
+
+
 def _load(path: Path, with_cut: bool = False):
     """A capture's metadata, events, dictionary, rows and whether sequences
     are missing; with ``with_cut``, also whether its last row was cut."""
@@ -138,6 +141,21 @@ def _load(path: Path, with_cut: bool = False):
             if row.get("complete") and stats.get("tail") != stats.get("head"):
                 missing = True
     # Resolve only after checking every fragment, including conflicting ones.
+    # An identity defined again is read under its first ID, so that rows naming it
+    # group together whichever definition they refer to.
+    if aliases := decoder.aliases():
+        events = [
+            {**row, **changed}
+            if (
+                changed := {
+                    key: aliases[row[key]]
+                    for key in _REFERENCES
+                    if row.get(key) in aliases
+                }
+            )
+            else row
+            for row in events
+        ]
     if with_cut:
         return meta, events, decoder, rows, missing, cut
     return meta, events, decoder, rows, missing

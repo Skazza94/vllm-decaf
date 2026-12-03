@@ -138,7 +138,8 @@ class CloseResult:
 class ProcessRecorder:
     """One fixed-memory producer ring and a bounded-lifetime helper process.
 
-    Numeric IDs/string storage last until close, never reclaimed or reused.
+    Numeric IDs are never reused; the table that remembers which identities
+    were written starts again empty when it fills (see ``id_slots``).
     Transfer slots retire explicitly; their generation IDs never repeat.
     Stop producers before close. No production observer is installed here.
     """

@@ -1219,19 +1219,42 @@ def test_the_helpers_run_the_servers_own_package_from_any_directory(
     assert recorder.close().complete
 
 
-def test_a_full_identity_table_is_named_with_its_remedy(recorders):
-    """Identities are never reclaimed: once the table is full, events naming
-    a new one are dropped. The summary says so on its own, with the option
-    to size."""
-    recorder = recorders(id_slots=4)
+def test_a_table_too_small_for_one_event_is_named_with_its_remedy(recorders):
+    """A full identity table starts again, so no run is too long for it; one
+    that cannot hold a single event's identities drops the event, and the
+    summary says so on its own."""
+    recorder = recorders(id_slots=2)
     assert recorder.wait_ready()
-    for index in range(8):
-        recorder.record(*fields(EventKind.REQUEST_BIND, request=f"req-{index}"))
+    recorder.record(
+        *fields(EventKind.REQUEST_BIND, request="a", handoff="b", peer=b"c")
+    )
     assert not recorder.close().complete
     summary = summarize([recorder.output_dir])
     (problem,) = [p for p in summary["problems"]
-                  if p["kind"] == "identity_table_full"]  # fmt: skip
+                  if p["kind"] == "identity_table_too_small"]  # fmt: skip
     assert "id_slots" in problem["detail"]
+
+
+def test_a_recorder_naming_more_identities_than_its_table_keeps_every_request(
+    recorders,
+):
+    """Eight requests through a table of four: the capture is complete, and a
+    request named before and after the table started again is one request."""
+    recorder = recorders(id_slots=4)
+    assert recorder.wait_ready()
+    names = [f"req-{index}" for index in range(8)] + ["req-0"]
+    for name in names:
+        recorder.record(*fields(EventKind.REQUEST_BIND, request=name))
+    assert recorder.close().complete
+    summary = summarize([recorder.output_dir])
+    assert not [p for p in summary["problems"] if "identity" in p["kind"]]
+    from vllm.kv_profiling.perfetto import _load
+
+    (capture,) = Path(recorder.output_dir).rglob("events.jsonl")
+    _, events, decoder, _, missing = _load(capture)
+    assert not missing
+    assert [decoder.resolve(e["request_ref"]) for e in events] == names
+    assert events[0]["request_ref"] == events[-1]["request_ref"]
 
 
 def test_the_users_context_is_bounded_before_the_adapters_add_theirs(tmp_path):

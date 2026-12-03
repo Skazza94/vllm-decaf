@@ -66,7 +66,7 @@ built.
 | `output_dir` | none | Where captures are written, under `<output_dir>/<run id>/<process id>/`; required at `l1` and `l3` |
 | `shared_dir` | `/dev/shm` | Absolute directory holding each process's ring |
 | `ring_records` | 65536 | Ring capacity in 128-byte records; a power of two from 2 to 2^20 |
-| `id_slots` | 65536 | Distinct identities one recorder can name over its run (see [Sizing for a run](#sizing-for-a-run)); a power of two from 2 to 65536 |
+| `id_slots` | 65536 | Distinct identities one recorder remembers at a time (see [Sizing for a run](#sizing-for-a-run)); a power of two from 2 to 65536 |
 | `handle_slots` | 4096 | Transfer handles open at once; a power of two from 2 to 65536 |
 | `id_bytes` | 8 MiB | Identity storage, 1 byte to 64 MiB |
 | `batch_records` | 256 | Records the sink reads per batch, 1..4096 |
@@ -88,19 +88,25 @@ rejects a total above 256 MiB.
 
 ### Sizing for a run
 
-A recorder names each request, engine and peer ID once and keeps it until it
-closes: identities are never reclaimed. Each recorder holds at most `id_slots`
-of them (65536 at most), in `id_bytes` of storage.
+A recorder writes each request, engine and peer ID to its capture once and
+refers to it by number after that. It remembers at most `id_slots` of them at a
+time, in `id_bytes` of storage.
 
 | Recorder | Identities per request |
 | --- | --- |
 | Scheduler, worker | about 2 (the request and the peer's request) |
 | Frontend | about 5 (header, base, parent, item and engine IDs) |
 
-So the defaults cover roughly 13,000 requests in a frontend recorder and
-32,000 in a scheduler or worker one. Past that, events naming a new identity
-are dropped (`drop_ids`): the capture is reported as lost, and the summary adds
-an `identity_table_full` problem. Split a longer run into several runs.
+When the table or its storage fills, the recorder starts it again empty: no
+event is lost, and an identity named after that is written to the capture once
+more (the readers treat both definitions as one identity). `id_restarts` in
+the capture's closing statistics counts how often that happened. A run of any
+length fits; a larger table only saves the repeated definitions.
+
+An event whose own identities do not fit an empty table is dropped
+(`drop_ids`): the capture is reported as lost, and the summary adds an
+`identity_table_too_small` problem. That needs `id_slots` below 4 or `id_bytes`
+below the identities' bytes (up to 3 identities of up to 512 bytes each).
 
 With `flush="end"` a capture also holds at most `ring_records` records per
 process, all written when the recorder closes: keep the ring small enough to

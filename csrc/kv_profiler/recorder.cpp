@@ -44,6 +44,10 @@ struct alignas(64) Header {
   std::atomic<uint64_t> counters[COUNTERS]{};
   std::atomic<uint32_t> closing{0}, writer_state{0}, writer_errno{0};
   std::atomic<uint64_t> id_count{0}, arena_used{0}, handle_count{0};
+  // The identity table is a cache of the definitions already written: when it or
+  // its storage fills it starts again empty, and an identity named after that is
+  // defined again under a new ID (IDs are never reused).
+  std::atomic<uint64_t> id_live{0}, id_restarts{0};
   uint64_t next_transfer = 1, active_handle_epoch = 0;
   std::atomic<uint64_t> handle_epoch{0};
   std::atomic<uint32_t> handles_disabled{0};
@@ -53,7 +57,7 @@ struct Record {
 };
 struct Identity {
   uint64_t hash = 0, id = 0;
-  uint32_t offset = 0, length = 0, encoding = 0, unused = 0;
+  uint32_t offset = 0, length = 0, encoding = 0, epoch = 0;
 };
 struct Handle {
   uint64_t key = 0, id = 0, state = 0, epoch = 0;
@@ -187,47 +191,64 @@ extern "C" int kvprof_record(void* mapping, const KvprofEvent* e) {
   KvprofIdentity pending[3]{};
   uint64_t resolved[3]{}, hashes[3]{};
   uint32_t count = 0, bytes = 0, needed = 1;
-  for (int i = 0; i < 3; ++i) {
-    auto& s = e->identities[i];
-    if (!s.data) continue;
-    bool duplicate = false;
-    for (uint32_t j = 0; j < count; ++j) {
-      if (same(s, pending[j])) {
-        resolved[i] = h->id_count + j + 1;
-        duplicate = true;
+  for (bool restarted = false;; restarted = true) {
+    uint32_t id_epoch = uint32_t(h->id_restarts.load(std::memory_order_relaxed));
+    bool fits = true;
+    count = bytes = 0;
+    needed = 1;
+    for (int i = 0; i < 3 && fits; ++i) {
+      resolved[i] = 0;
+      auto& s = e->identities[i];
+      if (!s.data) continue;
+      bool duplicate = false;
+      for (uint32_t j = 0; j < count; ++j) {
+        if (same(s, pending[j])) {
+          resolved[i] = h->id_count + j + 1;
+          duplicate = true;
+          break;
+        }
+      }
+      if (duplicate) continue;
+      uint64_t hash = hash_id(s);
+      Identity* slot = nullptr;
+      for (uint32_t n = 0; n < PROBES; ++n) {
+        auto* candidate = &ids(h)[(hash + n) & (2 * h->id_limit - 1)];
+        bool reserved = false;
+        for (uint32_t j = 0; j < count; ++j) reserved |= slots[j] == candidate;
+        if (reserved) continue;
+        if (!candidate->id || candidate->epoch != id_epoch) {
+          slot = candidate;
+          break;
+        }
+        if (candidate->hash == hash && candidate->length == s.length &&
+            candidate->encoding == s.encoding &&
+            !memcmp(arena(h) + candidate->offset, s.data, s.length)) {
+          resolved[i] = candidate->id;
+          break;
+        }
+      }
+      if (resolved[i]) continue;
+      if (!slot || h->id_live + count == h->id_limit) {
+        fits = false;
         break;
       }
+      slots[count] = slot;
+      hashes[count] = hash;
+      pending[count] = s;
+      resolved[i] = h->id_count + count + 1;
+      ++count;
+      bytes += s.length;
+      needed += (s.length + CHUNK - 1) / CHUNK + (s.length == 0);
     }
-    if (duplicate) continue;
-    uint64_t hash = hash_id(s);
-    Identity* slot = nullptr;
-    for (uint32_t n = 0; n < PROBES; ++n) {
-      auto* candidate = &ids(h)[(hash + n) & (2 * h->id_limit - 1)];
-      bool reserved = false;
-      for (uint32_t j = 0; j < count; ++j) reserved |= slots[j] == candidate;
-      if (reserved) continue;
-      if (!candidate->id) {
-        slot = candidate;
-        break;
-      }
-      if (candidate->hash == hash && candidate->length == s.length &&
-          candidate->encoding == s.encoding &&
-          !memcmp(arena(h) + candidate->offset, s.data, s.length)) {
-        resolved[i] = candidate->id;
-        break;
-      }
-    }
-    if (resolved[i]) continue;
-    if (!slot || h->id_count + count == h->id_limit) return drop(h, IDS);
-    slots[count] = slot;
-    hashes[count] = hash;
-    pending[count] = s;
-    resolved[i] = h->id_count + count + 1;
-    ++count;
-    bytes += s.length;
-    needed += (s.length + CHUNK - 1) / CHUNK + (s.length == 0);
+    if (fits && h->arena_used + bytes <= h->id_bytes) break;
+    // An empty table that cannot hold one event's identities is too small.
+    if (restarted || !h->id_live) return drop(h, IDS);
+    h->id_live = 0;
+    h->arena_used = 0;
+    if (!uint32_t(++h->id_restarts))
+      for (uint32_t i = 0; i < 2 * h->id_limit; ++i) ids(h)[i] = Identity{};
   }
-  if (h->arena_used + bytes > h->id_bytes) return drop(h, IDS);
+  uint32_t id_epoch = uint32_t(h->id_restarts.load(std::memory_order_relaxed));
 
   uint64_t head = h->head.load(std::memory_order_relaxed);
   uint64_t tail = h->tail.load(std::memory_order_acquire);
@@ -248,8 +269,9 @@ extern "C" int kvprof_record(void* mapping, const KvprofEvent* e) {
     uint64_t id = ++h->id_count;
     memcpy(arena(h) + h->arena_used, s.data, s.length);
     *slots[j] = {hashes[j], id,         uint32_t(h->arena_used),
-                 s.length,  s.encoding, 0};
+                 s.length,  s.encoding, id_epoch};
     h->arena_used += s.length;
+    ++h->id_live;
     uint32_t offset = 0;
     do {
       auto& r = next();
@@ -349,7 +371,7 @@ PyObject* create(PyObject*, PyObject* args) {
   memset(ptr, 0, total);  // Prefault before recording starts.
   auto* h = new (ptr) Header{};
   h->magic = MAGIC;
-  h->version = 2;
+  h->version = 3;
   h->memory = total;
   h->owner = getpid();
   h->capacity = cap;
@@ -406,7 +428,7 @@ PyObject* attach(PyObject*, PyObject* arg) {
     return error();
   }
   auto* h = (Header*)ptr;
-  if (h->magic != MAGIC || h->version != 2 ||
+  if (h->magic != MAGIC || h->version != 3 ||
       h->memory != (uint64_t)st.st_size || !power(h->capacity) ||
       START + uint64_t(h->capacity) * 128 > h->memory) {
     munmap(ptr, st.st_size);
@@ -547,6 +569,7 @@ PyObject* stats(Ring* self, PyObject*) {
   if (!add("head", h->head.load()) || !add("tail", h->tail.load()) ||
       !add("ids_used", h->id_count.load()) ||
       !add("id_bytes_used", h->arena_used.load()) ||
+      !add("id_restarts", h->id_restarts.load()) ||
       !add("live_handles", h->handle_count.load()) ||
       !add("handle_epoch", h->handle_epoch.load()) ||
       !add("handles_disabled", h->handles_disabled.load()) ||

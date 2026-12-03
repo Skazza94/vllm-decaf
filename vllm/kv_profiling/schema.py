@@ -308,7 +308,9 @@ def decode_record(raw: bytes) -> dict[str, Any]:
 
 
 class DictionaryDecoder:
-    """IDs are append-only. An incomplete/conflicting definition never resolves."""
+    """IDs are append-only. An incomplete/conflicting definition never resolves.
+    One identity can be defined more than once (a recorder whose table restarted
+    defines again what it names after that): see ``aliases``."""
 
     def __init__(self):
         self._parts: dict[int, dict[int, bytes]] = {}
@@ -317,7 +319,7 @@ class DictionaryDecoder:
 
     def feed(self, row: dict[str, Any]) -> None:
         key = row["id"]
-        if type(key) is not int or not 1 <= key <= 65536:
+        if type(key) is not int or not 1 <= key < 1 << 64:
             raise ValueError("dictionary ID out of range")
         try:
             total, offset = row["length"], row["offset"]
@@ -366,6 +368,20 @@ class DictionaryDecoder:
             return result.decode("utf-8")
         except UnicodeDecodeError:
             return None
+
+    def aliases(self) -> dict[int, int]:
+        """Each later ID of an identity defined more than once, with its first."""
+        first: dict[Any, int] = {}
+        found = {}
+        for key in sorted(self._specs):
+            name = self.resolve(key)
+            if name is None:
+                continue
+            if isinstance(name, dict):
+                name = ("bytes", name["bytes_hex"])
+            if first.setdefault(name, key) != key:
+                found[key] = first[name]
+        return found
 
 
 def dump_line(value: dict[str, Any]) -> bytes:
