@@ -19,8 +19,8 @@ The format follows the Chrome Trace Event conventions.
 | Option | Meaning |
 |---|---|
 | `--output-dir` | Required: the directory the Perfetto documents are written to |
-| `--calibration` | A saved clock mapping, repeated: the `calibration-N.json` files a consumer's scheduler saves (its `calibration.json` is the peer list naming them). With data parallelism, pass every scheduler's: schedulers of one clock domain form one group |
-| `--reference-clock UUID` | Optional: the clock generation (a recorder's `clock_id`) to project onto, a clock of the calibrating schedulers' domain; by default the first calibration's local generation |
+| `--calibration` | A saved clock mapping, repeated: the `calibration-N.json` files a consumer's scheduler saves (its `calibration.json` is the peer list naming them). With several consumer schedulers (data parallelism, several instances), pass every scheduler's: they form one group, see [Several calibrating schedulers](setup.md#several-calibrating-schedulers) |
+| `--reference-clock UUID` | Optional: the clock generation (a recorder's `clock_id`) to project onto, a captured clock; by default the first calibration's local generation |
 | `--ucx-protocols` | UCX protocol table documents, repeated; see [Carry the transport evidence](#carry-the-transport-evidence) |
 | `--libfabric-providers` | LIBFABRIC provider documents, repeated |
 | `--transport-evidence` | Carry the transport evidence when the only evidence is the collector captures passed among the traces |
@@ -244,18 +244,25 @@ calibrated.
 The inventory reports a capture aligned when a projection from its clock
 actually succeeds.
 
-#### With data parallelism
+#### With several consumer schedulers
 
-With data parallelism each scheduler of an instance calibrates its own clock
-against every peer. Schedulers of one clock domain read one clock, so any of
-them maps a peer.
+With data parallelism, or several consumer instances, each consumer scheduler
+calibrates its own clock against every peer it received from. The reference is
+the consumer scheduler with the lowest clock ID, and the others come onto it
+as the summary's clock group brings them (see [Several calibrating
+schedulers](setup.md#several-calibrating-schedulers)), for the summary and
+the page alike.
 
 - A mapping is considered only when its samples carry its capture's run and
   clock and the peer its manifest names. Otherwise it is reported and unused.
-- Per peer, the viewer uses one mapping (complete anchors first, then the
-  reference scheduler's own), relabelled to the reference clock, for the
-  summary and the page alike. It marks the others as not used.
-- Calibrations from different clock domains are refused.
+- Schedulers of the reference's clock domain: per peer one mapping is used,
+  relabelled to the reference clock. The others are marked as not used.
+- Schedulers on another host: their mappings are used where they bring a
+  clock onto the reference (`through_another_clock`), and marked as not used
+  where the reference already reaches their peer.
+- A scheduler that shares no calibrated peer with the reference stays
+  unaligned: its host's lanes are absent, and the run reports a
+  `clock_domain_unaligned` problem.
 
 Engine labels carry the recorded DP rank (`P0·dp1`), and thread lanes are
 grouped by engine.

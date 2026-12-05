@@ -148,33 +148,99 @@ class ClockMapping:
             self.end.anchor - self.start.anchor
         )
 
-    def project(self, remote_ns: int) -> Projection:
-        local = (remote_ns - self.start.offset + self.slope * self.start.anchor) / (
-            1 + self.slope
-        )
+    @property
+    def run_id(self):
+        return self.start.run_id
+
+    @property
+    def uncertainty_ns(self):
+        return max(self.start.raw_rtt_ns, self.end.raw_rtt_ns if self.end else 0)
+
+    def _at(self, time, local) -> Projection:
         return Projection(
-            local,
-            max(self.start.raw_rtt_ns, self.end.raw_rtt_ns if self.end else 0),
+            time,
+            self.uncertainty_ns,
             self.end is not None,
             (local != self.start.anchor)
             if self.end is None
             else (local < self.start.anchor or local > self.end.anchor),
         )
 
+    def project(self, remote_ns) -> Projection:
+        local = (remote_ns - self.start.offset + self.slope * self.start.anchor) / (
+            1 + self.slope
+        )
+        return self._at(local, local)
+
+    def unproject(self, local_ns) -> Projection:
+        """The remote clock's reading at a local time: ``project`` backwards."""
+        remote = (
+            local_ns * (1 + self.slope)
+            + self.start.offset
+            - self.slope * self.start.anchor
+        )
+        return self._at(remote, local_ns)
+
+
+@dataclass(frozen=True)
+class ClockPath:
+    """A clock brought onto the reference through other clocks.
+
+    Its mappings in the order they apply, each read from its remote clock to
+    its local one, or backwards (local to remote). The uncertainties add;
+    drift is known when every mapping knows it, and a time is extrapolated
+    when any mapping extrapolates it."""
+
+    steps: tuple[tuple[ClockMapping, bool], ...]
+
+    @property
+    def run_id(self):
+        return self.steps[0][0].run_id
+
+    def project(self, timestamp) -> Projection:
+        time, uncertainty = Fraction(timestamp), 0
+        drift_known, extrapolated = True, False
+        for mapping, backwards in self.steps:
+            step = mapping.unproject(time) if backwards else mapping.project(time)
+            time = step.time_ns
+            uncertainty += step.uncertainty_ns
+            drift_known = drift_known and step.drift_known
+            extrapolated = extrapolated or step.extrapolated
+        return Projection(time, uncertainty, drift_known, extrapolated)
+
+    def to_json(self):
+        return {
+            "path": [
+                {**mapping.to_json(), "backwards": backwards}
+                for mapping, backwards in self.steps
+            ]
+        }
+
 
 class ClockGroup:
     """One reference epoch after alignment, never one zero per process."""
 
-    def __init__(self, reference: str, mappings: dict[str, ClockMapping] | None = None):
+    def __init__(
+        self,
+        reference: str,
+        mappings: dict[str, ClockMapping | ClockPath] | None = None,
+        used: frozenset[tuple[str, str]] = frozenset(),
+        unaligned: tuple[str, ...] = (),
+    ):
+        """``used``: the (local, remote) calibrations ``clock_group`` built the
+        mappings from. ``unaligned``: calibrating clocks it could not bring
+        onto the reference."""
         UUID(reference)
         self.reference = reference
         self.mappings = dict(mappings or {})
-        runs = {m.start.run_id for m in self.mappings.values()}
+        self.used = used
+        self.unaligned = unaligned
+        runs = {m.run_id for m in self.mappings.values()}
         if len(runs) > 1:
             raise ValueError("clock group mixes runs")
         self.run_id = next(iter(runs), None)
         for clock, mapping in self.mappings.items():
-            if (
+            if isinstance(mapping, ClockMapping) and (
                 mapping.start.local_generation != reference
                 or mapping.start.remote_generation != clock
             ):
@@ -191,14 +257,23 @@ def clock_group(payloads, domains, reference=None) -> ClockGroup | None:
     """The clock group of a run's calibration documents (``ClockMapping``
     JSON), or None without any.
 
-    One scheduler's calibrations share its clock as the local one. With data
-    parallelism each scheduler of an instance calibrates its own clock against
-    every peer; schedulers of one clock domain read one monotonic clock, so any
-    of them maps a peer onto the reference. Per peer the best mapping is used
-    (an end anchor first, then the reference's own, then the lowest clock ID),
-    relabelled to the reference. ``domains`` maps a captured clock ID to its
-    domain; local clocks of several domains, or without a capture, are refused,
-    as is a ``reference`` outside the calibrations' domain."""
+    One scheduler's calibrations share its clock as the local one. With
+    several calibrating schedulers, ``domains`` maps a captured clock ID to its
+    domain, and clocks of one domain are one clock:
+
+    - Schedulers of the reference's domain (data parallelism, instances on one
+      host): any of them maps a peer onto the reference. Per peer the best
+      mapping is used (an end anchor first, then the reference's own, then the
+      lowest clock ID), relabelled to the reference.
+    - Schedulers of another domain come onto the reference through a clock
+      both sides know: a clock of their domain the reference already maps, or
+      a peer they calibrated against that is on the reference, their mapping
+      of it read backwards (a ``ClockPath``). Their other peers follow through
+      them.
+    - Schedulers that no calibration connects to the reference are left out
+      and named in the group's ``unaligned``.
+
+    A calibrating clock (or the reference) without a capture is refused."""
     payloads = list(payloads)
     if not payloads:
         return None
@@ -207,35 +282,73 @@ def clock_group(payloads, domains, reference=None) -> ClockGroup | None:
     if reference is None:
         reference = mappings[0].start.local_generation
     if local == {reference}:
-        return ClockGroup(reference, {m.start.remote_generation: m for m in mappings})
+        return ClockGroup(
+            reference,
+            {m.start.remote_generation: m for m in mappings},
+            frozenset((reference, m.start.remote_generation) for m in mappings),
+        )
     unknown = sorted(clock for clock in local | {reference} if clock not in domains)
     if unknown:
         raise ValueError(
             f"calibrations of several local clocks need each one's capture among "
             f"the inputs; none for {unknown}"
         )
-    if len({domains[clock] for clock in local | {reference}}) != 1:
-        raise ValueError(
-            "the calibrations' local clocks (and the reference clock) are not one "
-            f"clock domain: {sorted(local | {reference})}"
-        )
-    by_peer: dict[str, list] = {}
+    home = domains[reference]
+    # per (calibrating domain, peer), the best mapping
+    best: dict[tuple, tuple] = {}
     for payload, mapping in zip(payloads, mappings):
-        by_peer.setdefault(mapping.start.remote_generation, []).append(
-            (payload, mapping)
+        key = (domains[mapping.start.local_generation], mapping.start.remote_generation)
+        rank = (
+            mapping.end is None,
+            mapping.start.local_generation != reference,
+            mapping.start.local_generation,
         )
-    chosen = {}
-    for peer, items in by_peer.items():
-        if peer in local or peer == reference:
+        if key not in best or rank < best[key][0]:
+            best[key] = (rank, payload, mapping)
+    # in a fixed order: the calibrating domains by their lowest clock, then the peer
+    lowest = {
+        domain: min(clock for clock in local if domains[clock] == domain)
+        for domain in {domains[clock] for clock in local}
+    }
+    ordered = sorted(best.items(), key=lambda item: (lowest[item[0][0]], item[0][1]))
+    chosen: dict[str, ClockMapping | ClockPath] = {}
+    used: set[tuple[str, str]] = set()
+    # the steps that bring a domain's clocks onto the reference
+    reach: dict[tuple, tuple] = {home: ()}
+
+    def steps_of(clock):
+        if clock == reference:
+            return ()
+        if clock in chosen:
+            known = chosen[clock]
+            return known.steps if isinstance(known, ClockPath) else ((known, False),)
+        return reach.get(domains.get(clock)) if clock in domains else None
+
+    def cost(steps):
+        return (
+            any(mapping.end is None for mapping, _ in steps),
+            len(steps),
+            sum(mapping.uncertainty_ns for mapping, _ in steps),
+            [
+                (mapping.start.local_generation, mapping.start.remote_generation)
+                for mapping, _ in steps
+            ],
+        )
+
+    def use(steps):
+        used.update(
+            (mapping.start.local_generation, mapping.start.remote_generation)
+            for mapping, _ in steps
+        )
+
+    for (domain, peer), (_, payload, mapping) in ordered:
+        if (
+            domain != home
+            or peer == reference
+            or (peer in local and domains[peer] == home)
+        ):
             continue  # a clock of the reference's own domain needs no mapping
-        payload, mapping = min(
-            items,
-            key=lambda item: (
-                item[1].end is None,
-                item[1].start.local_generation != reference,
-                item[1].start.local_generation,
-            ),
-        )
+        use(((mapping, False),))
         if mapping.start.local_generation != reference:
             mapping = ClockMapping.from_json(
                 {
@@ -250,7 +363,43 @@ def clock_group(payloads, domains, reference=None) -> ClockGroup | None:
                 }
             )
         chosen[peer] = mapping
-    return ClockGroup(reference, chosen)
+        if peer in domains:
+            reach.setdefault(domains[peer], ((mapping, False),))
+    while True:
+        # a calibrating domain is reached backwards through a peer already on
+        # the reference
+        found: dict[tuple, tuple] = {}
+        for (domain, peer), (_, _, mapping) in ordered:
+            if domain in reach or (tail := steps_of(peer)) is None:
+                continue
+            steps = ((mapping, True), *tail)
+            if domain not in found or cost(steps) < cost(found[domain]):
+                found[domain] = steps
+        for domain, steps in found.items():
+            reach[domain] = steps
+            use(steps)
+            for clock in local:
+                if domains[clock] == domain:
+                    chosen[clock] = ClockPath(steps)
+        # and the peers only it calibrated against follow through it
+        followed = False
+        for (domain, peer), (_, _, mapping) in ordered:
+            if domain == home or domain not in reach or steps_of(peer) is not None:
+                continue
+            steps = ((mapping, False), *reach[domain])
+            chosen[peer] = ClockPath(steps)
+            use(steps)
+            if peer in domains:
+                reach.setdefault(domains[peer], steps)
+            followed = True
+        if not found and not followed:
+            break
+    return ClockGroup(
+        reference,
+        chosen,
+        frozenset(used),
+        tuple(sorted(clock for clock in local if domains[clock] not in reach)),
+    )
 
 
 def _read(sock: socket.socket, length: int, deadline: float) -> bytes:

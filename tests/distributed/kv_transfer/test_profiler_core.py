@@ -747,7 +747,7 @@ def test_calibrations_of_several_schedulers_of_one_clock_domain_form_one_group()
     """With data parallelism every scheduler of an instance calibrates its own
     clock; schedulers of one clock domain read one clock, so their mappings
     form one group on a reference (the best mapping per peer, relabelled).
-    Local clocks of several domains, or without a capture, are refused."""
+    Local clocks without a capture are refused."""
     from vllm.kv_profiling.clock import clock_group
 
     other = str(uuid4())
@@ -773,11 +773,88 @@ def test_calibrations_of_several_schedulers_of_one_clock_domain_form_one_group()
     assert moved.mappings[REMOTE].start.local_generation == other
     with pytest.raises(ValueError, match="need each one's capture"):
         clock_group([document(LOCAL), document(other)], {LOCAL: host})
-    with pytest.raises(ValueError, match="not one clock domain"):
-        clock_group(
-            [document(LOCAL), document(other)],
-            {LOCAL: host, other: ("another-boot", *host[1:])},
-        )
+
+
+def test_calibrating_schedulers_of_several_clock_domains_form_one_group():
+    """Consumer instances on different hosts each calibrate their own clock.
+    A second host's clock comes onto the reference through a clock both know:
+    one of its host that the reference maps, or a peer both calibrated
+    against, its own mapping of it read backwards, the uncertainties added.
+    Its other peers follow through it; a scheduler with no such clock is left
+    out and named, and the rest of the group stands."""
+    from vllm.kv_profiling.clock import ClockPath, clock_group
+
+    first, second, third = (str(uuid4()) for _ in range(3))
+    shared, own, same_host, apart = (str(uuid4()) for _ in range(4))
+    # every clock's reading at the reference's time t is t + ahead
+    ahead = {first: 0, second: 7_000, third: 50_000, shared: 300, own: 90_000,
+             same_host: 7_000, apart: 1_000}  # fmt: skip
+
+    def document(local, remote, rtt, end=True):
+        def sample(at):
+            there = at + rtt // 2 + ahead[remote] - ahead[local]
+            return ClockSample(RUN, local, remote, at, there, there, at + rtt)
+
+        base = 10_000 + ahead[local]
+        return ClockMapping.from_samples(
+            [sample(base)], [sample(base + 1_000_000)] if end else None
+        ).to_json()
+
+    hosts = {clock: (f"boot-{clock}", "time:[1]", "CLOCK_MONOTONIC")
+             for clock in (first, second, third, shared, own, apart)}  # fmt: skip
+    hosts[same_host] = hosts[second]
+
+    # through a peer both calibrated against, the second's mapping backwards
+    group = clock_group(
+        [
+            document(first, shared, 20),
+            document(second, shared, 40),
+            document(second, own, 60, end=False),
+            document(third, apart, 20),
+        ],
+        hosts,
+        first,
+    )
+    assert group.reference == first and group.unaligned == (third,)
+    assert set(group.mappings) == {shared, second, own}
+    assert isinstance(group.mappings[second], ClockPath)
+    at = 500_000
+    for clock, uncertainty, drift_known in (
+        (shared, 20, True), (second, 60, True), (own, 120, False),
+    ):  # fmt: skip
+        projection = group.project(clock, at + ahead[clock])
+        assert projection.time_ns == at
+        assert projection.uncertainty_ns == uncertainty
+        assert projection.drift_known is drift_known
+    assert group.project(third, at) is None and group.project(apart, at) is None
+    assert group.used == {(first, shared), (second, shared), (second, own)}
+
+    # a clock of the second's host that the reference maps brings its host:
+    # the second's calibration of a peer already on the reference is not used
+    group = clock_group(
+        [
+            document(first, shared, 20),
+            document(first, same_host, 30),
+            document(second, shared, 40),
+            document(second, own, 60),
+        ],
+        hosts,
+        first,
+    )
+    assert set(group.mappings) == {shared, same_host, own} and not group.unaligned
+    assert group.used == {(first, shared), (first, same_host), (second, own)}
+    projection = group.project(own, at + ahead[own])
+    assert (projection.time_ns, projection.uncertainty_ns) == (at, 90)
+
+    # the reference calibrated nothing of its own: the second's mapping of a
+    # clock of the reference's host, backwards, is enough
+    hosts[shared], ahead[shared] = hosts[first], 0
+    group = clock_group(
+        [document(second, shared, 40), document(second, own, 60)], hosts, first
+    )
+    assert set(group.mappings) == {second, own}
+    assert group.project(second, at + ahead[second]).time_ns == at
+    assert group.project(own, at + ahead[own]).uncertainty_ns == 100
 
 
 def test_the_export_folds_a_repeated_capture_and_writes_a_whole_origin(

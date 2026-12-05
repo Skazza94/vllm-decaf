@@ -337,7 +337,9 @@ when the prefill ran in chunks. Each step carries its own
 
 Without a calibration or a shared clock domain they are unavailable.
 
-The uncertainty is the calibration exchange's RTT. With a start-only
+The uncertainty is the calibration exchange's RTT, added over the mappings a
+time crosses when the consumer is not the reference clock's (see [Several
+calibrating schedulers](setup.md#several-calibrating-schedulers)). With a start-only
 calibration (no end anchor) the drift is unknown (`drift_known: false`), and a
 time away from the anchors is `extrapolated`: `ordering` and the assignment of
 rows to occurrences across clocks are then provisional. The summary's

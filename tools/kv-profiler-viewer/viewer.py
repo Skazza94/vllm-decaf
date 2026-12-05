@@ -354,61 +354,52 @@ class Run:
                 self.calibration_status.append(entry)
                 raw.append((entry, mapping, normalized, payload))
         if not raw:
-            return {}
+            return None
         local = {e["local_generation"] for e, _, _, _ in raw}
         if None in local:
             raise ViewerError("a calibration names no local generation")
+        reference = next(iter(local))
+        domains = {}
         if len(local) > 1:
-            # Data parallelism: each scheduler of an instance calibrates its
-            # own clock against every peer. Schedulers of one clock domain
-            # read one monotonic clock, so any of them maps a peer onto the
-            # reference: per peer, the best mapping across them is used
-            # (complete anchors first, then the reference scheduler's own,
-            # then the lowest clock id), relabelled to the reference, for
-            # the summary and the viewer alike. Several clock domains among
-            # them are genuinely mixed and refused.
+            # Several calibrating schedulers (data parallelism, several
+            # consumer instances): the summary's own clock group decides which
+            # mappings bring each clock onto the reference, a consumer's.
             meta = {c.meta.get("clock_id"): c for c in l1_captures}
             if any(g not in meta for g in local):
                 raise ViewerError(
                     f"calibration local generations without a capture: {local}"
                 )
-            domains = {_clock_identity(meta[g].meta) for g in local}
-            if len(domains) != 1:
-                raise ViewerError(f"mixed calibration clock domains: {local}")
+            domains = {clock: _clock_identity(c.meta) for clock, c in meta.items()}
             consumers = sorted(g for g in local
                                if meta[g].context.get("kv_role") == "kv_consumer")
             reference = (consumers or sorted(local))[0]
-            by_peer = {}
-            for item in raw:
-                by_peer.setdefault(item[0]["remote_generation"], []).append(item)
-            chosen = []
-            for items in by_peer.values():
-                items.sort(key=lambda item: (
-                    not item[0]["drift_known"],
-                    item[0]["local_generation"] != reference,
-                    item[0]["local_generation"],
-                ))
-                best = items[0]
-                for other in items[1:]:
-                    other[0]["used"] = False
-                    other[0]["reason"] = ("another scheduler of the same clock "
-                                          "domain maps this peer")
-                entry, mapping, normalized, payload = best
-                if entry["local_generation"] != reference:
-                    payload = {
-                        **payload,
-                        **{anchor: [{**sample, "local_generation": reference}
-                                    for sample in payload.get(anchor) or []]
-                           for anchor in ("start", "end")},
-                    }  # fmt: skip
-                    mapping = CLOCK.ClockMapping.from_json(payload)
-                    normalized.write_text(json.dumps(payload))
+        try:
+            group = CLOCK.clock_group([payload for _, _, _, payload in raw],
+                                      domains, reference)
+        except ValueError as error:
+            raise ViewerError(f"calibrations: {error}") from None
+        self.reference_clock = reference
+        for entry, _, _, _ in raw:
+            pair = (entry["local_generation"], entry["remote_generation"])
+            if pair in group.used:
+                if entry["local_generation"] == reference:
+                    continue
+                if domains[entry["local_generation"]] == domains[reference]:
                     entry["relabelled_to"] = reference
-                chosen.append((entry, mapping, normalized, payload))
-            raw = chosen
-            local = {reference}
-        self.reference_clock = next(iter(local))
-        unknown = [e for e, _, _, _ in raw if not e["drift_known"]]
+                else:
+                    entry["through_another_clock"] = True
+                continue
+            entry["used"] = False
+            if entry["local_generation"] in group.unaligned:
+                entry["reason"] = ("no calibration connects its clock domain "
+                                   "to the reference clock")
+            elif domains[entry["local_generation"]] == domains[reference]:
+                entry["reason"] = ("another scheduler of the same clock "
+                                   "domain maps this peer")
+            else:
+                entry["reason"] = "its peer is already on the reference clock"
+        unknown = [e for e, _, _, _ in raw
+                   if e.get("used", True) and not e["drift_known"]]
         if unknown:
             self._problem(
                 "start_only_calibration",
@@ -416,8 +407,7 @@ class Run:
                 "projection with uncertainty, drift unknown",
             )
         self.calibration_files = [path for _, _, path, _ in raw]
-        return {e["remote_generation"]: m for e, m, _, _ in raw
-                if e["remote_generation"]}
+        return group
 
     # ------------------------------------------------------------ summary
     def build(self):
@@ -458,15 +448,14 @@ class Run:
         self.group = None
         self.aliases = {}
         self.reference_clock = None
-        mappings = self._load_calibrations(l1)
-        if self.reference_clock is None:
+        self.group = self._load_calibrations(l1)
+        if self.group is None:
             sched = [c for c in l1 if c.context.get("role") == "scheduler"]
             consumers = [c for c in sched
                          if c.context.get("kv_role") == "kv_consumer"]
             pick = (consumers or sched or l1)[0]
             self.reference_clock = pick.meta["clock_id"]
-            mappings = {}
-        self.group = CLOCK.ClockGroup(self.reference_clock, mappings or {})
+            self.group = CLOCK.ClockGroup(self.reference_clock)
         # Every layer's clock takes part in domain resolution: collector and
         # observer clocks of one domain ride that domain's L1 clock.
         self.aliases = PERFETTO._clock_aliases(

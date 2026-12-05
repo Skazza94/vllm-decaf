@@ -3106,6 +3106,19 @@ def summarize(
                 f"calibration belongs to run {group.run_id}, not the "
                 f"captured run {next(iter(run_ids))}"
             )
+        for source in sources:
+            if source.meta["clock_id"] in group.unaligned:
+                problems.append(
+                    {
+                        "source": source.index,
+                        "process_id": source.meta["process_id"],
+                        "kind": "clock_domain_unaligned",
+                        "detail": "this scheduler shares no calibrated peer with "
+                        "the reference clock's, so no calibration connects its "
+                        "clock domain to the reference: its domain's records "
+                        "stay unaligned",
+                    }
+                )
     attributions, observed = _resolve_transports(sources, collectors, problems)
     # each a path, or a document already loaded ({"path", "document"})
     documents = [item if isinstance(item, dict) else load_ucx_protocols(item)

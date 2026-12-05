@@ -169,3 +169,33 @@ reason in `calibration.json` (`detail`) and stays unaligned.
 Projection uses integer differences and rational arithmetic before converting
 to trace microseconds. Linear drift interpolation is an estimate, not a bound on
 arbitrary mid-run clock changes or network asymmetry.
+
+### Several calibrating schedulers
+
+A run is analyzed on one reference clock: a consumer scheduler's. Each
+consumer scheduler calibrates its own clock against the producers it received
+from, so a run with data parallelism on the consumer, or with several consumer
+instances, has calibrations of several local clocks. The summary, the export
+and the request explorer form one clock group from all of them. Clocks of one
+clock domain (same boot, time namespace and clock source: processes of one
+host) are one clock.
+
+- **Schedulers of the reference's domain.** Any of them maps a peer onto the
+  reference. Per peer the best mapping is used: one with an end anchor first,
+  then the reference's own, then the lowest clock ID.
+- **Schedulers of another domain** (consumer instances on different hosts).
+  Their clocks come onto the reference through a clock both sides know:
+    - a clock of their host that the reference already maps (a producer
+      running beside them): nothing more is needed;
+    - else a peer they calibrated against that is on the reference: their own
+      mapping of it is read backwards, then the reference's forwards.
+
+    Peers only they calibrated against follow through them.
+- **A scheduler with no such clock** shares no calibrated peer with the
+  reference, directly or through other schedulers. Its domain stays unaligned
+  (never shifted by a guess), and the summary reports a
+  `clock_domain_unaligned` problem for it.
+
+A time that crosses several mappings carries the sum of their uncertainties.
+Its drift is known only when every mapping has an end anchor, and it is
+extrapolated when any of them extrapolates it.

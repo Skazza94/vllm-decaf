@@ -1992,7 +1992,7 @@ def test_several_schedulers_of_one_clock_domain_use_one_calibration(
     """With data parallelism each scheduler of an instance calibrates its own
     clock against every peer. Schedulers of one clock domain need only one of
     them: the viewer keeps one scheduler's mappings and marks the others as not
-    needed. Calibrations from different clock domains are refused."""
+    needed."""
     import shutil
     from uuid import uuid4
 
@@ -2039,11 +2039,66 @@ def test_several_schedulers_of_one_clock_domain_use_one_calibration(
     assert len(chosen) == 1 and chosen[0]["local_generation"] != reference
     assert chosen[0]["relabelled_to"] == reference and chosen[0]["drift_known"]
 
-    base = write_l1_transfer_fixture(tmp_path / "mixed")
-    second_scheduler(base, "another-boot")
-    with pytest.raises(viewer_module.ViewerError,
-                       match="mixed calibration clock domains"):
-        viewer_module.ViewerApp([str(base)])
+
+
+def test_consumer_schedulers_on_several_hosts_open_as_one_run(
+    viewer_module, tmp_path
+):
+    """Consumer instances on different hosts each calibrate their own clock.
+    The second host's clock comes onto the reference through the producer both
+    calibrated against, and the run opens with it aligned. A scheduler that
+    shares no calibrated peer with the reference stays unaligned and is named
+    as a problem; the run still opens."""
+    import shutil
+    from uuid import uuid4
+
+    def on_another_host(base, peer=None):
+        shutil.copytree(base / "a", base / "e")
+        path = base / "e" / "events.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        clock = str(uuid4())
+        rows[0] = {**rows[0], "process_id": str(uuid4()), "clock_id": clock,
+                   "boot_id": "another-boot"}  # fmt: skip
+        write_capture(path, rows)
+        named = {"remote_generation": peer} if peer else {}
+        manifest = json.loads((base / "e" / "calibration.json").read_text())
+        manifest["peers"] = [{**entry, **named} for entry in manifest["peers"]]
+        (base / "e" / "calibration.json").write_text(
+            json.dumps({**manifest, "local_generation": clock}))
+        mapping = json.loads((base / "e" / "calibration-0.json").read_text())
+        for anchor in ("start", "end"):
+            mapping[anchor] = [{**sample, "local_generation": clock, **named}
+                               for sample in mapping[anchor]]
+        (base / "e" / "calibration-0.json").write_text(json.dumps(mapping))
+        return clock
+
+    lowest = "00000000-0000-4000-8000-000000000001"
+    base = write_l1_transfer_fixture(tmp_path / "bridged", clock_d=lowest)
+    second = on_another_host(base)
+    run = viewer_module.ViewerApp([str(base)]).run(0)
+    assert run.reference_clock == lowest
+    entries = {e["local_generation"]: e for e in run.calibration_status}
+    assert entries[second].get("used", True)
+    assert entries[second]["through_another_clock"] is True
+    own = run.project(lowest, 1_000_000_000_000_000)
+    bridged = run.project(second, 1_000_000_000_000_000)
+    # the copy reads the first scheduler's clock values: one instant, through
+    # its own mapping backwards and the reference's forwards
+    assert bridged[0] is not None and abs(bridged[0] - own[0]) <= bridged[1]
+    assert bridged[1] > 0 and bridged[2] is True
+    assert not [p for p in run.summary["problems"]
+                if p["kind"] == "clock_domain_unaligned"]
+
+    base = write_l1_transfer_fixture(tmp_path / "apart", clock_d=lowest)
+    second = on_another_host(base, peer=str(uuid4()))
+    run = viewer_module.ViewerApp([str(base)]).run(0)
+    entries = {e["local_generation"]: e for e in run.calibration_status}
+    assert entries[second]["used"] is False
+    assert "no calibration connects" in entries[second]["reason"]
+    assert run.project(second, 1_000_000_000_000_000)[0] is None
+    assert run.project(lowest, 1_000_000_000_000_000)[0] is not None
+    assert [p["kind"] for p in run.summary["problems"]
+            if p["kind"] == "clock_domain_unaligned"] == ["clock_domain_unaligned"]
 
 
 def test_a_mapping_of_another_clock_is_refused_before_selection(
