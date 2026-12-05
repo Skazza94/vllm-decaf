@@ -1,0 +1,13 @@
+# The KV transfer profiler's L2 collector beside each server, as a component
+# of an overlay that records L1 (`l1`, `profiling`): see `l2`.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+- path: prefill.yaml
+- path: decode.yaml
+configMapGenerator:
+# The collector's targets per side: one for each rank of the pod.
+- name: kv-collector
+  files:
+  - prefill.json=targets-prefill.json
+  - decode.json=targets-decode.json

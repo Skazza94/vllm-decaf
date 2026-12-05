@@ -1,0 +1,10 @@
+{
+  "targets": [
+    {
+      "id": "prefill-dp0-tp0",
+      "role": "prefill",
+      "rank": {"dp": 0, "tp": 0},
+      "endpoint": "127.0.0.1:9100"
+    }
+  ]
+}

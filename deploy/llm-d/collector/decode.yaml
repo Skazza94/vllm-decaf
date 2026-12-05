@@ -1,0 +1,136 @@
+# The decode pods with the profiler's L2 collector: a native sidecar in the
+# pod's network namespace that scrapes the transfer engine's counters from
+# outside the server, into the pod's recordings.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-decaf-decode
+spec:
+  template:
+    spec:
+      initContainers:
+      # Started before vLLM without holding it back (restartPolicy Always).
+      # It waits for the transfer engine's metrics, then runs the collector
+      # until the server's pre-stop hook asks for its last scrape; the pod is
+      # Ready only once the collector has its first one. Each start of a
+      # collector writes into a directory of its own.
+      - name: kv-collector
+        image: vllm:cpu-aisim
+        imagePullPolicy: IfNotPresent
+        restartPolicy: Always
+        # The collector is started by path: it never imports vLLM or Torch.
+        command:
+        - /bin/sh
+        - -c
+        - |
+          control=/kv-collector-control
+          rm -f "$$control/ready" "$$control/running"
+          endpoints=$$(/opt/venv/bin/python -c 'import json, sys
+          print(" ".join(t["endpoint"] for t in json.load(open(sys.argv[1]))["targets"]))' "$$KVC_TARGETS") || exit 64
+          # The page answers empty until the engine has registered its counters.
+          serving() {
+            for endpoint in $$endpoints; do
+              [ -n "$$(curl -s --max-time 2 "http://$$endpoint/metrics")" ] || return 1
+            done
+          }
+          gone() {
+            for endpoint in $$endpoints; do
+              curl -s -o /dev/null --max-time 2 "http://$$endpoint/metrics" && return 1
+            done
+            return 0
+          }
+          collector=
+          trap '[ -n "$$collector" ] && kill -TERM "$$collector" 2>/dev/null; wait; exit 0' TERM INT
+          while :; do
+            until serving; do sleep 0.5; done
+            rm -f "$$control/stop"
+            output="/kvp/collector/start-$$(date +%s%N)"
+            mkdir -p "$$output"
+            /opt/venv/bin/python /opt/venv/lib/python3.12/site-packages/vllm/kv_profiling/collector.py \
+              --run-id "$$KVP_RUN_ID" --output-dir "$$output" --manifest "$$KVC_TARGETS" \
+              --stop-file "$$control/stop" --interval-s "$$KVC_INTERVAL_S" &
+            collector=$$!
+            touch "$$control/running"
+            until grep -qs '"type": *"event"' "$$output"/*/*/events.jsonl || ! kill -0 "$$collector" 2>/dev/null; do
+              sleep 0.2
+            done
+            touch "$$control/ready"
+            wait "$$collector"
+            echo "the collector exited with status $$?" >&2
+            collector=
+            rm -f "$$control/ready" "$$control/running"
+            # Not asked to stop: start again with the container.
+            [ -f "$$control/stop" ] || exit 1
+            until gone; do sleep 0.5; done
+          done
+        env:
+        - name: KVP_RUN_ID
+          valueFrom: {configMapKeyRef: {name: kvp-run, key: run_id}}
+        - name: KVC_TARGETS
+          value: /etc/kv-collector/decode.json
+        # Seconds between scrapes.
+        - name: KVC_INTERVAL_S
+          value: "1"
+        - name: POD_UID
+          valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+        readinessProbe:
+          exec:
+            command: [test, -f, /kv-collector-control/ready]
+          periodSeconds: 2
+          failureThreshold: 1
+        # Requests equal to limits, so a pod of Guaranteed containers (the
+        # `profiling` overlay) stays one; a fraction of a CPU never takes an
+        # exclusive one.
+        resources:
+          requests: {cpu: 250m, memory: 128Mi}
+          limits: {cpu: 250m, memory: 128Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+        volumeMounts:
+        - name: kvp
+          mountPath: /kvp
+          subPathExpr: $(POD_UID)
+        - name: kv-collector
+          mountPath: /etc/kv-collector
+          readOnly: true
+        - name: kv-collector-control
+          mountPath: /kv-collector-control
+      containers:
+      - name: vllm-decode
+        env:
+        # The transfer engine's own counters, served inside the pod only.
+        - name: TENT_METRICS_HTTP_HOST
+          value: 127.0.0.1
+        - name: TENT_METRICS_HTTP_PORT
+          value: "9100"
+        - name: TENT_METRICS_REPORT_INTERVAL
+          value: "0"
+        # A sidecar is stopped after the server, too late for the collector:
+        # its last scrape needs the server's metrics. This asks for it, and
+        # waits for the collector to finish, before the server is told to stop.
+        lifecycle:
+          preStop:
+            exec:
+              # Kubernetes expands nothing in a hook's command: plain shell.
+              command:
+              - /bin/sh
+              - -c
+              - |
+                control=/kv-collector-control
+                [ -f "$control/running" ] || exit 0
+                touch "$control/stop"
+                waited=0
+                while [ -f "$control/running" ] && [ "$waited" -lt 75 ]; do
+                  sleep 0.2
+                  waited=$((waited + 1))
+                done
+        volumeMounts:
+        - name: kv-collector-control
+          mountPath: /kv-collector-control
+      volumes:
+      - name: kv-collector
+        configMap:
+          name: kv-collector
+      # The stop request and the collector's state, between the two containers.
+      - name: kv-collector-control
+        emptyDir: {}

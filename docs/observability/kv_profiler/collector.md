@@ -34,6 +34,9 @@ the serving processes, with the standard library only, and writes:
   does not measure them itself: whoever runs it accounts for them (the e2e
   harness counts its CPU as a helper of its own kind).
 
+On Kubernetes, `deploy/llm-d/l2` in the repository runs it as a sidecar of
+each pod, with this ordering kept by a pre-stop hook of the server.
+
 ## Targets and endpoints
 
 Endpoints are IP literals. A hostname makes the target unavailable with that

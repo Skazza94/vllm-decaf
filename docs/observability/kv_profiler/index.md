@@ -50,7 +50,7 @@ start no profiler helpers and record no events.
       ([Perfetto export and the request explorer](export.md)).
 
 On Kubernetes behind llm-d, `deploy/llm-d/TUTORIAL.md` in the repository walks
-the same steps with the manifests of that directory, at L1 and at L3.
+the same steps with the manifests of that directory, at L1, L2 and L3.
 
 ## Guide
 

@@ -30,7 +30,9 @@ flowchart LR
 | `serving/prefill.yaml` | Prefill pods: vllm-decaf as the KV producer. |
 | `serving/decode.yaml` | Decode pods: llm-d's disaggregation sidecar (unmodified) in front of vllm-decaf as the KV consumer. |
 | `l1/` | The same pods with the [KV transfer profiler](../../docs/observability/kv_profiler/index.md) at L1: see [Profiling](#profiling). |
+| `l2/` | L1 plus the profiler's transport metrics collector (L2) as a pod sidecar: see [Profiling](#profiling). |
 | `profiling/` | L1 plus the profiler's endpoint observer (L3) as a pod sidecar: see [Profiling](#profiling). |
+| `collector/` | The L2 collector as a kustomize component, which `l2` adds to `l1`. |
 | `router/` | An optional in-cluster llm-d router (endpoint picker and Envoy) for clusters without llm-d's gateway: see [Without llm-d's gateway](#without-llm-ds-gateway). |
 | `workload/` | A Job that sends a workload through the router with `vllm bench serve`. |
 | `recordings/` | A DaemonSet that reaches the profiler's recordings on every node, to copy them out and remove them. |
@@ -48,9 +50,9 @@ run the published model.
 1. **The image.** Build `vllm:cpu-aisim` (see the repository README) and make
    it available to the cluster: load it into the nodes' container runtime, or
    push it to a registry the nodes can pull from and name it under `images:`
-   in the `kustomization.yaml` of the directory you apply (`serving`, `l1` or
-   `profiling`). That one entry sets every vllm-decaf container, the
-   observer sidecar included.
+   in the `kustomization.yaml` of the directory you apply (`serving`, `l1`,
+   `l2` or `profiling`). That one entry sets every vllm-decaf container, the
+   profiler's sidecars included.
 2. **Internet access from the pods**, or a Hugging Face mirror: each server
    downloads its model's configuration and tokenizer at startup (a few MB,
    never the weights).
@@ -117,21 +119,22 @@ that holds it.
 
 ## Profiling
 
-Two overlays add the [KV transfer profiler](../../docs/observability/kv_profiler/index.md)
+Three overlays add the [KV transfer profiler](../../docs/observability/kv_profiler/index.md)
 to the same pods, in place of `serving`:
 
 | Overlay | What it records |
 | :--- | :--- |
-| `l1` | L1: vLLM's own recorders (requests, transfers, peer clocks), no observer. |
+| `l1` | L1: vLLM's own recorders (requests, transfers, peer clocks), nothing beside the servers. |
+| `l2` | L2: `l1`, plus a collector beside each server that scrapes the transfer engine's own counters (the transport that carried the bytes, as measured). |
 | `profiling` | L3: `l1`, plus an endpoint observer beside each server (its interface, the serving threads' CPU, interrupts). |
 
 ```bash
-kubectl apply -n <namespace> -k deploy/llm-d/profiling   # or deploy/llm-d/l1
+kubectl apply -n <namespace> -k deploy/llm-d/profiling   # or l1, or l2
 ```
 
 **One run per P/D pair.** The prefill and decode pods record one run, so their
 recordings join: the `kvp-run` ConfigMap's `run_id`, a UUID set in the
-`kustomization.yaml` of `l1` (which `profiling` builds on).
+`kustomization.yaml` of `l1` (which `l2` and `profiling` build on).
 
 **A new run.** The ConfigMap's name is a hash of its content, so applying a new
 run ID changes both pod templates and would restart prefill and decode
@@ -154,7 +157,8 @@ engine-core process, which holds the scheduler and worker recorders, is
 force-killed on SIGTERM before they close. The `l1` overlay gives it a cleanup
 grace (`VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`, 30 s), and its container exits
 only once vLLM's whole process group, the recorders' writers included, has
-exited. The pod's `terminationGracePeriodSeconds` covers it: 60 s in `l1`, and
+exited. The pod's `terminationGracePeriodSeconds` covers it: 60 s in `l1` (and
+`l2`, whose collector's last scrape comes first, within 15 s), and
 120 s in `profiling`, where the observer sidecar is stopped after the server
 and has its own 60 s (`stop_grace_s`). Raise them together.
 
@@ -169,6 +173,8 @@ under `/var/lib/vllm-decaf/kvp/<pod UID>/`:
 - `profiles/gen-<start>/<run ID>/` holds the L1 recordings. Each start of the
   vLLM container (a restart included) records into a generation of its own, so
   recordings never mix.
+- `collector/start-*/` holds the collector's captures (`l2`), one per start
+  of a collector.
 - `observer/attempt-*/` holds the observer's captures (`profiling`), one per
   start of its sidecar.
 
@@ -186,6 +192,55 @@ node, into one directory, and open it with the
 `deploy/llm-d/recordings` reaches the nodes' directories with `kubectl` only;
 the [tutorial](TUTORIAL.md#3-record-a-run-at-l1) has the commands. The decode
 pods may run on different nodes: their clocks are brought onto one.
+
+### The collector (L2)
+
+`l2` adds the profiler's [transport metrics collector](../../docs/observability/kv_profiler/collector.md)
+to each pod as a native sidecar (`kv-collector`), and turns on the transfer
+engine's metrics in the server, on the pod's loopback address. The collector
+scrapes them from outside the server, every second (`KVC_INTERVAL_S`).
+
+- **Start:** it starts before vLLM without holding it back, waits for the
+  engine's metrics, then starts the collector.
+- **Readiness:** the pod is Ready, and routed to, once the collector has
+  taken its first scrape.
+- **Termination:** Kubernetes stops a sidecar after the server, too late for
+  the collector, whose last scrape needs the server's metrics. So the server
+  container has a pre-stop hook: it asks the collector for its last scrape
+  and waits for it (15 s at most) before the server is told to stop. The
+  counters then cover what the server moved until that moment: let the
+  workload finish before ending a run.
+- **Restarts:** a server that Kubernetes restarts goes through the same
+  hook: its collector ends, and a new one starts in a directory of its own
+  when the metrics answer again. A server that exits by itself runs no hook:
+  its collector goes on, and its capture records the scrapes that failed
+  meanwhile, and a counter that starts again as a discontinuity.
+
+**What it reads.** TENT's counters, so the KV paths that run TENT: NIXL over
+Mooncake (as written) and vLLM's `MooncakeConnector`. With NIXL over UCX or
+libfabric there is no TENT: the collector would wait for metrics that never
+come and the pod would not become Ready.
+
+**The targets it expects.** `collector/targets-<side>.json` lists one target
+for each rank of the pod, by the port its transfer engine serves its metrics
+on: the base port (9100 here) plus the rank's place in the pod, its
+data-parallel rank times the tensor-parallel size plus its tensor-parallel
+rank. As written there is one rank. When the server's arguments change,
+change the targets with them.
+
+**With L3.** The collector is a kustomize component (`collector/`), so it
+also fits the `profiling` overlay. Add it to
+`deploy/llm-d/profiling/kustomization.yaml`:
+
+```yaml
+components:
+- ../collector
+```
+
+Its container asks for a fraction of a CPU, with requests equal to limits:
+the pod keeps its Guaranteed QoS and the collector takes no exclusive CPU.
+
+### The observer (L3)
 
 **The observer** (`profiling`) is a native sidecar (`kv-observer`): an init
 container with `restartPolicy: Always`, in the pod's network namespace and, with

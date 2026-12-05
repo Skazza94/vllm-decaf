@@ -1,0 +1,10 @@
+{
+  "targets": [
+    {
+      "id": "decode-dp0-tp0",
+      "role": "decode",
+      "rank": {"dp": 0, "tp": 0},
+      "endpoint": "127.0.0.1:9100"
+    }
+  ]
+}

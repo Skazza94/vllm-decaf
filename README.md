@@ -286,8 +286,9 @@ vLLM metrics, and decode pulls each request's KV cache from the prefill pod
 over the pod network.
 
 [`deploy/llm-d/`](deploy/llm-d/) has the prefill and decode Deployments (decode
-with llm-d's sidecar), overlays that add the KV transfer profiler at L1 and at
-L3 (its endpoint observer as a pod sidecar), and an optional in-cluster llm-d
+with llm-d's sidecar), overlays that add the KV transfer profiler at L1, L2
+(its transport metrics collector) and L3 (its endpoint observer), each as a
+pod sidecar, and an optional in-cluster llm-d
 router for clusters without one. Its [README](deploy/llm-d/README.md) walks through
 installing them, and its [tutorial](deploy/llm-d/TUTORIAL.md) goes from an
 empty namespace to a profiled run in the request explorer.

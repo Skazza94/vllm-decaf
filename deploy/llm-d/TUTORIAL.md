@@ -7,7 +7,7 @@ the other:
 | :--- | :--- | :--- |
 | [Serve](#2-serve-without-profiling) | `serving` | Disaggregated requests, vLLM's metrics. |
 | [L1](#3-record-a-run-at-l1) | `l1` | Each request's handoff, transfers and timeline, in the request explorer. |
-| [L2](#4-l2-transport-counters) | nothing here | See the section. |
+| [L2](#4-record-a-run-at-l2) | `l2` | L1, plus the transfer engine's own counters: the transport that carried the bytes, as measured. |
 | [L3](#5-record-a-run-at-l3) | `profiling` | L1, plus what each pod's endpoint did: threads, interface, interrupts. |
 
 Every command runs from the repository's root, with `kubectl` only. The
@@ -191,17 +191,63 @@ for pod in $(kubectl -n decaf get pods -l app=vllm-decaf-recordings -o name); do
 done
 ```
 
-## 4. L2: transport counters
+## 4. Record a run at L2
 
-L2 is not a setting of the servers. It is a separate
-[collector](../../docs/observability/kv_profiler/collector.md) that scrapes
-the transport's own counters (TENT's metrics, NIXL's telemetry) from beside
-each server, and writes them next to the L1 recordings.
+L2 is L1 with a [collector](../../docs/observability/kv_profiler/collector.md)
+beside each server, as a sidecar of its pod. Every second it scrapes the
+transfer engine's own counters (TENT's metrics, served inside the pod), so the
+run also says which transport carried the bytes and how many, as the engine
+counted them rather than as it was configured.
 
-These manifests do not run it: no overlay turns the transport's metrics on or
-places a collector in the pods. The end-to-end harness of this repository
-does, on one machine (a run's `collector` key). On a cluster, go from L1 to
-L3.
+**Run it** as at L1, with the `l2` overlay. It builds on `l1`, so the run's
+ID is set in the same file:
+
+```bash
+run_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+sed -i.bak "s/run_id=.*/run_id=$run_id/" deploy/llm-d/l1/kustomization.yaml
+rm deploy/llm-d/l1/kustomization.yaml.bak
+kubectl apply -n decaf -k deploy/llm-d/l2
+kubectl -n decaf rollout status deploy/vllm-decaf-prefill deploy/vllm-decaf-decode
+kubectl apply -n decaf -k deploy/llm-d/workload
+kubectl -n decaf wait --for=condition=complete job/vllm-decaf-workload --timeout=600s
+kubectl -n decaf delete job/vllm-decaf-workload
+```
+
+A pod is Ready once its collector has taken its first scrape.
+
+**End the run and collect it**, as at L1. Before each server is told to stop,
+its collector takes a last scrape, so the counters cover the whole run: let
+the workload finish first.
+
+```bash
+kubectl -n decaf delete deploy/vllm-decaf-decode
+kubectl -n decaf wait --for=delete pod -l llm-d.ai/role=decode --timeout=180s
+kubectl -n decaf delete deploy/vllm-decaf-prefill
+kubectl -n decaf wait --for=delete pod -l llm-d.ai/role=prefill --timeout=180s
+
+mkdir -p ~/decaf-runs/l2
+for pod in $(kubectl -n decaf get pods -l app=vllm-decaf-recordings -o name); do
+  kubectl -n decaf exec "$pod" -- tar -C /kvp -cf - . | tar -C ~/decaf-runs/l2 -xmf -
+done
+for pod in $(kubectl -n decaf get pods -l app=vllm-decaf-recordings -o name); do
+  kubectl -n decaf exec "$pod" -- find /kvp -mindepth 1 -delete
+done
+```
+
+**Open it** beside the L1 run. With several run directories the page has a
+run switch:
+
+```bash
+python3 tools/kv-profiler-viewer/viewer.py ~/decaf-runs/l1 ~/decaf-runs/l2
+```
+
+In the L2 run the transport panel shows, for each worker, what its transfer
+engine measured: the transport (`hp_tcp` as these manifests are written) and
+the bytes it read or wrote.
+
+The collector reads TENT's counters, so it fits the KV paths that run TENT:
+NIXL over Mooncake (as written) and vLLM's `MooncakeConnector`. See
+[the collector](README.md#the-collector-l2) in the README.
 
 ## 5. Record a run at L3
 
@@ -259,15 +305,19 @@ for pod in $(kubectl -n decaf get pods -l app=vllm-decaf-recordings -o name); do
 done
 ```
 
-**Open both runs.** With several run directories the page has a run switch:
+**Open the three runs:**
 
 ```bash
-python3 tools/kv-profiler-viewer/viewer.py ~/decaf-runs/l1 ~/decaf-runs/l3
+python3 tools/kv-profiler-viewer/viewer.py ~/decaf-runs/l1 ~/decaf-runs/l2 ~/decaf-runs/l3
 ```
 
 The L3 run has what the L1 run has, and the observers' samples on the same
 time axis: the CPU of the threads that moved the bytes, and the interface's
 and the interrupts' rates.
+
+L2 and L3 are independent of each other. To record both in one run, add the
+collector to the `profiling` overlay: see
+[the collector](README.md#the-collector-l2) in the README.
 
 The observer can also record TCP retransmissions and resets with eBPF, and
 sample the servers' TCP sockets. Both are off in the overlay: see
