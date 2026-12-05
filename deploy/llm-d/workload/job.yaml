@@ -1,0 +1,37 @@
+# One run of `vllm bench serve` against the router: 64 requests of 256 prompt
+# tokens and 32 output tokens, four at a time. A Job runs once: delete it
+# before applying it again.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vllm-decaf-workload
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: bench
+        image: vllm:cpu-aisim
+        imagePullPolicy: IfNotPresent
+        command: [vllm, bench, serve]
+        args:
+        - --backend=openai
+        # The `llm-d-router` Service of deploy/llm-d/router. With llm-d's
+        # gateway, name its address instead.
+        - --base-url=http://llm-d-router
+        - --endpoint=/v1/completions
+        - --model=Qwen/Qwen3-8B
+        - --dataset-name=random
+        - --random-input-len=256
+        - --random-output-len=32
+        - --ignore-eos
+        - --num-prompts=64
+        - --max-concurrency=4
+        - --seed=0
+        env:
+        - name: VLLM_NO_USAGE_STATS
+          value: "1"
+        resources:
+          requests: {cpu: "1", memory: 2Gi}
+          limits: {cpu: "1", memory: 2Gi}

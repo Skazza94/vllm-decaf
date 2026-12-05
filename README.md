@@ -289,7 +289,8 @@ over the pod network.
 with llm-d's sidecar), overlays that add the KV transfer profiler at L1 and at
 L3 (its endpoint observer as a pod sidecar), and an optional in-cluster llm-d
 router for clusters without one. Its [README](deploy/llm-d/README.md) walks through
-installing them.
+installing them, and its [tutorial](deploy/llm-d/TUTORIAL.md) goes from an
+empty namespace to a profiled run in the request explorer.
 
 ## Limitations
 

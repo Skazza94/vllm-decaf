@@ -1,0 +1,11 @@
+# Access to the profiler's recordings on every node:
+#   kubectl apply -n <namespace> -k deploy/llm-d/recordings
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- daemonset.yaml
+# Any image with `tar` works; the pods' own is already on the nodes.
+images:
+- name: vllm
+  newName: vllm
+  newTag: cpu-aisim

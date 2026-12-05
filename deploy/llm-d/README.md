@@ -32,6 +32,11 @@ flowchart LR
 | `l1/` | The same pods with the [KV transfer profiler](../../docs/observability/kv_profiler/index.md) at L1: see [Profiling](#profiling). |
 | `profiling/` | L1 plus the profiler's endpoint observer (L3) as a pod sidecar: see [Profiling](#profiling). |
 | `router/` | An optional in-cluster llm-d router (endpoint picker and Envoy) for clusters without llm-d's gateway: see [Without llm-d's gateway](#without-llm-ds-gateway). |
+| `workload/` | A Job that sends a workload through the router with `vllm bench serve`. |
+| `recordings/` | A DaemonSet that reaches the profiler's recordings on every node, to copy them out and remove them. |
+
+New here? The [tutorial](TUTORIAL.md) walks a cluster from an empty namespace
+to the request explorer's page, without profiling and then at each level.
 
 What is real: vLLM's scheduling, metrics and KV cache on both sides, the
 sidecar's two-step request, and the KV bytes that cross the pod network.
@@ -174,6 +179,13 @@ PersistentVolumeClaim per replica.
   (`privileged`; `baseline` and `restricted` refuse the pod).
 - Nothing removes or bounds these files: each run and each restart adds a
   directory on the node's disk. Remove them when they have been collected.
+
+**Looking at a run.** Gather the pods' directories of one run, from every
+node, into one directory, and open it with the
+[request explorer](../../docs/observability/kv_profiler/export.md#browse-a-run-in-the-request-explorer-viewer).
+`deploy/llm-d/recordings` reaches the nodes' directories with `kubectl` only;
+the [tutorial](TUTORIAL.md#3-record-a-run-at-l1) has the commands. The decode
+pods may run on different nodes: their clocks are brought onto one.
 
 **The observer** (`profiling`) is a native sidecar (`kv-observer`): an init
 container with `restartPolicy: Always`, in the pod's network namespace and, with

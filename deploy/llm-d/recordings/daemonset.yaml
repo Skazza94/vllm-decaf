@@ -1,0 +1,34 @@
+# One idle pod a node with the directory the `l1` and `profiling` overlays
+# record into, to copy the recordings out with `kubectl exec` and to remove
+# them afterwards (see TUTORIAL.md). Delete it when the recordings are
+# collected.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vllm-decaf-recordings
+spec:
+  selector:
+    matchLabels:
+      app: vllm-decaf-recordings
+  template:
+    metadata:
+      labels:
+        app: vllm-decaf-recordings
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+      - name: recordings
+        image: vllm:cpu-aisim
+        imagePullPolicy: IfNotPresent
+        command: [sleep, infinity]
+        resources:
+          requests: {cpu: 100m, memory: 64Mi}
+          limits: {memory: 256Mi}
+        volumeMounts:
+        - name: kvp
+          mountPath: /kvp
+      volumes:
+      - name: kvp
+        hostPath:
+          path: /var/lib/vllm-decaf/kvp
+          type: DirectoryOrCreate

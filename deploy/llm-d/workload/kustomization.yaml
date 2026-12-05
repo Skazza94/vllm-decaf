@@ -1,0 +1,11 @@
+# A workload for the vllm-decaf pods, sent through the in-cluster router:
+#   kubectl apply -n <namespace> -k deploy/llm-d/workload
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- job.yaml
+# The image the Job runs `vllm bench serve` from: the one of the pods.
+images:
+- name: vllm
+  newName: vllm
+  newTag: cpu-aisim

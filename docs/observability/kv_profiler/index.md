@@ -49,6 +49,9 @@ start no profiler helpers and record no events.
       files, with `--output-dir`, for a trace to open in Perfetto, and `tools/kv-profiler-viewer` to explore requests in a browser
       ([Perfetto export and the request explorer](export.md)).
 
+On Kubernetes behind llm-d, `deploy/llm-d/TUTORIAL.md` in the repository walks
+the same steps with the manifests of that directory, at L1 and at L3.
+
 ## Guide
 
 | Page | Read it for |
