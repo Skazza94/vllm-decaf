@@ -4,10 +4,14 @@
     "interfaces": [
       "eth0"
     ],
+    "tcp": {
+      "owned_sockets": true
+    },
     "threads": true,
     "interrupts": true,
     "required": [
       "netdev",
+      "tcp",
       "threads",
       "interrupts"
     ]

@@ -7,6 +7,8 @@ const payload = JSON.parse(readFileSync(0, "utf8"));
 
 // ---- minimal DOM -----------------------------------------------------------
 const elements = {};
+const drawn = globalThis.drawn = {};
+const textWidth = globalThis.textWidth = text => String(text).length * 6.3;
 function fakeElement(id) {
   const el = {
     id, hidden: false, textContent: "", innerHTML: "", dataset: {},
@@ -25,11 +27,19 @@ function fakeElement(id) {
   };
   if (id === "cv" || id === "dv") {
     el.width = 0; el.height = 0;
+    // a canvas that measures text (a fixed width a character) and remembers
+    // what the latest drawing wrote, where and how aligned
+    const written = drawn[id] = [];
     el.getContext = () => new Proxy({}, {
       get: (target, prop) => (
-        prop === "measureText" ? () => ({ width: 0 }) : () => {}
+        prop === "measureText" ? text => ({ width: textWidth(text) })
+        : prop === "clearRect" ? () => { written.length = 0; }
+        : prop === "fillText" ? (text, x, y) => {
+          written.push({ text: String(text), x, y, align: target.textAlign || "left" });
+        }
+        : prop in target ? target[prop] : () => {}
       ),
-      set: () => true,
+      set: (target, prop, value) => { target[prop] = value; return true; },
     });
     el.getBoundingClientRect = () => ({ left: 0, top: 0 });
   }
@@ -155,6 +165,18 @@ try {
     await new Promise(r => setTimeout(r, 20));
     report.dotClickSelected =
       document.getElementById("dtitle").textContent.includes("·");
+    // no label reaches a plot: a left-aligned text that starts in a canvas's
+    // label gutter ends in it (an endpoint's heading row has no plot)
+    const over = (texts, edge, heading) => texts.filter(t =>
+      t.align === "left" && t.x < edge - 1 && !heading(t)
+      && t.x + textWidth(t.text) > edge + 0.5);
+    const panel = dv._g;
+    report.labelsOverPlot = over(drawn.cv, LBL, () => false).concat(
+      over(drawn.dv, panel.LB, t => !!(panel.rows[Math.floor(t.y / panel.RH)] || {}).head));
+    report.labelsDrawn = drawn.cv.length + drawn.dv.length;
+    report.detailRows = panel.rows.map(row => row.head || row.name);
+    report.detailNotes = panel.rows.map(row => row.note || null);
+    report.pairButtons = document.getElementById("pairs").innerHTML;
     // clicking the second of two equal-duration operations must select the
     // request that carries exactly that dot's transport key, with that
     // operation's timestamps drawn (equal ms, distinct acceptance)

@@ -8,7 +8,7 @@ the other:
 | [Serve](#2-serve-without-profiling) | `serving` | Disaggregated requests, vLLM's metrics. |
 | [L1](#3-record-a-run-at-l1) | `l1` | Each request's handoff, transfers and timeline, in the request explorer. |
 | [L2](#4-record-a-run-at-l2) | `l2` | L1, plus the transfer engine's own counters: the transport that carried the bytes, as measured. |
-| [L3](#5-record-a-run-at-l3) | `profiling` | L1, plus what each pod's endpoint did: threads, interface, interrupts. |
+| [L3](#5-record-a-run-at-l3) | `profiling` | L1, plus what each pod's endpoint did: threads, interface, TCP connections, interrupts. |
 
 Every command runs from the repository's root, with `kubectl` only. The
 [README](README.md) is the reference for what each manifest does and how to
@@ -254,7 +254,7 @@ NIXL over Mooncake (as written) and vLLM's `MooncakeConnector`. See
 L3 is L1 with an [endpoint observer](../../docs/observability/kv_profiler/observer.md)
 beside each server, as a sidecar of its pod. It samples what the server's
 endpoint does while requests run: the serving threads' CPU, the pod's
-interface, interrupts.
+interface, the servers' TCP connections, interrupts.
 
 **Exclusive CPUs.** The observer refuses to share CPUs with the server it
 measures. The nodes' kubelet must run the `static`
@@ -312,17 +312,20 @@ python3 tools/kv-profiler-viewer/viewer.py ~/decaf-runs/l1 ~/decaf-runs/l2 ~/dec
 ```
 
 The L3 run has what the L1 run has, and the observers' samples on the same
-time axis: the CPU of the threads that moved the bytes, and the interface's
-and the interrupts' rates.
+time axis: the CPU of the serving threads, each pod's interface, the TCP
+connections between the pods and the interrupts' rates. Click a request: under
+its transfer, each of its two pods has a section with the threads that were
+busy, the interface's bytes and the connections to the other pod, their RTT
+and retransmissions.
 
 L2 and L3 are independent of each other. To record both in one run, add the
 collector to the `profiling` overlay: see
 [the collector](README.md#the-collector-l2) in the README.
 
-The observer can also record TCP retransmissions and resets with eBPF, and
-sample the servers' TCP sockets. Both are off in the overlay: see
-[eBPF events](README.md#ebpf-events-opt-in) and the observer's requirements in
-the [README](README.md#profiling).
+The observer can also record each TCP retransmission, reset and state change
+as an event, with eBPF. That is off in the overlay, since it needs a built
+package on every node and two capabilities: see
+[eBPF events](README.md#ebpf-events-opt-in).
 
 ## 6. Clean up
 

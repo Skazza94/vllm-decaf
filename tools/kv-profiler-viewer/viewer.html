@@ -115,7 +115,7 @@ details.cfg { position: relative; }
   <div class="detail">
     <section class="panel">
       <div class="ph"><h2 id="dtitle">Request</h2>
-        <div class="legend lbl" id="dlegend">blue: transfer span · red: failed · gray: context of the same window</div>
+        <div class="legend lbl" id="dlegend"></div>
       </div>
       <div class="cwrap"><canvas id="dv"></canvas></div>
     </section>
@@ -150,6 +150,35 @@ const pairColor = k => {
   return css(`--c${i < 0 ? 0 : i % 4}`);
 };
 const shown = row => !pairSel || row.pair === pairSel;
+// Engines and pairs by the short labels of the request table, everywhere.
+const engineLabel = id => D.engine_labels?.[id] || id || "?";
+const pairLabel = k => D.pair_labels?.[k] || k || "?";
+// The endpoints (pods, containers, hosts) of a pair's engines, producer first.
+function endpointsOf(pair) {
+  const engines = (pair || "").split("→");
+  const of = id => (D.endpoints || []).find(e => e.engines.includes(id));
+  return [...new Set(engines.map(of).filter(Boolean))];
+}
+const byteRate = v => v == null ? UNAVAIL : v >= 1e9 ? (v / 1e9).toFixed(2) + " GB/s"
+  : v >= 1e6 ? (v / 1e6).toFixed(1) + " MB/s" : v >= 1e3 ? (v / 1e3).toFixed(1) + " kB/s"
+  : Math.round(v) + " B/s";
+const duration = v => v == null ? UNAVAIL : v >= 1000 ? (v / 1000).toFixed(3) + " s" : ms(v) + " ms";
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const percent = v => v == null ? "unavailable" : Math.round(v * 100) + "%";
+// A text cut to a width, and a label gutter as wide as its labels need (at
+// most a share of the canvas): no label is ever drawn over a plot.
+function fit(ctx, text, width) {
+  text = String(text);
+  if (ctx.measureText(text).width <= width) return text;
+  let n = text.length;
+  while (n > 1 && ctx.measureText(text.slice(0, n) + "…").width > width) n--;
+  return text.slice(0, n) + "…";
+}
+function gutter(ctx, labels, W, indent, share) {
+  let widest = 0;
+  for (const label of labels) widest = Math.max(widest, ctx.measureText(label).width);
+  return Math.round(Math.min(Math.max(140, indent + widest + 14), W * share));
+}
 
 // ================================================================ top
 async function boot() {
@@ -261,6 +290,7 @@ async function load() {
     "wheel: zoom · drag: pan · click a dot: select its request · " +
     "dots: " + D.dot_label + " · GB/s: " + D.gbs_label;
   $("dtitle").textContent = "Request";
+  $("dlegend").textContent = "click a request of the table, or a dot of the time panel, to open it";
   $("recs").innerHTML = "";
   dv.width = 1;
 }
@@ -301,11 +331,11 @@ function pairs() {
   const counts = {};
   for (const row of D.requests) if (shown(row)) counts[row.pair] = (counts[row.pair] || 0) + 1;
   const btn = (k, label) =>
-    `<button type="button" data-k="${esc(k)}" aria-pressed="${(pairSel || "") === k}">` +
+    `<button type="button" data-k="${esc(k)}" title="${esc(k)}" aria-pressed="${(pairSel || "") === k}">` +
     (k ? `<i style="background:${pairColor(k)}"></i>` : "") + esc(label) + "</button>";
   $("pairs").innerHTML = btn("", "all pairs")
     + D.pairs.map(k => { const [c, open] = pairCounts(k);
-        return btn(k, `${k} · ${c} · ${open} open`); }).join("");
+        return btn(k, `${pairLabel(k)} · ${c} · ${open} open`); }).join("");
   $("pairs").querySelectorAll("button").forEach(b => b.addEventListener(
     "click", () => { pairSel = b.dataset.k || null; pairs(); draw(); table(); runkv(); }));
 }
@@ -317,34 +347,51 @@ function pairCounts(k) {
 
 // ================================================================ lanes
 const cv = $("cv"), cx = cv.getContext("2d"), tip = $("tip");
-const LBL = 250;
+let LBL = 250;
 let cells = [];
-function stripsFor(pair) {
-  // strips of the L1 processes joined to this pair's sides (engine label)
-  const engines = new Set();
-  for (const row of D.requests) if (shown(row) && row.pair === pair)
-    D.pairs.forEach(p => { if (p === pair) engines.add(p); });
-  const sides = new Set(pair ? pair.split("→") : []);
-  return D.thread_strips.filter(s => s.engine && sides.has(s.engine));
+// The lane a thread strip draws in: its engine's; a process that hosts no
+// engine (an API server) joins its endpoint's engine when that is the only
+// one, else it has a lane of its endpoint.
+function stripLane(s) {
+  if (s.engine_id) return s.engine_id;
+  const e = (D.endpoints || [])[s.endpoint];
+  return e && e.engines.length === 1 ? e.engines[0] : "endpoint:" + (s.endpoint ?? "");
 }
+function stripLaneLabel(key) {
+  if (!key.startsWith("endpoint:")) return engineLabel(key);
+  const e = (D.endpoints || [])[+key.slice(9)];
+  return e && key.length > 9 ? e.label : "unidentified processes";
+}
+// With a pair selected, the endpoint lanes draw that pair's endpoints only.
+function endpointShown(id) {
+  return !pairSel || endpointsOf(pairSel).some(e => e.id === id);
+}
+const endpointColor = id => css(`--c${(id ?? 0) % 4}`);
+// The sampled connections between two of the run's endpoints (listening
+// sockets and connections to anything else stay in the records).
+const connections = () => D.rtt.filter(r => r.peer_endpoint != null);
 function lanesFor() {
-  const L = [{ k: "dots", n: "transfer duration · ms (log) · dot = one transfer call", h: 120 }];
+  const L = [{ k: "dots", n: "transfer duration · ms (log)", h: 120 }];
   const ps = [...new Set(D.pairs.map(p => p.split("→")[0]))].sort();
-  for (const p of ps) L.push({ k: "inflight", p, n: `${p} · transfers in flight`, h: 30 });
-  L.push({ k: "bytes", n: "pair goodput · GB/s (100 ms, uniform-spread estimate)", h: 46 });
-  // one lane per engine (its id; data-parallel engines share labels' letters)
-  const byEngine = {}, labelOf = {};
-  for (const s of D.thread_strips) {
-    const key = s.engine || s.engine_label || "?";
-    byEngine[key] = (byEngine[key] || 0) + 1;
-    labelOf[key] = s.engine_label || key;
+  for (const p of ps) L.push({ k: "inflight", p, n: `${engineLabel(p)} · in flight`, h: 30 });
+  L.push({ k: "bytes", n: "goodput · GB/s per pair", h: 46 });
+  const count = {};
+  for (const s of D.thread_strips) if (endpointShown(s.endpoint))
+    count[stripLane(s)] = (count[stripLane(s)] || 0) + 1;
+  for (const lane of Object.keys(count).sort((a, b) => stripLaneLabel(a) < stripLaneLabel(b) ? -1 : 1))
+    L.push({ k: "strips", lane, n: `${stripLaneLabel(lane)} · threads`, h: Math.min(count[lane], 10) * 7 + 8 });
+  if (!D.recorded.observers) {
+    L.push({ k: "note", n: "endpoint observer (L3)", h: 18,
+      note: "not in this run: the thread, interface, TCP and interrupt lanes come from it" });
+    return L;
   }
-  for (const engine of Object.keys(byEngine).sort())
-    L.push({ k: "strips", engine, n: `${labelOf[engine]} · shared thread activity per interval`, h: Math.min(byEngine[engine], 10) * 7 + 8 });
-  L.push({ k: "rtt", n: "TCP_INFO RTT µs per socket five-tuple and incarnation", h: 34 });
-  L.push({ k: "irq", n: "NIC IRQs + softirqs per s (host-wide context)", h: 30 });
-  L.push({ k: "ebpf", n: `eBPF events (${D.ebpf.coverage})`, h: 16 });
-  if (D.ebpf.coverage === "disabled") L[L.length - 1].n = "eBPF events (disabled — no records exist)";
+  L.push({ k: "net", n: "interface · bytes per s", h: 46 });
+  L.push(D.recorded.tcp ? { k: "rtt", n: "TCP RTT · µs per connection", h: 46 }
+    : { k: "note", n: "TCP sockets", h: 18, note: "not sampled: the observer's tcp probe was off in this run" });
+  L.push({ k: "irq", n: "NIC IRQs + softirqs · per s", h: 42 });
+  L.push(D.ebpf.coverage === "disabled"
+    ? { k: "note", n: "eBPF TCP events", h: 18, note: "not recorded: the observer's ebpf probe is opt-in and was off in this run" }
+    : { k: "ebpf", n: `eBPF TCP events (${D.ebpf.coverage})`, h: 18 });
   return L;
 }
 function draw() {
@@ -359,6 +406,7 @@ function draw() {
               absent: css("--absent") };
   dots = []; cells = [];
   cx.clearRect(0, 0, W, H); cx.font = "10.5px " + css("--font-data"); cx.textBaseline = "middle";
+  LBL = gutter(cx, lanes.map(l => l.n), W, 6, 0.3);
   const span = view[1] - view[0];
   const stepMs = [500, 1000, 2000, 5000, 10000, 30000, 60000, 120000, 300000]
     .find(s => span / 1e6 / s <= 14) || 600000;
@@ -377,14 +425,16 @@ function draw() {
   let y = 18;
   for (const l of lanes) {
     cx.fillStyle = C.line; cx.fillRect(0, y - 0.5, W, 1);
-    cx.fillStyle = C.muted; cx.fillText(l.n, 6, y + Math.min(l.h / 2, 11));
+    cx.fillStyle = C.muted; cx.fillText(fit(cx, l.n, LBL - 12), 6, y + Math.min(l.h / 2, 11));
     cx.save(); cx.beginPath(); cx.rect(LBL, y, W - LBL, l.h); cx.clip();
     const top = y + 3, bot = y + l.h - 2;
+    // a lane that writes a line of text at its top draws its data under it
+    const room = ["net", "rtt", "irq"].includes(l.k) ? bot - top - 12 : bot - top;
     const area = (pts, maxV, color, stepNs = BIN_MS()) => {
       if (!pts.length) return;
       cx.beginPath(); cx.moveTo(X(pts[0][0]), bot);
       for (const [t, v] of pts) {
-        const yy = bot - Math.min(1, (v ?? 0) / maxV) * (bot - top);
+        const yy = bot - Math.min(1, (v ?? 0) / maxV) * room;
         cx.lineTo(X(t), yy); cx.lineTo(X(t + stepNs), yy);
       }
       cx.lineTo(X(pts[pts.length - 1][0] + stepNs), bot); cx.closePath();
@@ -397,7 +447,7 @@ function draw() {
       cx.beginPath();
       pts.forEach(([t, v], i) => {
         if (v == null) return;
-        const yy = bot - Math.min(1, v / maxV) * (bot - top);
+        const yy = bot - Math.min(1, v / maxV) * room;
         i ? cx.lineTo(X(t), yy) : cx.moveTo(X(t), yy);
       });
       cx.strokeStyle = color; cx.lineWidth = 1.4; cx.stroke();
@@ -429,9 +479,28 @@ function draw() {
       for (const [pair, pts] of Object.entries(D.gbs))
         if (!pairSel || pair === pairSel) line(pts, 12, pairColor(pair));
       cx.fillStyle = C.muted; cx.fillText("12 GB/s", LBL + 3, y + 8);
+    } else if (l.k === "note") {
+      cx.fillStyle = C.absent; cx.fillText(l.note, LBL + 6, y + l.h / 2);
+    } else if (l.k === "net") {
+      // one line an endpoint and interface: received plus sent bytes per s
+      const series = D.netdev.filter(n => endpointShown(n.endpoint));
+      let most = 1;
+      for (const n of series) for (const p of n.points)
+        most = Math.max(most, (p.rx_bytes_per_s || 0) + (p.tx_bytes_per_s || 0));
+      let lx = LBL + 3;
+      for (const n of series) {
+        const color = endpointColor(n.endpoint);
+        line(n.points.map(p => [p.t1, (p.rx_bytes_per_s || 0) + (p.tx_bytes_per_s || 0)]), most, color);
+        const name = `${(D.endpoints[n.endpoint] || {}).label || "?"} ${n.interface}`;
+        cx.fillStyle = color; cx.fillRect(lx, y + 5, 7, 7);
+        cx.fillStyle = C.muted; cx.fillText(name, lx + 10, y + 8);
+        lx += cx.measureText(name).width + 24;
+      }
+      if (!series.length) { cx.fillStyle = C.absent; cx.fillText("no interface sampled", LBL + 6, top + 6); }
+      else { cx.textAlign = "right"; cx.fillStyle = C.muted; cx.fillText("full scale " + byteRate(most), W - 10, y + 8); cx.textAlign = "left"; }
     } else if (l.k === "strips") {
       const list = D.thread_strips.filter(s =>
-        (s.engine || s.engine_label || "?") === l.engine).slice(0, 10);
+        endpointShown(s.endpoint) && stripLane(s) === l.lane).slice(0, 10);
       const rh = (l.h - 8) / list.length;
       cx.font = "9.5px " + css("--font-data");
       list.forEach((strip, i) => {
@@ -446,22 +515,23 @@ function draw() {
           cx.globalAlpha = 1;
         }
         cells.push({ y0: yy, y1: yy + rh, strip,
-          name: `${strip.engine_label || l.engine} · ${strip.label}${strip.start_ticks_unverified ? " · start-ticks unverified" : ""}` });
+          name: `${stripLaneLabel(l.lane)} · ${strip.label}${strip.process_role === "frontend" ? " · API server" : ""}${strip.start_ticks_unverified ? " · start-ticks unverified" : ""}` });
       });
-      cx.fillStyle = C.muted; cx.font = "10.5px " + css("--font-data");
-      if (rh >= 7 && list.length <= 6) {
-        cx.textAlign = "right";
-        list.forEach((s, i) => cx.fillText(s.label, LBL - 6, y + 4 + i * rh + rh / 2));
-        cx.textAlign = "left";
-      }
+      cx.font = "10.5px " + css("--font-data");
     } else if (l.k === "rtt") {
-      const allPts = [];
-      D.rtt.forEach((series, i) => {
-        const pts = series.points.filter(p => p.t != null).map(p => [p.t, p.rtt_us]);
-        line(pts, 2000, css(`--c${i % 4}`));
-        allPts.push(...pts);
-      });
-      if (!D.rtt.length) { cx.fillStyle = C.absent; cx.fillText("no TCP socket capture in this run", LBL + 6, top + 6); }
+      // one line a sampled connection between two of the run's endpoints, in
+      // the colour of the endpoint that sampled it
+      const series = connections().filter(r =>
+        endpointShown(r.endpoint) && endpointShown(r.peer_endpoint));
+      let most = 100;
+      for (const r of series) for (const p of r.points) most = Math.max(most, p.rtt_us || 0);
+      for (const r of series)
+        line(r.points.filter(p => p.t != null).map(p => [p.t, p.rtt_us]), most, endpointColor(r.endpoint));
+      if (!series.length) { cx.fillStyle = C.absent; cx.fillText("no connection between the run's endpoints was sampled", LBL + 6, top + 6); }
+      else {
+        cx.fillStyle = C.muted; cx.fillText(`${plural(series.length, "connection")} · one color per endpoint`, LBL + 3, y + 8);
+        cx.textAlign = "right"; cx.fillText("full scale " + Math.round(most) + " µs", W - 10, y + 8); cx.textAlign = "left";
+      }
     } else if (l.k === "irq") {
       // separate time-ordered series per endpoint and counter; a missing
       // reading stays absent (no line segments bridge between endpoints)
@@ -499,9 +569,7 @@ function draw() {
           { cx.fillStyle = C.muted; cx.fillText("one color per endpoint · IRQ area · NET_RX/NET_TX lines", LBL + 3, y + 8); }
       } else { cx.fillStyle = C.absent; cx.fillText("no interrupts capture in this run", LBL + 6, top + 6); }
     } else if (l.k === "ebpf") {
-      if (D.ebpf.coverage === "disabled")
-        { cx.fillStyle = C.absent; cx.fillText("disabled", LBL + 6, top + 6); }
-      else if (!D.ebpf.events.length)
+      if (!D.ebpf.events.length)
         { cx.fillStyle = C.muted; cx.fillText("no events (coverage " + D.ebpf.coverage + ")", LBL + 6, top + 6); }
       for (const e of D.ebpf.events) {
         if (e.t == null) continue;
@@ -573,14 +641,14 @@ window.addEventListener("mousemove", e => {
     const t = view[0] + (mx - LBL) / (g.W - LBL - 8) * (view[1] - view[0]);
     const point = cell.strip.points.find(p => p.t0 != null && p.t0 <= t && (p.t1 ?? 0) >= t);
     if (point) {
-      tip.textContent = `${cell.name}\ninterval ${ms((point.t1 - point.t0) / 1e6)}\nshared thread activity ${point.cpu == null ? "unavailable" : Math.round(point.cpu * 100) + "%"} · run-queue ${point.run_share == null ? "unavailable" : Math.round(point.run_share * 100) + "%"}`;
+      tip.textContent = `${cell.name}\nover ${duration((point.t1 - point.t0) / 1e6)}\non CPU ${percent(point.cpu)} · waiting for a CPU ${percent(point.wait_share)}`;
       tip.hidden = false; tip.style.left = Math.min(innerWidth - 300, e.clientX + 14) + "px"; tip.style.top = e.clientY + 12 + "px"; return;
     }
   }
   const h = nearest(e);
   if (h) {
     const d = h.d;
-    tip.textContent = `${d.pair || "?"} · ${d.state}\ntransfer   ${ms(d.ms)} ms  ${d.gbs == null ? UNAVAIL : d.gbs.toFixed(2) + " GB/s"}\nthread     ${d.thread ?? UNAVAIL}${d.thread_name ? " · " + d.thread_name : ""}`;
+    tip.textContent = `${pairLabel(d.pair)} · ${d.state}\ntransfer   ${ms(d.ms)} ms  ${d.gbs == null ? UNAVAIL : d.gbs.toFixed(2) + " GB/s"}\nthread     ${d.thread ?? UNAVAIL}${d.thread_name ? " · " + d.thread_name : ""}`;
     tip.hidden = false; tip.style.left = Math.min(innerWidth - 260, e.clientX + 14) + "px"; tip.style.top = e.clientY + 12 + "px";
   } else tip.hidden = true;
 });
@@ -610,8 +678,8 @@ const COLS = [
   ["descriptors", "desc", r => amount(r, r.descriptors), null, r => r.bytes_basis],
   ["state", "state", r => esc(r.state), "l"],
   ["cpu", "ReadThr CPU % · shared", r => r.posting_thread_cpu == null ? UNAVAIL : Math.round(r.posting_thread_cpu * 100)],
-  ["rtt", "RTT max µs · cand.", r => r.rtt_max_us_cand == null ? UNAVAIL : Math.round(r.rtt_max_us_cand), null, r => r.candidate_basis],
-  ["retx", "retx · cand.", r => r.retx_cand == null ? UNAVAIL : esc(r.retx_cand), r => (r.retx_cand ?? 0) > 0, r => r.candidate_basis],
+  ["rtt", "RTT max usec", r => tcpCell(r.rtt_max_us_cand == null ? null : Math.round(r.rtt_max_us_cand), r.rtt_max_us_pair), null, r => tcpBasis(r, r.rtt_max_us_cand)],
+  ["retx", "retx", r => tcpCell(r.retx_cand, r.retx_pair), r => (r.retx_cand ?? r.retx_pair ?? 0) > 0, r => tcpBasis(r, r.retx_cand)],
   ["prefill", "prefill ms", r => tl(r, "prefill_ms")],
   ["kvwait", "KV wait ms", r => tl(r, "kv_wait_ms")],
   ["admit", "admit ms", r => tl(r, "admission_ms")],
@@ -625,8 +693,8 @@ const sortVal = {
   read: r => r.read_ms.length ? Math.max(...r.read_ms) : Infinity,
   gbs: r => r.gbs.length ? Math.max(...r.gbs) : -1, conc: r => r.peak_concurrency ?? -1,
   mib: r => r.mib ?? -1, descriptors: r => r.descriptors ?? -1, state: r => r.state,
-  cpu: r => r.posting_thread_cpu ?? -1, rtt: r => r.rtt_max_us_cand ?? -1,
-  retx: r => r.retx_cand ?? -1,
+  cpu: r => r.posting_thread_cpu ?? -1, rtt: r => r.rtt_max_us_cand ?? r.rtt_max_us_pair ?? -1,
+  retx: r => r.retx_cand ?? r.retx_pair ?? -1,
   prefill: r => r.timeline?.prefill_ms ?? -1,
   kvwait: r => r.timeline?.kv_wait_ms ?? -1,
   admit: r => r.timeline?.admission_ms ?? -1,
@@ -645,6 +713,20 @@ function cmpSort(a, b) {
 function amount(r, v) {
   if (v == null) return UNAVAIL;
   return r.bytes_confirmed ? esc(v) : `${esc(v)} <span class="uc">unconfirmed</span>`;
+}
+// A TCP figure of a request: the one of the socket the probe join attributes
+// to its transfers, when there is exactly one; else the one of the sampled
+// connections between its two endpoints while its transfers ran, marked as
+// the pair's (concurrent requests of the pair share those connections).
+function tcpCell(own, pair) {
+  if (own != null) return esc(own);
+  return pair == null ? UNAVAIL : `${esc(pair)} <span class="uc">pair</span>`;
+}
+function tcpBasis(r, own) {
+  if (own != null) return r.candidate_basis;
+  if (!D.recorded.tcp) return "TCP sockets were not sampled in this run";
+  return "the sampled connections between the request's two endpoints while its transfers ran, "
+    + "shared with the pair's concurrent requests (one socket of its own: " + r.candidate_basis + ")";
 }
 // A request-timeline value (phase 4), or n/r with the reason it is unavailable.
 function tl(r, field) {
@@ -713,10 +795,90 @@ async function select(pid, req, occ, zoom) {
     view = [t0 - spanMs * 1e6, t0 + spanMs * 2 * 1e6];
     clamp();
   }
+  $("dlegend").textContent = LEGEND;
   draw(); table(); zoomDetail();
-  $("dtitle").textContent = `${sel.display} · ${sel.pair_display || sel.pair || "?"} · ${sel.state}`;
+  $("dtitle").textContent = `${sel.display} · ${sel.pair_display || pairLabel(sel.pair)} · ${sel.state}`;
 }
-let L1 = [];
+let L1 = [], hits = [];
+const LEGEND = "blue: transfer, to first token · red: failed, waiting for KV, retransmits · bars: one per sampled interval · hover for values";
+// A thread counts as busy in the plotted window from this share of one CPU.
+const BUSY = 0.02, THREAD_ROWS = 6;
+// The request panel's rows: the request's own two L1 rows, then what was
+// recorded at each of its endpoints (threads, interface, the TCP connections
+// to the other endpoint, the collector), then what the run did not record.
+const counted = c => c.points.some(p =>
+  Object.keys(p.rates).length || Object.keys(p.gauges || {}).length);
+function detailRows(q, t0, t1) {
+  const rows = [
+    { layer: "L1", name: "transfers", what: "spans" },
+    { layer: "L1", name: "KV wait · first token · decode", what: "timeline" },
+  ];
+  const ends = endpointsOf(q.pair), engines = new Set((q.pair || "").split("→"));
+  const posting = new Set(q.posting_strips || []);
+  const peak = s => {
+    let most = 0;
+    for (const p of s.points)
+      if (p.cpu != null && p.t0 != null && p.t0 < t1 && p.t1 > t0) most = Math.max(most, p.cpu);
+    return most;
+  };
+  for (const e of ends) {
+    const other = ends.find(x => x !== e) || e;
+    rows.push({ head: [e.role, e.label, e.name].filter(Boolean).join(" · ") });
+    const mine = D.thread_strips.filter(s =>
+      s.endpoint === e.id && (!s.engine_id || engines.has(s.engine_id)));
+    const busy = mine.map(s => [s, peak(s), posting.has(s.key)])
+      .filter(([, cpu, posted]) => posted || cpu >= BUSY)
+      .sort((a, b) => (b[2] - a[2]) || (b[1] - a[1]));
+    for (const [s, , posted] of busy.slice(0, THREAD_ROWS))
+      rows.push({ layer: "L3", what: { strip: s },
+        name: s.label + (posted ? " · posted the transfer" : s.process_role === "frontend" ? " · API server" : "") });
+    const sampled = (D.threads_sampled || []).filter(p => p.endpoint === e.id)
+      .reduce((n, p) => n + p.threads, 0);
+    const folded = sampled - Math.min(busy.length, THREAD_ROWS);
+    if (folded > 0) rows.push({ layer: "L3", name: `${plural(folded, "more thread")}`,
+      note: busy.length > THREAD_ROWS ? "quieter than the ones above"
+        : `under ${BUSY * 100}% of a CPU in this window` });
+    for (const n of D.netdev.filter(n => n.endpoint === e.id)) {
+      // on the interface's own scale: its largest rate of the run
+      let most = 1;
+      for (const p of n.points) most = Math.max(most, p.rx_bytes_per_s || 0, p.tx_bytes_per_s || 0);
+      rows.push({ layer: "L3", name: `${n.interface} · received ↑ sent ↓`, what: { net: n }, most,
+        side: "full scale " + byteRate(most) });
+    }
+    const tcp = D.rtt.filter(r => r.endpoint === e.id && r.peer_endpoint === other.id && !r.listening);
+    if (tcp.length) {
+      // every sample whose interval since the socket's previous one is in the window
+      let most = 100, retransmitted = 0;
+      const points = [];
+      for (const r of tcp) for (const p of r.points) {
+        most = Math.max(most, p.rtt_us || 0);
+        if (p.since == null || p.t == null || p.t < t0 || p.since > t1) continue;
+        points.push([r, p]);
+        retransmitted += p.retransmits || 0;
+      }
+      rows.push({ layer: "L3", what: { tcp, points }, most,
+        name: `TCP to ${other.label} · RTT of ${plural(tcp.length, "connection")}`,
+        side: `full scale ${Math.round(most)} µs · ${retransmitted} retx` });
+    }
+    else if (D.recorded.tcp && e.observed) rows.push({ layer: "L3", name: `TCP to ${other.label}`,
+      note: "no connection to it was sampled here" });
+    for (const c of D.collector.filter(c => c.endpoint === e.id && counted(c)))
+      rows.push({ layer: "L2", name: c.label, what: { coll: c } });
+  }
+  // a collector no endpoint of the run identifies still shows
+  for (const c of D.collector.filter(c => counted(c) && !(D.endpoints || []).some(e => e.id === c.endpoint)))
+    rows.push({ layer: "L2", name: c.label, what: { coll: c } });
+  if (D.ebpf.coverage !== "disabled") rows.push({ layer: "L3", name: "eBPF TCP events · whole run", what: "ev" });
+  const missing = [];
+  if (!D.recorded.collectors) missing.push("transport counters (an L2 collector)");
+  if (!D.recorded.observers) missing.push("threads, interface and TCP (an L3 endpoint observer)");
+  else {
+    if (!D.recorded.tcp) missing.push("TCP sockets (the observer's tcp probe)");
+    if (D.ebpf.coverage === "disabled") missing.push("eBPF TCP events (the observer's opt-in ebpf probe)");
+  }
+  if (missing.length) rows.push({ layer: "", name: "not in this run", note: missing.join(" · ") });
+  return rows;
+}
 function zoomDetail() {
   const q = sel;
   if (!q) { $("dtitle").textContent = "Request"; dv.width = 1; $("recs").innerHTML = ""; return; }
@@ -736,42 +898,61 @@ function zoomDetail() {
   const t0 = spanT0 - view_span * 0.2;
   const t1 = spanT0 + view_span * 1.4;
   window.__detail = { t0, t1, spanT0, spanT1 };
-  const LB = 220, RH = 24;
-  const rows = [["L1", "transfers (measured interval)", "spans"]];
-  const pairEngines = new Set((q.pair || "").split("→"));
-  for (const s of D.thread_strips.filter(
-    s => !s.engine_id || !q.pair || pairEngines.has(s.engine_id)))
-    rows.push(["L3", `threads · ${s.label}`, { strip: s }]);
-  for (const [i, r] of D.rtt.entries()) rows.push(["L3", `RTT · ${r.label}`, { rtt: r }]);
-  for (const c of D.collector) rows.push(["L2", `collector · ${c.label}`, { coll: c }]);
-  rows.push(["L3", "eBPF events", "ev"]);
-  rows.push(["L1", "decode node · KV wait / to first token / decode", "timeline"]);
-  const H = rows.length * RH + 22;
+  const rows = detailRows(q, t0, t1);
+  const RH = 22, H = rows.length * RH + 22;
   dv.width = W * dpr; dv.height = H * dpr; dv.style.width = W + "px"; dv.style.height = H + "px";
   dx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const X = t => LB + (t - t0) / (t1 - t0) * (W - LB - 8);
   const C = { muted: css("--muted"), grid: css("--grid"), line: css("--line"), fg: css("--fg"),
-              flight: css("--flight"), slow: css("--slow"), absent: css("--absent"), prep: css("--prep") };
+              flight: css("--flight"), slow: css("--slow"), absent: css("--absent"), prep: css("--prep"),
+              bg: css("--bg") };
   dx.clearRect(0, 0, W, H); dx.font = "10.5px " + css("--font-data"); dx.textBaseline = "middle";
-  for (let k = 0; k <= 6; k++) {
-    const t = t0 + k / 6 * (t1 - t0), x = X(t);
+  const LB = gutter(dx, rows.filter(r => !r.head).map(r => r.name), W, 30, 0.4);
+  // the rows' scales and totals, right of the plot
+  let side = 0;
+  for (const row of rows) if (row.side) side = Math.max(side, dx.measureText(row.side).width + 14);
+  side = Math.min(side, W * 0.25);
+  const PR = W - 8 - side;
+  const X = t => LB + (t - t0) / (t1 - t0) * (PR - LB);
+  // as many time marks as their labels have room for
+  const marks = Math.max(2, Math.min(6, Math.floor((PR - LB) / 90)));
+  for (let k = 0; k <= marks; k++) {
+    const t = t0 + k / marks * (t1 - t0), x = X(t);
     dx.fillStyle = C.grid; dx.fillRect(x, 0, 1, H - 16);
-    dx.fillStyle = C.muted; dx.textAlign = "center";
-    dx.fillText("+" + ms(k / 6 * (t1 - t0) / 1e6), x, H - 7);
+    dx.fillStyle = C.muted; dx.textAlign = k === marks ? "right" : "center";
+    dx.fillText("+" + ms(k / marks * (t1 - t0) / 1e6), x, H - 7);
   }
   dx.textAlign = "left";
-  rows.forEach(([layer, name, what], i) => {
-    const y = i * RH;
+  hits = [];
+  // a bar over [a, b] of the plot, and what the pointer reads on it
+  const bar = (y, a, b, h, text) => {
+    const xa = Math.max(LB, X(a)), xb = Math.min(PR, X(b));
+    if (xb <= LB || xa >= PR) return;
+    dx.fillRect(xa, y + RH - 3 - h, Math.max(1, xb - xa - 0.5), h);
+    if (text) hits.push({ x0: xa, x1: Math.max(xa + 1, xb), y0: y, y1: y + RH, text });
+  };
+  rows.forEach((row, i) => {
+    const y = i * RH, what = row.what;
+    if (row.head) {
+      // an endpoint of the request: its rows follow
+      dx.fillStyle = C.bg; dx.fillRect(0, y, W, RH - 1);
+      dx.fillStyle = C.fg; dx.fillText(fit(dx, row.head, W - 16), 8, y + RH / 2);
+      return;
+    }
     dx.fillStyle = C.line; dx.fillRect(0, y + RH - 0.5, W, 1);
-    dx.fillStyle = C.muted; dx.fillText(layer, 6, y + RH / 2);
-    dx.fillStyle = C.fg; dx.fillText(String(name).slice(0, 44), 30, y + RH / 2);
-    dx.save(); dx.beginPath(); dx.rect(LB, y, W - LB, RH); dx.clip();
-    if (what === "spans") {
+    dx.fillStyle = C.muted; dx.fillText(row.layer || "", 6, y + RH / 2);
+    dx.fillStyle = row.note ? C.muted : C.fg; dx.fillText(fit(dx, row.name, LB - 36), 30, y + RH / 2);
+    if (row.side) { dx.fillStyle = C.muted; dx.fillText(fit(dx, row.side, side - 8), PR + 8, y + RH / 2); }
+    dx.save(); dx.beginPath(); dx.rect(LB, y, (row.note ? W : PR) - LB, RH); dx.clip();
+    if (row.note) {
+      dx.fillStyle = C.absent; dx.fillText(row.note, LB + 6, y + RH / 2);
+    } else if (what === "spans") {
       // each operation draws at its own measured start and end (ns)
       for (const span of (q.spans || [])) {
         const a = X(span.t0), b = Math.max(a + 1, X(span.t1));
         dx.fillStyle = span.state === "completed" ? C.flight : C.slow;
         dx.fillRect(a, y + 5, b - a, RH - 10);
+        hits.push({ x0: a, x1: b, y0: y, y1: y + RH,
+          text: `transfer · ${span.state}\n${duration(span.ms)}${span.gbs == null ? "" : " · " + span.gbs.toFixed(2) + " GB/s"}` });
       }
       if (!(q.spans || []).length) { dx.fillStyle = C.absent; dx.fillText("no completed transfer with a measured interval", LB + 6, y + RH / 2); }
     } else if (what === "timeline") {
@@ -782,65 +963,106 @@ function zoomDetail() {
         const a = X(span.t0), b = Math.max(a + 1, X(span.t1));
         dx.fillStyle = colour[span.kind] || C.fg;
         dx.fillRect(a, y + 5, b - a, RH - 10);
+        hits.push({ x0: a, x1: b, y0: y, y1: y + RH, text: `${span.kind}\n${duration((span.t1 - span.t0) / 1e6)}` });
       }
       if (!spans.length) {
         dx.fillStyle = C.absent;
         dx.fillText(t.available ? "phase times not on the reference clock" : (t.reason || "not recorded"), LB + 6, y + RH / 2);
       }
     } else if (what === "ev") {
-      if (D.ebpf.coverage === "disabled") { dx.fillStyle = C.absent; dx.fillText("disabled — no records exist", LB + 6, y + RH / 2); }
       for (const e of D.ebpf.events) {
         if (e.t == null || e.t < t0 || e.t > t1) continue;
         dx.fillStyle = C.slow; dx.fillRect(X(e.t) - 0.75, y + 4, 1.5, RH - 8);
+        hits.push({ x0: X(e.t) - 3, x1: X(e.t) + 3, y0: y, y1: y + RH,
+          text: `${e.event}\n${e.local_ip}:${e.local_port} <-> ${e.peer_ip}:${e.peer_port}` });
       }
     } else if (what.strip) {
+      // share of one CPU over each sampled interval
       for (const p of what.strip.points) {
         if (p.t0 == null || p.cpu == null || p.t1 < t0 || p.t0 > t1) continue;
-        const xa = X(p.t0), xb = X(p.t1);
-        const h = Math.min(1, p.cpu) * (RH - 8);
-        dx.fillStyle = p.cpu > 0.85 ? C.slow : C.muted; dx.globalAlpha = 0.55;
-        dx.fillRect(xa, y + RH - 4 - h, Math.max(1, xb - xa - 0.5), h); dx.globalAlpha = 1;
+        dx.fillStyle = p.cpu > 0.85 ? C.slow : C.muted; dx.globalAlpha = 0.6;
+        bar(y, p.t0, p.t1, Math.max(1, Math.min(1, p.cpu) * (RH - 7)),
+          `${what.strip.label}\non CPU ${percent(p.cpu)} · waiting for a CPU ${percent(p.wait_share)}\nover ${duration((p.t1 - p.t0) / 1e6)}`);
+        dx.globalAlpha = 1;
       }
-    } else if (what.rtt) {
-      let any = false;
-      for (const p of what.rtt.points) {
-        if (p.t == null || p.rtt_us == null || p.t < t0 || p.t > t1) continue;
-        any = true;
-        const h = Math.min(1, p.rtt_us / 2000) * (RH - 8);
-        dx.fillStyle = p.rtt_us > 300 ? C.slow : C.muted; dx.globalAlpha = 0.55;
-        dx.fillRect(X(p.t), y + RH - 4 - h, 2, h); dx.globalAlpha = 1;
+    } else if (what.net) {
+      // received above the middle, sent below it, on the interface's own scale
+      const most = row.most, half = (RH - 6) / 2;
+      for (const p of what.net.points) {
+        if (p.t1 < t0 || p.t0 > t1) continue;
+        const xa = Math.max(LB, X(p.t0)), xb = Math.min(PR, X(p.t1));
+        if (xb <= LB || xa >= PR) continue;
+        const wide = Math.max(1, xb - xa - 0.5), bad = p.errors || p.dropped;
+        const up = Math.max(1, (p.rx_bytes_per_s || 0) / most * half);
+        dx.globalAlpha = 0.6;
+        dx.fillStyle = bad ? C.slow : C.flight;
+        dx.fillRect(xa, y + RH / 2 - up, wide, up);
+        dx.fillStyle = bad ? C.slow : C.prep;
+        dx.fillRect(xa, y + RH / 2, wide, Math.max(1, (p.tx_bytes_per_s || 0) / most * half));
+        dx.globalAlpha = 1;
+        hits.push({ x0: xa, x1: Math.max(xa + 1, xb), y0: y, y1: y + RH,
+          text: `${what.net.interface} · received ${byteRate(p.rx_bytes_per_s)} · sent ${byteRate(p.tx_bytes_per_s)}\n` +
+            `packets per s ${Math.round(p.rx_packets_per_s ?? 0)} in · ${Math.round(p.tx_packets_per_s ?? 0)} out · errors ${p.errors ?? UNAVAIL} · dropped ${p.dropped ?? UNAVAIL}\n` +
+            `over ${duration((p.t1 - p.t0) / 1e6)}` });
       }
-      if (!any) { dx.fillStyle = C.absent; dx.fillText("no samples in this window (per socket & incarnation)", LB + 6, y + RH / 2); }
+    } else if (what.tcp) {
+      // every sampled connection to the other endpoint: its RTT over the
+      // interval since its previous sample; an interval with retransmitted
+      // segments is red
+      const most = row.most, points = what.points;
+      // the tallest first: the pointer reads the largest RTT of an interval
+      points.sort((a, b) => (b[1].rtt_us || 0) - (a[1].rtt_us || 0));
+      for (const [r, p] of points) {
+        dx.fillStyle = p.retransmits ? C.slow : C.muted; dx.globalAlpha = p.retransmits ? 0.7 : 0.3;
+        bar(y, p.since, p.t, Math.max(1, (p.rtt_us || 0) / most * (RH - 7)),
+          `${r.label}\nRTT ${p.rtt_us ?? UNAVAIL} µs · retransmitted ${p.retransmits ?? UNAVAIL} segments\n` +
+          `sent ${byteRate(p.sent_bytes_per_s)} · received ${byteRate(p.received_bytes_per_s)}`);
+        dx.globalAlpha = 1;
+      }
     } else if (what.coll) {
       // per-field rates keep their own units; gauges (bytes) render as
       // their own sampled values, never differenced into rates
       for (const p of what.coll.points) {
         if (!p.t || p.t < t0 || p.t > t1) continue;
+        const said = [];
         for (const [name, entry] of Object.entries(p.rates)) {
           if (!entry || entry.rate == null) continue;
           const scale = entry.unit === "bytes" ? 1e9
             : entry.unit === "requests" ? 1000 : 1;
           const h = Math.max(1, Math.min(1, Math.abs(entry.rate) / scale) * (RH - 8));
-          const isGauge = name === "registered_buffer_bytes";
-          dx.fillStyle = isGauge ? css("--prep") : C.muted;
-          dx.globalAlpha = 0.55;
+          dx.fillStyle = C.muted; dx.globalAlpha = 0.55;
           dx.fillRect(X(p.t), y + RH - 4 - h, 3, h);
           dx.globalAlpha = 1;
+          said.push(`${name} ${entry.unit === "bytes" ? byteRate(entry.rate) : entry.rate.toFixed(1) + " " + (entry.unit || "") + " per s"}`);
         }
         for (const [name, gauge] of Object.entries(p.gauges || {})) {
           if (gauge == null || gauge.value == null) continue;
           // bytes on a 0..16 MiB visual scale, capped; units stay bytes
           const h = Math.min(1, gauge.value / (16 * 2 ** 20)) * (RH - 8);
-          dx.fillStyle = css("--prep"); dx.globalAlpha = 0.75;
+          dx.fillStyle = C.prep; dx.globalAlpha = 0.75;
           dx.fillRect(X(p.t), y + RH - 4 - h, 5, h);
           dx.globalAlpha = 1;
+          said.push(`${name} ${(gauge.value / 2 ** 20).toFixed(1)} MiB`);
         }
+        if (said.length) hits.push({ x0: X(p.t) - 3, x1: X(p.t) + 6, y0: y, y1: y + RH,
+          text: `${what.coll.label}\n${said.join("\n")}` });
       }
     }
     dx.restore();
   });
+  dv._g = { W, LB, PR, RH, rows };
   renderRecords(L1, q);
 }
+dv.addEventListener("mousemove", e => {
+  const rect = dv.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top;
+  const hit = hits.find(h => x >= h.x0 && x <= h.x1 && y >= h.y0 && y < h.y1);
+  tip.hidden = !hit;
+  if (hit) {
+    tip.textContent = hit.text;
+    tip.style.left = Math.min(innerWidth - 420, e.clientX + 14) + "px"; tip.style.top = e.clientY + 12 + "px";
+  }
+});
+dv.addEventListener("mouseleave", () => { tip.hidden = true; });
 function oneLine(value) {
   // captured values render as text: strings escaped, structures JSON
   return value == null ? "null"

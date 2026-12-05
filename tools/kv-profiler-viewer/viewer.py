@@ -33,7 +33,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 BIN_MS = 100
-MAX_THREAD_STRIPS = 32
+# Thread strips the page gets of one sampled process: its busiest, and
+# every thread that posted a transfer.
+MAX_THREAD_STRIPS = 12
 GAUGE_FIELD = "registered_buffer_bytes"
 
 _PAGE = Path(__file__).resolve().parent / "viewer.html"
@@ -189,6 +191,14 @@ _CLOCK = {  # short UI labels derived from recorded roles only
     "kv_consumer": "D",
     "kv_both": "B",
     None: "?",
+}
+
+
+_COLLECTOR_KIND = {  # a collector series' source, as the page names it
+    "transport_metrics": "TENT",
+    "transport_metrics_failures": "TENT failures",
+    "nixl_telemetry": "NIXL",
+    "nixl_telemetry_events": "NIXL events",
 }
 
 
@@ -1436,8 +1446,10 @@ class Run:
                 if one is not None and two is not None:
                     times += [one, two]
         self.window = [min(times), max(times)] if times else [0, 0]
+        self._build_endpoints()
         self._lane_concurrency()
         self._lane_threads()
+        self._lane_netdev()
         self._lane_rtt()
         self._lane_interrupts()
         self._lane_ebpf()
@@ -1543,6 +1555,121 @@ class Run:
         self.lane_gbs = gbs
         self.lane_peaks = peaks
 
+    def _build_endpoints(self):
+        """The run's endpoints: one per network namespace of a boot (a pod, a
+        container, a host). An endpoint's engines are those its recorders
+        name; its name and role are its observer's, when it has one."""
+        found = {}
+        for capture in self.captures:
+            key = (capture.meta.get("boot_id"),
+                   capture.meta.get("net_namespace"))
+            if None in key:
+                continue
+            entry = found.setdefault(
+                key, {"engines": [], "name": None, "role": None,
+                      "observed": False})
+            context = capture.context
+            engine = context.get("engine_id")
+            if capture.layer == "l1" and engine:
+                if engine not in entry["engines"]:
+                    entry["engines"].append(engine)
+            elif context.get("role") == "endpoint_observer":
+                entry["name"] = context.get("endpoint")
+                entry["role"] = context.get("endpoint_role")
+                entry["observed"] = True
+        order = {"kv_producer": 0, "kv_both": 1, "kv_consumer": 2}
+        entries = []
+        for key, entry in found.items():
+            entry["engines"].sort()
+            labels = [_label_of(engine, self.registry)
+                      for engine in entry["engines"]]
+            entry["label"] = (" + ".join(sorted(labels)) or entry["name"]
+                              or entry["role"] or "endpoint")
+            rank = min((order.get(self.registry[e].get("kv_role"), 3)
+                        for e in entry["engines"] if e in self.registry),
+                       default=3)
+            entries.append((rank, entry["label"], str(key), key, entry))
+        self.endpoints = []
+        self._endpoint_ids = {}
+        for index, (_rank, _label, _text, key, entry) in enumerate(
+            sorted(entries, key=lambda item: item[:3])
+        ):
+            self._endpoint_ids[key] = index
+            self.endpoints.append({
+                "id": index, "boot_id": key[0], "net_namespace": key[1],
+                **entry,
+            })
+
+    def _endpoint_of(self, meta):
+        """The endpoint a capture belongs to (its index), or None."""
+        return self._endpoint_ids.get(
+            (meta.get("boot_id"), meta.get("net_namespace")))
+
+    def _lane_netdev(self):
+        """Each observed interface's rates: the delta of its cumulative
+        counters between two consecutive readings over the time between them.
+        A reading the observer marked as a reset or an identity change, and a
+        counter that fell, start again without a rate."""
+        lanes = []
+        for capture in self.rows["l3"]:
+            readings = {}
+            for _line_no, row in capture.rows:
+                if (row.get("kind") != "endpoint_metrics"
+                        or row.get("scope") != "netdev"):
+                    continue
+                readings.setdefault(row.get("entity"), []).append(row)
+            clock = capture.meta.get("clock_id")
+            for interface, rows in sorted(readings.items(), key=str):
+                rows.sort(key=lambda row: row.get("sample_end_ns") or 0)
+                points = []
+                prior = None
+                for row in rows:
+                    observation = row.get("observation") or {}
+                    values = {
+                        name: field.get("value")
+                        for name, field in (
+                            observation.get("fields") or {}).items()
+                        if isinstance(field, dict)
+                        and isinstance(field.get("value"), (int, float))
+                    }
+                    end = row.get("sample_end_ns") or row.get("time_ns")
+                    restart = bool(observation.get(
+                        "counter_reset_or_identity_change"))
+                    if prior is not None and not restart and end and (
+                        end > prior[1]
+                    ):
+                        seconds = (end - prior[1]) / 1e9
+                        deltas = {
+                            name: value - prior[0][name]
+                            for name, value in values.items()
+                            if name in prior[0]
+                        }
+                        if deltas and min(deltas.values()) >= 0:
+                            point = {
+                                "t0": self.project(clock, prior[1])[0],
+                                "t1": self.project(clock, end)[0],
+                            }
+                            for name in ("rx_bytes", "tx_bytes",
+                                         "rx_packets", "tx_packets"):
+                                if name in deltas:
+                                    point[name + "_per_s"] = round(
+                                        deltas[name] / seconds, 1)
+                            for name in ("errors", "dropped"):
+                                parts = [deltas[side + name]
+                                         for side in ("rx_", "tx_")
+                                         if side + name in deltas]
+                                if parts:
+                                    point[name] = sum(parts)
+                            if None not in (point["t0"], point["t1"]):
+                                points.append(point)
+                    prior = (values, end)
+                lanes.append({
+                    "endpoint": self._endpoint_of(capture.meta),
+                    "interface": interface,
+                    "points": points,
+                })
+        self.netdev_series = lanes
+
     def _lane_threads(self):
         """Per-thread CPU over each sample's measured interval; identity join.
 
@@ -1559,8 +1686,12 @@ class Run:
             meta = capture.meta
             l1_by_identity[(meta.get("boot_id"), meta.get("net_namespace"),
                             meta.get("pid_namespace"), meta.get("pid"))] = meta
+        sampled = {}
+        roles = {}
         for capture in self.rows["l3"]:
             series = {}
+            leaders = {}
+            endpoint = self._endpoint_of(capture.meta)
             for _line_no, row in capture.rows:
                 if (row.get("kind") != "endpoint_metrics"
                         or row.get("scope") != "threads"):
@@ -1572,8 +1703,14 @@ class Run:
                         observation.get("pid"))
                 # the join requires the process generation: same pid with a
                 # different (or unrecorded) start ticks is a different or
-                # unverifiable process and never attributes
-                observed_start = observation.get("start_ticks")
+                # unverifiable process and never attributes. A process
+                # started when its leader thread (tid == pid) did; a reading
+                # split over several rows lists the leader in one of them.
+                for thread in observation.get("threads", []):
+                    if (thread.get("tid") == observation.get("pid")
+                            and thread.get("start_ticks") is not None):
+                        leaders[pkey] = thread["start_ticks"]
+                observed_start = leaders.get(pkey)
                 joined = (
                     pkey in l1_by_identity
                     and observed_start is not None
@@ -1582,7 +1719,11 @@ class Run:
                 )
                 start_ok = joined
                 hz = observation.get("clock_ticks_per_s")
-                for thread in observation.get("threads", []):
+                threads = observation.get("threads", [])
+                if threads:
+                    sampled[pkey] = max(sampled.get(pkey, 0), len(threads))
+                    roles[pkey] = observation.get("role")
+                for thread in threads:
                     key = (pkey, thread.get("tid"),
                            thread.get("start_ticks"))
                     series.setdefault(key, []).append(
@@ -1671,13 +1812,20 @@ class Run:
                 if not points:
                     continue
                 tid = key[1]
-                name = self._thread_name(key[0], tid)
+                # the recorder's name of its own thread, else the kernel's
+                # name of it as the observer read it
+                name = self._thread_name(key[0], tid) or next(
+                    (sample[0].get("comm") for sample in reversed(samples)
+                     if sample[0].get("comm")), None)
                 strips.append({
+                    "key": "|".join(str(part) for part in (*key[0], tid, key[2])),
                     "identity": {
                         "boot_id": key[0][0], "net_namespace": key[0][1],
                         "pid_namespace": key[0][2], "pid": key[0][3],
                         "tid": tid, "thread_start_ticks": key[2],
                     },
+                    "endpoint": endpoint,
+                    "process_role": roles.get(key[0]),
                     "label": f"{name or '?'} ({tid})",
                     "name": name,
                     "joined_process": points[0]["joined_process"],
@@ -1689,10 +1837,30 @@ class Run:
                 })
         strips.sort(key=lambda s: -s["busy_s"])
         # all of them answer "which thread posted this transfer"; the page
-        # draws the busiest only
+        # gets each process's busiest and the posting ones
         self.all_thread_strips = strips
-        self.thread_strips = strips[:MAX_THREAD_STRIPS]
-        self.thread_strips_truncated = len(strips) > MAX_THREAD_STRIPS
+        self.threads_sampled = sampled
+        self.posting_strip_keys = set()
+        self._serve_strips()
+
+    @staticmethod
+    def _strip_process(strip):
+        identity = strip["identity"]
+        return (identity["boot_id"], identity["net_namespace"],
+                identity["pid_namespace"], identity["pid"])
+
+    def _serve_strips(self):
+        served = []
+        count = {}
+        for strip in self.all_thread_strips:
+            process = self._strip_process(strip)
+            if (strip.get("key") in self.posting_strip_keys
+                    or count.get(process, 0) < MAX_THREAD_STRIPS):
+                count[process] = count.get(process, 0) + 1
+                served.append(strip)
+        self.thread_strips = served
+        self.thread_strips_truncated = len(served) < len(
+            self.all_thread_strips)
 
     def _thread_name(self, process_key, tid):
         for capture in self.captures:
@@ -1725,6 +1893,7 @@ class Run:
         by_entity = {}
         counter = {}
         taken = {}
+        owners = {}
         for capture in self.rows["l3"]:
             for _line_no, row in capture.rows:
                 if (row.get("kind") != "endpoint_metrics"
@@ -1761,18 +1930,55 @@ class Run:
                     issued[0] += 1
                 number = incarnation[cookie]
                 key = identity + (number,)
+                owners[key] = self._endpoint_of(capture.meta)
                 end = row.get("sample_end_ns") or row.get("time_ns")
                 begin = row.get("sample_begin_ns")
                 projected = self.project(capture.meta.get("clock_id"), end)[0]
                 projected_begin = self.project(
                     capture.meta.get("clock_id"), begin or 0
                 )[0]
+                def reading(name, fields=fields):
+                    field = fields.get(name) or {}
+                    return (field.get("value")
+                            if field.get("available", True) else None)
+
                 series.setdefault(key, []).append({
                     "t": projected, "t0": projected_begin, "t1": projected,
                     "rtt_us": value, "incarnation": number,
+                    "retrans_total": reading("total_retrans_segments"),
+                    "sent_total": reading("bytes_sent"),
+                    "received_total": reading("bytes_received"),
                 })
                 by_entity.setdefault(entity, []).append(key)
         self.rtt_by_entity = by_entity
+        # what each socket did between two of its samples, and the endpoint
+        # at its other end (the one that sampled the mirrored five-tuple)
+        ends = {(k[1], k[2], k[3], k[4]): owners.get(k) for k in series}
+        for points in series.values():
+            points.sort(key=lambda p: p["t"] or 0)
+            prior = None
+            for point in points:
+                totals = {name: point.pop(name) for name in (
+                    "retrans_total", "sent_total", "received_total")}
+                seconds = ((point["t"] - prior[0]) / 1e9
+                           if prior and point["t"] and prior[0] else 0)
+                for name, out, rate in (
+                    ("retrans_total", "retransmits", False),
+                    ("sent_total", "sent_bytes_per_s", True),
+                    ("received_total", "received_bytes_per_s", True),
+                ):
+                    before = prior[1][name] if prior else None
+                    if (seconds > 0 and totals[name] is not None
+                            and before is not None
+                            and totals[name] >= before):
+                        delta = totals[name] - before
+                        point[out] = (round(delta / seconds, 1) if rate
+                                      else delta)
+                    else:
+                        point[out] = None
+                point["since"] = prior[0] if prior else None
+                prior = (point["t"], totals)
+        self._pair_tcp_series = {}
         self.rtt_series = [
             {
                 "identity": {
@@ -1783,10 +1989,47 @@ class Run:
                 "label": (
                     f"{k[1]}:{k[2]} <-> {k[3]}:{k[4]} · incarnation {k[5]}"
                 ),
-                "points": sorted(points, key=lambda p: p["t"] or 0),
+                "endpoint": owners.get(k),
+                "peer_endpoint": ends.get((k[3], k[4], k[1], k[2])),
+                "listening": not k[4],
+                "points": points,
             }
             for k, points in sorted(series.items(), key=lambda kv: str(kv[0]))
         ]
+
+    def _pair_tcp(self, pair, transports):
+        """What the sampled TCP connections between a pair's two endpoints
+        showed while these transfers ran: the largest RTT and the segments
+        retransmitted, over the samples whose interval since the previous
+        sample of the same socket overlaps a transfer. The connections carry
+        every concurrent request of the pair, so neither is one request's."""
+        engines = set(pair.split("→", 1)) if pair and "→" in pair else set()
+        ends = frozenset(
+            entry["id"] for entry in self.endpoints
+            if engines & set(entry["engines"]))
+        windows = [(t["t0"], t["t1"]) for t in transports
+                   if t.get("t0") is not None and t.get("t1") is not None]
+        if not ends or not windows:
+            return None, None
+        if ends not in self._pair_tcp_series:
+            self._pair_tcp_series[ends] = [
+                series for series in self.rtt_series
+                if frozenset((series["endpoint"],
+                              series["peer_endpoint"])) == ends
+            ]
+        rtt = retransmits = None
+        for series in self._pair_tcp_series[ends]:
+            for point in series["points"]:
+                if point["since"] is None or point["t"] is None or not any(
+                    point["since"] < end and point["t"] > begin
+                    for begin, end in windows
+                ):
+                    continue
+                if point["rtt_us"] is not None:
+                    rtt = max(rtt or 0, point["rtt_us"])
+                if point["retransmits"] is not None:
+                    retransmits = (retransmits or 0) + point["retransmits"]
+        return rtt, retransmits
 
     def _lane_interrupts(self):
         """NIC IRQ and softirq rates.
@@ -1984,6 +2227,7 @@ class Run:
                     lane.append({
                         "t": projected,
                         "endpoint": capture.context.get("endpoint"),
+                        "endpoint_id": self._endpoint_of(capture.meta),
                         "irq_total_per_s": round(sum(rates.values()), 1),
                         "entities": {
                             k: round(v, 1) for k, v in sorted(rates.items())
@@ -2030,6 +2274,7 @@ class Run:
                         entry = entry or {
                             "t": projected,
                             "endpoint": capture.context.get("endpoint"),
+                            "endpoint_id": self._endpoint_of(capture.meta),
                         }
                         if name == "NET_RX":
                             entry["net_rx_per_s"] = round(
@@ -2264,10 +2509,15 @@ class Run:
                 target, labels, kind = identity
                 lanes.append({
                     "capture": capture.process_id,
+                    "endpoint": self._endpoint_of(capture.meta),
                     "target": target,
                     "labels": json.loads(labels),
                     "kind": kind,
-                    "label": f"{target or '?'} · {kind}",
+                    "label": " · ".join([
+                        str(target or "?"), _COLLECTOR_KIND.get(kind, kind),
+                        *(str(value) for _name, value in sorted(
+                            json.loads(labels).items())),
+                    ]),
                     "points": points,
                 })
         self.collector_series = lanes
@@ -2417,6 +2667,7 @@ class Run:
         # generation, TID and interval overlap with the transport (never
         # busiest-first), over the samples' projected intervals
         post_cpu = None
+        posting = set()
         for transport in transports:
             if transport.get("t0") is None or transport.get("t1") is None:
                 continue
@@ -2425,6 +2676,8 @@ class Run:
                 transport.get("process_id"), transport.get("thread"),
                 interval,
             ):
+                if strip.get("key"):
+                    posting.add(strip["key"])
                 for point in strip["points"]:
                     if point["t0"] is None or point["t1"] is None:
                         continue
@@ -2433,6 +2686,7 @@ class Run:
                             and point["cpu"] is not None):
                         post_cpu = max(post_cpu or 0, point["cpu"])
         candidates = self._transfer_candidates(transports)
+        pair_rtt, pair_retransmits = self._pair_tcp(pair, transports)
         roles = ["scheduler"]
         roles += ["producer"] if row.get("producer") else []
         roles += ["frontend"] if row.get("frontends") else []
@@ -2486,6 +2740,9 @@ class Run:
                     if bytes_total is not None else None),
             "descriptors": desc_total,
             "posting_thread_cpu": post_cpu,
+            "posting_strips": sorted(posting),
+            "rtt_max_us_pair": pair_rtt,
+            "retx_pair": pair_retransmits,
             "bytes_basis": (
                 ("batch member share" if mooncake_member else "transfer payload")
                 + (f" (not confirmed: {', '.join(sorted(set(unconfirmed)))})"
@@ -2721,6 +2978,9 @@ class Run:
     def _build_runkv(self):
         rows = [self._request_row(tag, row) for tag, row in self.spine.items()]
         self.request_rows = rows
+        self.posting_strip_keys = {
+            key for row in rows for key in row["posting_strips"]}
+        self._serve_strips()
         # The header counts distinct scheduler requests — never the folded
         # frontend/producer observations, listed separately in /api/data.
         eligible = []
@@ -2913,12 +3173,25 @@ class Run:
             meta = capture.meta
             if (meta.get("boot_id"), meta.get("net_namespace"),
                     meta.get("pid_namespace"), meta.get("pid")) == key:
-                return {
-                    "label": _label_of(capture.context.get("engine_id"),
-                                       self.registry),
-                    "engine_id": capture.context.get("engine_id"),
-                }
-        return {"label": None, "engine_id": None}
+                return capture.context.get("engine_id")
+        return None
+
+    def _recorded(self):
+        """What the run's observers and collectors were set to record, so the
+        page can tell a source that was off from one that saw nothing."""
+        observers = self.rows["l3"]
+
+        def probes(capture):
+            config = capture.meta.get("config") or {}
+            return config.get("probes") or config
+
+        return {
+            "observers": len(observers),
+            "collectors": len(self.rows["l2"]),
+            "tcp": bool(self.rtt_series) or any(
+                probes(capture).get("tcp") for capture in observers),
+            "ebpf": self.ebpf["coverage"],
+        }
 
     def api_data(self):
         pair_labels = {
@@ -2959,16 +3232,25 @@ class Run:
                 for pair, lane in self.lane_inflight.items()
             },
             "gbs": self.lane_gbs,
+            "engine_labels": {
+                engine: entry["label"]
+                for engine, entry in self.registry.items()
+            },
+            "endpoints": self.endpoints,
+            "recorded": self._recorded(),
+            # the identity join keys by engine id; a process that hosts no
+            # engine (an API server) has none and belongs to its endpoint
             "thread_strips": [
-                {**strip,
-                 # the identity join keys by engine id; the label is only
-                 # for display
-                 "engine": self._strip_engine(strip)["engine_id"]
-                 or self._strip_engine(strip)["label"],
-                 "engine_label": self._strip_engine(strip)["label"],
-                 "engine_id": self._strip_engine(strip)["engine_id"]}
+                {**strip, "engine_id": self._strip_engine(strip)}
                 for strip in self.thread_strips
             ],
+            "threads_sampled": [
+                {"endpoint": self._endpoint_ids.get(process[:2]),
+                 "pid": process[3], "threads": count}
+                for process, count in sorted(
+                    self.threads_sampled.items(), key=str)
+            ],
+            "netdev": self.netdev_series,
             "rtt": self.rtt_series,
             "irq": self.irq_lane,
             "ebpf": self.ebpf,

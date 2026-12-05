@@ -544,6 +544,15 @@ def test_failed_calibration_peer_stays_unaligned(viewer_module, tmp_path):
     assert run.calibration_status[0]["aligned"] is False
 
 
+# A process's leader thread (tid == pid), as the observer lists it: it started
+# when the process did (the L1 fixture's pid 100, start ticks 5000).
+_LEADER_THREAD = {
+    "tid": 100, "comm": "engine", "start_ticks": 5000, "utime_ticks": 0,
+    "stime_ticks": 0, "run_ns": 0, "wait_ns": 0, "timeslices": 0,
+    "voluntary_ctxt_switches": 0, "nonvoluntary_ctxt_switches": 0,
+}
+
+
 def test_per_layer_loading_and_problems(viewer_module, tmp_path):
     run_dir = write_l1_transfer_fixture(tmp_path / "m1")
     # an observer capture the summary must not see, and a collector capture
@@ -569,8 +578,8 @@ def test_per_layer_loading_and_problems(viewer_module, tmp_path):
             "sample_end_ns": 500_000_000,
             "observation": {
                 "role": "scheduler", "pid": 100, "exited": False,
-                "start_ticks": 5000, "clock_ticks_per_s": 100,
-                "threads": [{
+                "clock_ticks_per_s": 100,
+                "threads": [_LEADER_THREAD, {
                     "tid": 7, "comm": "worker", "start_ticks": 6000,
                     "utime_ticks": 10, "stime_ticks": 10, "run_ns": 1_000_000,
                     "wait_ns": 0, "timeslices": 1,
@@ -587,8 +596,8 @@ def test_per_layer_loading_and_problems(viewer_module, tmp_path):
             "sample_end_ns": 2_000_000_000,
             "observation": {
                 "role": "scheduler", "pid": 100, "exited": False,
-                "start_ticks": 5000, "clock_ticks_per_s": 100,
-                "threads": [{
+                "clock_ticks_per_s": 100,
+                "threads": [_LEADER_THREAD, {
                     "tid": 7, "comm": "worker", "start_ticks": 6000,
                     "utime_ticks": 110, "stime_ticks": 20, "run_ns": 3_000_000,
                     "wait_ns": 1_000_000, "timeslices": 2,
@@ -652,12 +661,23 @@ def test_per_layer_loading_and_problems(viewer_module, tmp_path):
     data = run.api_data()
     # thread strip: two readings of tid 7: 110-10+20-10 = 110 ticks / 100 hz
     # over 1.5 s end-to-end
-    strips = data["thread_strips"]
-    assert len(strips) == 1
-    point = strips[0]["points"][0]
+    strips = {s["identity"]["tid"]: s for s in data["thread_strips"]}
+    assert set(strips) == {7, 100}
+    point = strips[7]["points"][0]
     # 110 ticks (100 u + 10 s) at 100 hz over the 1.5 s end-to-end interval
     assert point["cpu"] == pytest.approx(1.1 / 1.5, abs=1e-3)
+    # joined to the recorder's process: same pid, and the observed leader
+    # thread started at the recorder's start ticks
     assert point["joined_process"] is True
+    # no recorder named the thread: it carries the kernel's name of it, and
+    # the endpoint of the observer that sampled it
+    assert strips[7]["name"] == "worker" and strips[7]["label"] == "worker (7)"
+    endpoint = data["endpoints"][strips[7]["endpoint"]]
+    assert endpoint["name"] == "decode0" and "engine-d" in endpoint["engines"]
+    assert data["threads_sampled"] == [
+        {"endpoint": endpoint["id"], "pid": 100, "threads": 2}]
+    assert data["recorded"] == {"observers": 1, "collectors": 1, "tcp": False,
+                                "ebpf": "disabled"}  # fmt: skip
     # collector rate: (3000-1000) bytes over 2.0 s end-to-end
     lanes = data["collector"]
     assert len(lanes) == 1
@@ -666,6 +686,98 @@ def test_per_layer_loading_and_problems(viewer_module, tmp_path):
     assert entry["rate"] == pytest.approx(2000 / 2.0, abs=0.5)
     assert entry["unit"] == "bytes"
     assert lanes[0]["points"][0]["rates"] == {}
+
+
+def _two_endpoint_run(tmp_path):
+    """The L1 fixture with its producer in a network namespace of its own, and
+    an observer at each of the two endpoints that sampled its interface and
+    its sockets twice, around the transfer: the connection between the two
+    (each end sampled it), a listening socket and a connection elsewhere."""
+    clock_d, clock_p = (str(uuid5(NAMESPACE_URL, "vllm-viewer-test/clock-" + side))
+                        for side in "dp")  # fmt: skip
+    run_dir = write_l1_transfer_fixture(tmp_path, clock_d=clock_d, clock_p=clock_p)
+    producer = run_dir / "c" / "events.jsonl"
+    rows = [json.loads(line) for line in producer.read_text().splitlines()]
+    rows[0]["net_namespace"] = "net:[20]"
+    rewrite_capture_rows(producer, rows)
+    decode, prefill = ("10.0.0.1", 40000), ("10.0.0.2", 5000)
+
+    def reading(scope, entity, time_ns, **data):
+        return {"schema": 1, "probe_schema": 1, "type": "event",
+                "kind": "endpoint_metrics", "scope": scope, "entity": entity,
+                "time_ns": time_ns, "sample_begin_ns": time_ns - 1000,
+                "sample_end_ns": time_ns, **data}  # fmt: skip
+
+    def socket(time_ns, cookie, local, peer, rtt, retransmitted):
+        fields = {"rtt_us": rtt, "total_retrans_segments": retransmitted}
+        return reading("socket", str(cookie), time_ns, transport={
+            "kind": "tcp", "tcp": {
+                "local_ip": local[0], "local_port": local[1],
+                "peer_ip": peer[0], "peer_port": peer[1], "cookie": [cookie, 0],
+                "fields": {name: {"value": value, "available": True}
+                           for name, value in fields.items()}}})  # fmt: skip
+
+    def observe(name, role, clock, namespace, start, sockets):
+        meta = {
+            "schema": 1, "probe_schema": 1, "type": "metadata",
+            "run_id": _LAST["run_id"], "process_id": "obs-" + name,
+            "clock_id": clock, "clock_source": "CLOCK_MONOTONIC",
+            "boot_id": "boot-a", "time_namespace": "time:[1]",
+            "net_namespace": namespace, "pid_namespace": "pid:[100]",
+            "context": {"role": "endpoint_observer", "endpoint_role": role,
+                        "endpoint": name},
+            "config": {"tcp": {"owned_sockets": True}, "interfaces": ["eth0"]},
+        }  # fmt: skip
+        rows = [meta]
+        for index, when in enumerate((start - 10**9, start + 5 * 10**9)):
+            rows.append(reading("netdev", "eth0", when, observation={
+                "fields": {"rx_bytes": {"value": 1000 + 6000 * index},
+                           "tx_bytes": {"value": 500}}}))  # fmt: skip
+            rows += [socket(when, cookie, local, peer, *values[index])
+                     for cookie, local, peer, values in sockets]  # fmt: skip
+        rows.append({"schema": 1, "probe_schema": 1, "type": "end",
+                     "complete": True})  # fmt: skip
+        write_capture(run_dir / ("obs-" + name) / "events.jsonl", rows)
+
+    observe("decode0", "decode", clock_d, "net:[10]", 10**15, [
+        (1, decode, prefill, [(100, 0), (250, 3)]),
+        (2, ("0.0.0.0", 9100), ("0.0.0.0", 0), [(0, 0), (0, 0)]),
+        (3, ("10.0.0.1", 40001), ("192.0.2.9", 443), [(9000, 0), (9000, 50)]),
+    ])  # fmt: skip
+    observe("prefill0", "prefill", clock_p, "net:[20]", 2 * 10**15, [
+        (7, prefill, decode, [(80, 0), (120, 2)]),
+    ])  # fmt: skip
+    return run_dir
+
+
+def test_a_requests_tcp_figures_come_from_the_connections_between_its_endpoints(
+    viewer_module, tmp_path
+):
+    """A connection between two of a run's endpoints is one both sampled, by
+    its mirrored addresses. A request's RTT and retransmits are those of the
+    connections between its pair's endpoints over the samples around its
+    transfers: never a listening socket's, or a connection's to anything else."""
+    run = viewer_module.ViewerApp([str(_two_endpoint_run(tmp_path))]).run(0)
+    data = run.api_data()
+    ends = {entry["name"]: entry["id"] for entry in data["endpoints"]}
+    assert set(ends) == {"decode0", "prefill0"}
+    sockets = {series["identity"]["local_port"]: series for series in data["rtt"]}
+    assert (sockets[40000]["endpoint"], sockets[40000]["peer_endpoint"]) == (
+        ends["decode0"], ends["prefill0"])  # fmt: skip
+    assert (sockets[5000]["endpoint"], sockets[5000]["peer_endpoint"]) == (
+        ends["prefill0"], ends["decode0"])  # fmt: skip
+    assert sockets[9100]["listening"] and sockets[9100]["peer_endpoint"] is None
+    assert sockets[40001]["peer_endpoint"] is None
+    # what a socket did since its previous sample
+    assert [p["retransmits"] for p in sockets[40000]["points"]] == [None, 3]
+    row = next(r for r in data["requests"] if r["transports"])
+    assert row["pair"] == "engine-p→engine-d"
+    assert row["rtt_max_us_pair"] == 250 and row["retx_pair"] == 3 + 2
+    # each interface as rates between its two readings, 6 s apart
+    assert {(n["endpoint"], n["interface"]) for n in data["netdev"]} == {
+        (ends["decode0"], "eth0"), (ends["prefill0"], "eth0")}  # fmt: skip
+    point = data["netdev"][0]["points"][0]
+    assert point["rx_bytes_per_s"] == 1000.0 and point["tx_bytes_per_s"] == 0.0
 
 
 def test_identical_copies_fold_conflicts_rejected(viewer_module, tmp_path):
@@ -1921,6 +2033,78 @@ def test_request_timeline_fields_come_from_the_summary_timelines(l1_run):
     t = fields(reference, [], [])
     assert t["available"] is False and "no request timeline" in t["reason"]
     assert run.features()["ttft"] == "not recorded in this run's captures"
+
+
+def test_page_keeps_labels_off_the_plots_and_shows_a_requests_own_endpoints(
+    viewer_module, tmp_path
+):
+    """The served page under the DOM stub, text measured: no lane or row label
+    reaches its plot, however long (a thread's name here); pairs are named by
+    their short labels; the request panel shows the request's two endpoints,
+    each with its busy and its posting threads, the rest folded, its interface
+    and its connections to the other endpoint, and says what the run lacks."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is not installed: the page's JavaScript cannot run here")
+    run = viewer_module.ViewerApp([str(_two_endpoint_run(tmp_path))]).run(0)
+    data = run.api_data()
+    row = next(r for r in run.request_rows if r["transports"])
+    records = run.api_records(row["key"]["scheduler_process_id"],
+                              row["key"]["request"], 0)  # fmt: skip
+    ends = {entry["name"]: entry["id"] for entry in data["endpoints"]}
+    window = records["logical"]["spans"][0]
+
+    def strip(key, endpoint, engine, name, cpu):
+        return {"key": key, "endpoint": ends[endpoint], "engine_id": engine,
+                "process_role": "worker" if engine else "frontend", "name": name,
+                "label": f"{name} (1)", "identity": {"tid": 1},
+                "points": [{"t0": window["t0"] - 10**6, "t1": window["t1"] + 10**6,
+                            "cpu": cpu, "wait_share": 0.0}]}  # fmt: skip
+
+    data["thread_strips"] = [
+        strip("posting", "decode0", "engine-d", "reader", 0.0),
+        strip("busy", "decode0", "engine-d", "a-thread-with-a-very-long-name" * 4,
+              0.5),
+        strip("idle", "decode0", "engine-d", "sleeper", 0.001),
+        strip("api", "prefill0", None, "api", 0.3),
+    ]  # fmt: skip
+    data["threads_sampled"] = [
+        {"endpoint": ends["decode0"], "pid": 100, "threads": 40},
+        {"endpoint": ends["prefill0"], "pid": 100, "threads": 9},
+    ]  # fmt: skip
+    records["logical"]["posting_strips"] = ["posting"]
+    payload = {"run": run.api_run(), "data": data, "config": run.api_config(),
+               "records": records}  # fmt: skip
+    out = subprocess.run(
+        [node, str(Path(__file__).with_name("_viewer_page_test.mjs")),
+         str((VIEWER.parent / "viewer.html").resolve())],
+        input=json.dumps(payload), capture_output=True, text=True, timeout=120,
+    )  # fmt: skip
+    assert out.returncode == 0, out.stdout + out.stderr
+    report = json.loads(out.stdout)
+    assert report["noJsError"] is True, report.get("error")
+    assert report["labelsDrawn"] > 20 and report["labelsOverPlot"] == []
+    label = data["pair_labels"]["engine-p→engine-d"]
+    assert f">{label} · 1 · 0 open<" in report["pairButtons"].replace("</i>", ">")
+    rows = report["detailRows"]
+    names = data["engine_labels"]
+    decode = rows.index(f"decode · {names['engine-d']} · decode0")
+    prefill = rows.index(f"prefill · {names['engine-p']} · prefill0")
+    assert rows[:2] == ["transfers", "KV wait · first token · decode"]
+    assert prefill < decode
+    assert rows[prefill + 1:decode] == [
+        "api (1) · API server", "8 more threads", "eth0 · received ↑ sent ↓",
+        f"TCP to {names['engine-d']} · RTT of 1 connection",
+    ]  # fmt: skip
+    assert rows[decode + 1:decode + 4] == [
+        "reader (1) · posted the transfer",
+        "a-thread-with-a-very-long-name" * 4 + " (1)", "38 more threads",
+    ]  # fmt: skip
+    assert "sleeper (1)" not in rows
+    assert rows[-1] == "not in this run"
+    assert report["detailNotes"][-1] == (
+        "transport counters (an L2 collector) · "
+        "eBPF TCP events (the observer's opt-in ebpf probe)")  # fmt: skip
 
 
 def test_page_shows_the_timeline_columns_axis_and_header(viewer_module, l1_run):

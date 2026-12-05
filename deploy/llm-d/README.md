@@ -126,7 +126,7 @@ to the same pods, in place of `serving`:
 | :--- | :--- |
 | `l1` | L1: vLLM's own recorders (requests, transfers, peer clocks), nothing beside the servers. |
 | `l2` | L2: `l1`, plus a collector beside each server that scrapes the transfer engine's own counters (the transport that carried the bytes, as measured). |
-| `profiling` | L3: `l1`, plus an endpoint observer beside each server (its interface, the serving threads' CPU, interrupts). |
+| `profiling` | L3: `l1`, plus an endpoint observer beside each server (its interface, the servers' TCP sockets, the serving threads' CPU, interrupts). |
 
 ```bash
 kubectl apply -n <namespace> -k deploy/llm-d/profiling   # or l1, or l2
@@ -292,11 +292,12 @@ Requirements of the observer:
 - **Interrupts.** The overlay measures the pod's `eth0`, a virtual interface
   (`irq_policy: virtual_not_applicable`). For a physical interface (a dedicated
   KV network), verify its interrupt placement and set `operator_verified`.
-- **TCP sockets** are not sampled by default. Add `"tcp": {"owned_sockets":
-  true}` to `observer-<side>.json`'s probes to sample the sockets vLLM's
-  scheduler and workers own, found at runtime: no address is configured, and
-  the frontend's HTTP connections are never included (unless the frontend runs
-  in the same process as a scheduler or worker, which the records say).
+- **TCP sockets.** The overlay samples the sockets vLLM's scheduler and
+  workers own (`"tcp": {"owned_sockets": true}` in `observer-<side>.json`),
+  found at runtime: no address is configured, it needs no privilege, and the
+  frontend's HTTP connections are never included (unless the frontend runs in
+  the same process as a scheduler or worker, which the records say). Remove
+  `tcp` from the probes and from `required` to leave them out.
 
 ### eBPF events (opt-in)
 

@@ -155,14 +155,46 @@ It serves on `127.0.0.1:8321` by default, with no authentication.
 
 ### What the page shows
 
-The accepted page (`viewer.html`, beside the server) works over one run
-directory's captures:
+The page (`viewer.html`, beside the server) works over one run directory's
+captures, with a run switch when several RUN_DIRs are given, each labelled by
+the last two parts of its directory's path. Engines are named by a short label
+everywhere (role letter, rank, data-parallel rank, and the start of the engine
+ID when two engines would share one); a pair's button shows the full IDs on
+hover.
 
-- per-request rows;
-- the request × time lanes;
-- the record detail;
-- a run switch when several RUN_DIRs are given, each labelled by the last two
-  parts of its directory's path.
+The **time** panel has one lane per kind of measurement, on the run's
+reference clock:
+
+- each transfer's duration, the transfers in flight per producer, the goodput
+  per pair (L1);
+- with an endpoint observer (L3): each engine's busiest threads, each observed
+  interface's bytes per second, the RTT of each sampled TCP connection between
+  two of the run's endpoints, and the interrupt rates. A source the observer
+  was not set to record says so in its lane, with the probe that records it.
+
+Selecting a pair keeps that pair's transfers and its two endpoints' lanes.
+
+The **requests** table has one row per request. Its TCP columns hold the
+figure of the one socket the [probe join](observer.md#joining-events-to-l1-transfers) attributes to the
+request's transfers, when there is exactly one; otherwise that of the sampled
+connections between the request's two endpoints while its transfers ran,
+marked `pair`: concurrent requests of the pair share those connections.
+
+The **request** panel opens on a row or a dot. Under the request's transfers
+and its phases it has one section per endpoint of the request (a pod, a
+container or a host: one network namespace), with what was recorded there:
+
+- the threads that were busy during the request (2% of a CPU or more in a
+  sampled interval) and the thread that posted the transfer, by the name the
+  recorder or the kernel gives them; the other sampled threads are counted in
+  one line;
+- each observed interface, received bytes above the middle and sent below;
+- the sampled TCP connections to the request's other endpoint: their RTT, red
+  where segments were retransmitted;
+- the L2 collector's series of that endpoint.
+
+Pointing at a bar shows its values. The last line names what the run did not
+record. The **records** panel lists every record joined to the request.
 
 The **transport** panel lists each worker's entries:
 
@@ -308,13 +340,27 @@ the prior reading never credits its earlier count.
 
 - Thread strips join an L1 process only by boot id, namespaces, pid, process
   start ticks and the thread's own lifetime; a strip rides the connecting
-  transport's own worker. Utilization is labelled shared thread activity over
-  its sampled interval.
+  transport's own worker. The observed process's start ticks are those of its
+  leader thread (the one whose thread ID is the process ID). Utilization is
+  shared thread activity over its sampled interval.
+- A thread is named by its recorder when it recorded something, else by the
+  kernel's name of it as the observer read it. The page gets each sampled
+  process's 12 busiest threads and every thread that posted a transfer.
+- An endpoint is one network namespace of one boot. Its engines are those its
+  recorders name; an observer or a collector belongs to the endpoint whose
+  boot ID and network namespace it recorded.
+- Interface rates are the deltas of the interface's cumulative counters
+  between two consecutive readings; a reading marked as a reset, and a counter
+  that fell, start again without a rate.
 - Socket RTT is a per-five-tuple, per-incarnation series read from the
-  writer's `transport.tcp`, never a pair.
-- Requests get RTT and retransmit values only through a unique probe-join
+  writer's `transport.tcp`. A connection between two endpoints is one both
+  sampled: each end's addresses are the other's, mirrored.
+- A request's RTT and retransmit values come from a unique probe-join
   candidate whose samples overlap the transfer's own measured window
-  (retransmits counted by their event type), labelled in the table.
+  (retransmits counted by their event type). Without one, the table shows the
+  largest RTT and the retransmitted segments of the connections between the
+  request's two endpoints, over the samples whose interval since the socket's
+  previous sample overlaps its transfers, marked `pair`.
 
 #### eBPF events
 
