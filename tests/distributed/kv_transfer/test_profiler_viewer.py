@@ -780,6 +780,105 @@ def test_a_requests_tcp_figures_come_from_the_connections_between_its_endpoints(
     assert point["rx_bytes_per_s"] == 1000.0 and point["tx_bytes_per_s"] == 0.0
 
 
+def _strip(key, endpoint, role, name, cpu, window, wait=0.0):
+    """A sampled thread whose one sample covers a window."""
+    return {"key": key, "endpoint": endpoint, "process_role": role, "name": name,
+            "label": f"{name} (1)", "identity": {"tid": 1},
+            "points": [{"t0": window[0] - 10**6, "t1": window[1] + 10**6,
+                        "cpu": cpu, "wait_share": wait}]}  # fmt: skip
+
+
+def _explained(run, posting=()):
+    """A run's first request with a transfer, as the request panel gets it."""
+    row = next(r for r in run.request_rows if r["transports"])
+    tag = (row["key"]["scheduler_process_id"], row["key"]["request"], 0)
+    logical = run._request_row(tag, run.spine[tag])
+    logical["posting_strips"] = list(posting)
+    return logical, run._request_analysis(tag, run.spine[tag], logical)
+
+
+def test_a_request_is_explained_from_the_samples_that_overlap_its_transfer(
+    viewer_module, tmp_path
+):
+    """The request panel's analysis: the request's transfer, the figures of
+    its two endpoints over the samples that overlap it (the posting thread,
+    the busiest other one, the interface, the connections between the two),
+    each with the samples around as context, and what stands out by rule."""
+    run = viewer_module.ViewerApp([str(_two_endpoint_run(tmp_path))]).run(0)
+    ends = {entry["name"]: entry["id"] for entry in run.endpoints}
+    _, analysis = _explained(run)
+    window = analysis["window"]
+    assert analysis["window_basis"] == "transfer"
+    # the request's two transfers: the samples are read over both
+    spans = [(t["t0"], t["t1"]) for t in analysis["transfers"]]
+    assert len(spans) == 2
+    assert window == (min(t0 for t0, _ in spans), max(t1 for _, t1 in spans))
+    assert [p["name"] for p in analysis["phases"]] == ["transfer", "transfer"]
+    run.all_thread_strips = [
+        _strip("posting", ends["decode0"], "worker", "reader", 0.4, window, 0.25),
+        _strip("hot", ends["decode0"], "worker", "spinner", 0.97, window),
+        _strip("idle", ends["decode0"], "worker", "sleeper", 0.001, window),
+        _strip("api", ends["prefill0"], "frontend", "api", 0.3, window),
+        _strip("before", ends["prefill0"], "worker", "early", 0.9,
+               (window[0] - 10**10, window[0] - 10**10)),
+    ]  # fmt: skip
+    logical, analysis = _explained(run, posting=["posting"])
+    prefill, decode = analysis["endpoints"]
+    assert (prefill["side"], prefill["name"]) == ("prefill", "prefill0")
+    assert (decode["side"], decode["name"]) == ("decode", "decode0")
+
+    def figures(end):
+        return {f["key"]: f for f in end["figures"]}
+
+    there, here = figures(prefill), figures(decode)
+    assert "posting" not in there
+    assert (here["posting"]["value"], here["posting"]["label"],
+            here["posting"]["level"]) == (0.4, "reader (1)", "warn")  # fmt: skip
+    assert (here["busiest"]["label"], here["busiest"]["level"]) == (
+        "spinner (1)", "bad")  # fmt: skip
+    # a thread sampled only outside the transfer is not one of its figures
+    assert there["busiest"]["label"] == "api (1)"
+    assert [t["label"] for t in decode["threads"]] == ["reader (1)", "spinner (1)"]
+    assert decode["threads_sampled"] == 3
+    # the interface between its two readings, the connection between the two
+    # endpoints (never the listening socket or the one to elsewhere)
+    assert here["eth0_received"]["value"] == 1000.0
+    assert here["eth0_errors"]["value"] == 0
+    assert (here["tcp_retransmits"]["value"], here["tcp_rtt"]["value"]) == (3, 250)
+    assert (there["tcp_retransmits"]["value"], there["tcp_rtt"]["value"]) == (2, 120)
+    assert here["tcp_retransmits"]["level"] == "bad"
+    assert here["tcp_bytes"]["detail"] == "0 of 1 connections carried bytes"
+    assert [c["label"].split(" · ")[0] for c in decode["connections"]] == [
+        "10.0.0.1:40000 <-> 10.0.0.2:5000"]  # fmt: skip
+    # the samples around the transfer come along as context
+    assert here["eth0_received"]["context"] and here["posting"]["context"]
+    found = [(f["level"], f["text"]) for f in analysis["findings"]]
+    assert ("bad", (
+        "TCP retransmitted 3 segments on the connections between the two "
+        "endpoints in the samples that overlap the transfer (largest RTT 250 µs)."
+    )) in found  # fmt: skip
+    assert ("bad", (
+        f"spinner (1) at {decode['label']} used 97% of a CPU in a sample that "
+        "overlaps the transfer: a thread at its limit."
+    )) in found  # fmt: skip
+    assert ("warn", (
+        f"The posting thread at {decode['label']} was waiting for a CPU 25% of "
+        "the time."
+    )) in found  # fmt: skip
+    assert ("ok", "No other transfer was in flight during it.") in found
+    assert any(level == "info" and text.startswith("A sample is 6.00 s long")
+               for level, text in found)  # fmt: skip
+    # the worst first
+    assert [level for level, _ in found] == sorted(
+        (level for level, _ in found),
+        key=["bad", "warn", "ok", "info"].index)  # fmt: skip
+    assert analysis["compare"]["hosts"] == "same"
+    # its rate is set beside the pair's other completed transfers, not its own
+    rated = [t for t in run.transports if t["pair"] == logical["pair"]
+             and t["state"] == "completed" and t.get("throughput")]  # fmt: skip
+    assert analysis["compare"]["pair_others"] == len(rated) - 2
+
+
 def test_identical_copies_fold_conflicts_rejected(viewer_module, tmp_path):
     _SEQ["n"] = 0
     run_dir = write_l1_transfer_fixture(tmp_path / "f1", request="req-dup")
@@ -1994,12 +2093,28 @@ def test_request_timeline_fields_come_from_the_summary_timelines(l1_run):
     assert (t["kv_wait_ms"], t["admission_ms"], t["decode_window_ms"],
             t["ttft_ms"], t["prefill_ms"], t["time_per_token_ms"]) == (
         363.0, 5.0, 150.0, 50.0, 40.0, 10.0)  # fmt: skip
-    kinds = {s["kind"]: s for s in t["spans"]}
-    assert list(kinds) == ["waiting for KV", "to first token", "decode"]
-    assert kinds["waiting for KV"]["t1"] - kinds["waiting for KV"]["t0"] == 3 * ms
-    # A frontend clock that does not project: the frontend's bars are not drawn.
+    # The request panel's phases: each between two of the entry's recorded
+    # times on the reference clock, a transfer inside the KV wait as a part of
+    # it with the wait before and after, shares of the time to first token.
+    inside = {"key": "0:1", "t0": 103 * ms, "t1": 104 * ms, "ms": 1.0}
+    timing = run._request_phases(process, request, occurrence, [inside])
+    assert [(p["name"], p["ms"], p.get("part", False)) for p in timing["phases"]] == [
+        ("API server to engine queue", 1.0, False), ("queued", 1.0, False),
+        ("waiting for the KV cache", 3.0, False),
+        ("wait start to transfer", 1.0, True), ("transfer", 1.0, True),
+        ("transfer done to KV received", 1.0, True),
+        ("response end", 150.0, False)]  # fmt: skip
+    assert {p["side"] for p in timing["phases"]} == {"decode"}
+    assert timing["to_first_token_ms"] == 50.0
+    shares = {p["name"]: p["share"] for p in timing["phases"]}
+    assert shares["waiting for the KV cache"] == 0.06
+    assert shares["response end"] is None  # after the first token
+    # A frontend clock that does not project: the API's times bound no phase.
     t = fields("unprojectable-clock", [pull, *producers], [join()])
-    assert [s["kind"] for s in t["spans"]] == ["waiting for KV"]
+    timing = run._request_phases(process, request, occurrence, [])
+    assert [p["name"] for p in timing["phases"]] == [
+        "queued", "waiting for the KV cache"]  # fmt: skip
+    assert timing["to_first_token_ms"] is None
     # Two producer occurrences of P in B: the outgoing handoff (70) picks one;
     # a kv_both scheduler named by the join is a producer too.
     twice = [producer(b_i, 50, 65, 7), producer(b_i, 65, None, 9, role="both")]
@@ -2035,14 +2150,15 @@ def test_request_timeline_fields_come_from_the_summary_timelines(l1_run):
     assert run.features()["ttft"] == "not recorded in this run's captures"
 
 
-def test_page_keeps_labels_off_the_plots_and_shows_a_requests_own_endpoints(
+def test_page_keeps_labels_off_the_plots_and_explains_a_request(
     viewer_module, tmp_path
 ):
-    """The served page under the DOM stub, text measured: no lane or row label
-    reaches its plot, however long (a thread's name here); pairs are named by
-    their short labels; the request panel shows the request's two endpoints,
-    each with its busy and its posting threads, the rest folded, its interface
-    and its connections to the other endpoint, and says what the run lacks."""
+    """The served page under the DOM stub, text measured: no lane label of the
+    time panel reaches its plot, however long (a thread's name here); pairs
+    are named by their short labels; the request panel lays out the server's
+    analysis: headline figures, what stands out, the phases on one axis, the
+    two endpoints' figures side by side with their context, and what the run
+    lacks."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is not installed: the page's JavaScript cannot run here")
@@ -2052,27 +2168,19 @@ def test_page_keeps_labels_off_the_plots_and_shows_a_requests_own_endpoints(
     records = run.api_records(row["key"]["scheduler_process_id"],
                               row["key"]["request"], 0)  # fmt: skip
     ends = {entry["name"]: entry["id"] for entry in data["endpoints"]}
-    window = records["logical"]["spans"][0]
-
-    def strip(key, endpoint, engine, name, cpu):
-        return {"key": key, "endpoint": ends[endpoint], "engine_id": engine,
-                "process_role": "worker" if engine else "frontend", "name": name,
-                "label": f"{name} (1)", "identity": {"tid": 1},
-                "points": [{"t0": window["t0"] - 10**6, "t1": window["t1"] + 10**6,
-                            "cpu": cpu, "wait_share": 0.0}]}  # fmt: skip
-
+    window = records["analysis"]["window"]
+    long_name = "a-thread-with-a-very-long-name" * 4
+    strips = [
+        _strip("posting", ends["decode0"], "worker", "reader", 0.2, window),
+        _strip("busy", ends["decode0"], "worker", long_name, 0.5, window),
+        _strip("idle", ends["decode0"], "worker", "sleeper", 0.001, window),
+        _strip("api", ends["prefill0"], "frontend", "api", 0.3, window),
+    ]  # fmt: skip
+    run.all_thread_strips = strips
+    records["logical"], records["analysis"] = _explained(run, posting=["posting"])
     data["thread_strips"] = [
-        strip("posting", "decode0", "engine-d", "reader", 0.0),
-        strip("busy", "decode0", "engine-d", "a-thread-with-a-very-long-name" * 4,
-              0.5),
-        strip("idle", "decode0", "engine-d", "sleeper", 0.001),
-        strip("api", "prefill0", None, "api", 0.3),
-    ]  # fmt: skip
-    data["threads_sampled"] = [
-        {"endpoint": ends["decode0"], "pid": 100, "threads": 40},
-        {"endpoint": ends["prefill0"], "pid": 100, "threads": 9},
-    ]  # fmt: skip
-    records["logical"]["posting_strips"] = ["posting"]
+        {**strip, "engine_id": "engine-d" if strip["process_role"] == "worker"
+         else None} for strip in strips]  # fmt: skip
     payload = {"run": run.api_run(), "data": data, "config": run.api_config(),
                "records": records}  # fmt: skip
     out = subprocess.run(
@@ -2083,34 +2191,52 @@ def test_page_keeps_labels_off_the_plots_and_shows_a_requests_own_endpoints(
     assert out.returncode == 0, out.stdout + out.stderr
     report = json.loads(out.stdout)
     assert report["noJsError"] is True, report.get("error")
-    assert report["labelsDrawn"] > 20 and report["labelsOverPlot"] == []
+    assert report["labelsDrawn"] > 10 and report["labelsOverPlot"] == []
     label = data["pair_labels"]["engine-p→engine-d"]
     assert f">{label} · 1 · 0 open<" in report["pairButtons"].replace("</i>", ">")
-    rows = report["detailRows"]
     names = data["engine_labels"]
-    decode = rows.index(f"decode · {names['engine-d']} · decode0")
-    prefill = rows.index(f"prefill · {names['engine-p']} · prefill0")
-    assert rows[:2] == ["transfers", "KV wait · first token · decode"]
-    assert prefill < decode
-    assert rows[prefill + 1:decode] == [
-        "api (1) · API server", "8 more threads", "eth0 · received ↑ sent ↓",
-        f"TCP to {names['engine-d']} · RTT of 1 connection",
-    ]  # fmt: skip
-    assert rows[decode + 1:decode + 4] == [
-        "reader (1) · posted the transfer",
-        "a-thread-with-a-very-long-name" * 4 + " (1)", "38 more threads",
-    ]  # fmt: skip
-    assert "sleeper (1)" not in rows
-    assert rows[-1] == "not in this run"
-    assert report["detailNotes"][-1] == (
-        "transport counters (an L2 collector) · "
-        "eBPF TCP events (the observer's opt-in ebpf probe)")  # fmt: skip
+    analysis = records["analysis"]
+    text = report["panelText"]
+    assert report["panelTitle"].endswith(f"{label} · completed")
+    # headline figures, then every finding in the server's order
+    assert text[:2] == ["2 transfers", "0.80 ms"]
+    assert "its two endpoints" in text and "one host" in text
+    assert report["panelFindings"] == [
+        [f["level"], f["text"]] for f in analysis["findings"]]  # fmt: skip
+    # one waterfall row a phase, its bar inside the axis
+    assert [r[0] for r in report["panelPhases"]] == [
+        f"decode · {names['engine-d']}", "transfer"]  # fmt: skip
+    assert all(0 <= left <= 100 and left + width <= 100.0001
+               for left, width in report["panelBars"])  # fmt: skip
+    assert report["plotCoversSpans"] is True
+    # the two endpoints side by side: one row a figure, the posting thread
+    # first, a figure only one of them has is a dash at the other
+    head = text.index(f"prefill · {names['engine-p']}")
+    assert text[head:head + 4] == [
+        f"prefill · {names['engine-p']}", "prefill0",
+        f"decode · {names['engine-d']}", "decode0"]  # fmt: skip
+    rows = {r[0]: r[1:] for r in report["panelFigures"]}
+    assert list(rows)[:3] == ["thread that posted the transfer",
+                              "busiest other thread",
+                              "all sampled threads together"]  # fmt: skip
+    assert rows["thread that posted the transfer"] == [
+        "—", "20% of a CPU", "reader (1) · waiting for a CPU 0% of the time"]
+    assert rows["busiest other thread"] == [
+        "30% of a CPU", "api (1)", "50% of a CPU", f"{long_name} (1)"]
+    assert rows["retransmitted segments"] == ["2", "3"]
+    assert rows["largest RTT"] == ["120 µs", "250 µs"]
+    assert report["panelSparks"] >= 6
+    # the quiet thread is counted, never listed
+    assert "sleeper (1)" not in text
+    assert any("its 2 busiest of 3 sampled threads" in part for part in text)
+    assert text[-1] == ("not in this run: transport counters (an L2 collector) · "
+                        "eBPF TCP events (the observer's opt-in ebpf probe)")
 
 
 def test_page_shows_the_timeline_columns_axis_and_header(viewer_module, l1_run):
-    """The page plots a request's timeline phases inside its detail window,
-    sorts durations as numbers and lists a field as unavailable only when it
-    is."""
+    """The request panel's time axis contains the request's phases up to its
+    first token; the page sorts durations as numbers and lists a timeline
+    field as unavailable only when it is."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is not installed: the page's JavaScript cannot run here")
@@ -2127,13 +2253,19 @@ def test_page_shows_the_timeline_columns_axis_and_header(viewer_module, l1_run):
     data["requests"].append(copy)
     # The selected request is the records payload's own row ("logical").
     for row in [*data["requests"], records["logical"]]:
-        far = max((s["t1"] for s in row["spans"] if s.get("t1")), default=0) + 10**9
         row["timeline"] = {
             "available": True, "kv_wait_ms": 0.0, "admission_ms": 5.0,
             "decode_window_ms": 150.0, "ttft_ms": None, "prefill_ms": 3.0,
             "reasons": {"ttft_ms": "no API arrival or first token output recorded"},
-            "spans": [{"t0": far, "t1": far + 10**8, "kind": "decode"}],
         }  # fmt: skip
+    # A phase a second after the request's transfer, before its first token:
+    # the waterfall's axis reaches it.
+    analysis = records["analysis"]
+    far = max(t["t1"] for t in analysis["transfers"]) + 10**9
+    analysis["phases"].append({
+        "side": "decode", "engine": None, "name": "model step", "kind": "compute",
+        "t0": far, "t1": far + 10**8, "ms": 100.0, "note": None, "share": None})
+    analysis["first_token"] = far + 10**8
     for index, row in enumerate(data["requests"]):
         row["pair"] = "pair-A" if index % 2 == 0 else "pair-B"
         row["timeline"] = {**row["timeline"],
@@ -2149,7 +2281,8 @@ def test_page_shows_the_timeline_columns_axis_and_header(viewer_module, l1_run):
     )
     assert out.returncode == 0, out.stdout + out.stderr
     report = json.loads(out.stdout)
-    assert report["phaseCount"] == 1 and report["plotCoversPhases"] is True
+    assert report["phaseCount"] == len(analysis["phases"]) >= 2
+    assert report["plotCoversPhases"] is True
     assert report["numericSort"] == [2, 10, 100]
     # Availability is counted from the displayed rows: a measured zero KV wait
     # is present, a TTFT no row carries is listed as unavailable.

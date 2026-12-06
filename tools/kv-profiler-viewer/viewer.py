@@ -36,6 +36,13 @@ BIN_MS = 100
 # Thread strips the page gets of one sampled process: its busiest, and
 # every thread that posted a transfer.
 MAX_THREAD_STRIPS = 12
+# The request panel's rules for what stands out in a request.
+SATURATED_CPU = 0.85  # a thread at this share of one CPU is at its limit
+CPU_WAIT_SHARE = 0.10  # a posting thread waiting for a CPU this share of a sample
+QUIET_CPU = 0.01  # a thread under this share of a CPU is not listed
+DOMINANT_SHARE = 0.5  # the KV wait from this share of the time to first token
+SLOWER_THAN = 2.0  # a transfer or a pair this many times below its reference
+CONTEXT_SAMPLES = 8  # samples shown before and after a request's transfers
 GAUGE_FIELD = "registered_buffer_bytes"
 
 _PAGE = Path(__file__).resolve().parent / "viewer.html"
@@ -196,7 +203,7 @@ _CLOCK = {  # short UI labels derived from recorded roles only
 
 _COLLECTOR_KIND = {  # a collector series' source, as the page names it
     "transport_metrics": "TENT",
-    "transport_metrics_failures": "TENT failures",
+    "transport_metrics_failures": "TENT attempts",
     "nixl_telemetry": "NIXL",
     "nixl_telemetry_events": "NIXL events",
 }
@@ -628,7 +635,6 @@ class Run:
         stall = entry.get("stall") or {}
         intervals = entry.get("intervals_ns") or {}
         window = entry.get("decode_window") or {}
-        scheduler = entry.get("scheduler") or {}
         reasons = {}
         result = {
             "available": True,
@@ -679,31 +685,6 @@ class Run:
         else:
             result["prefill_basis"] = why
             reasons["prefill_ms"] = why
-        # Lane spans on the reference clock. Scheduler times are projected with
-        # the scheduler's clock, frontend times with the frontend's (api.source);
-        # a point that does not project is not drawn.
-        scheduler_clock = (self._source_clock(entry.get("source"))
-                           or self.process_clock.get(process_id))  # fmt: skip
-        frontend_clock = self._source_clock(api.get("source"))
-
-        def at(clock, value):
-            if value is None or clock is None:
-                return None
-            return self.project(clock, value)[0]
-
-        points = {
-            "load_prepared": at(scheduler_clock, scheduler.get("load_prepared_ns")),
-            "kv_received": at(scheduler_clock, scheduler.get("kv_received_ns")),
-            "first_token": at(frontend_clock, api.get("first_token_output_ns")),
-            "finished": at(frontend_clock, api.get("output_finished_ns")),
-        }
-        spans = []
-        for kind, a, b in (("waiting for KV", "load_prepared", "kv_received"),
-                           ("to first token", "kv_received", "first_token"),
-                           ("decode", "first_token", "finished")):  # fmt: skip
-            if points[a] is not None and points[b] is not None:
-                spans.append({"t0": points[a], "t1": points[b], "kind": kind})
-        result["spans"] = spans
         return result
 
     # ------------------------------------------------- layer rows (L2 / L3)
@@ -1945,6 +1926,10 @@ class Run:
                 series.setdefault(key, []).append({
                     "t": projected, "t0": projected_begin, "t1": projected,
                     "rtt_us": value, "incarnation": number,
+                    "cwnd_segments": reading("cwnd_segments"),
+                    "unacked_segments": reading("unacked_segments"),
+                    "lost_segments": reading("lost_segments"),
+                    "notsent_bytes": reading("notsent_bytes"),
                     "retrans_total": reading("total_retrans_segments"),
                     "sent_total": reading("bytes_sent"),
                     "received_total": reading("bytes_received"),
@@ -2691,21 +2676,6 @@ class Run:
         roles += ["producer"] if row.get("producer") else []
         roles += ["frontend"] if row.get("frontends") else []
         roles += list({part["role"] for part in row.get("others", [])})
-        # each operation draws at its own measured start and end
-        spans = [
-            {
-                "t0": transport["t0"],
-                "t1": transport["t1"],
-                "ms": (transport["duration_ns"] / 1e6
-                       if transport.get("duration_ns") else None),
-                "gbs": (round(transport["throughput"] / 1e9, 3)
-                        if transport.get("throughput") else None),
-                "state": transport.get("state"),
-                "key": transport["key"],
-            }
-            for transport in transports
-            if transport.get("t0") is not None
-        ]
         return {
             "key": {
                 "run": self.index,
@@ -2725,7 +2695,6 @@ class Run:
             "read_threads": sorted(tids),
             "transports": len(transports),
             "transport_keys": sorted(row.get("transport_keys", ())),
-            "spans": spans,
             "first_record": self._request_first_time(row),
             "arrive": arrival,
             "timeline": self._timeline_for(
@@ -3322,6 +3291,732 @@ class Run:
                 starts.sort()
         return binds
 
+    # ------------------------------------------------ one request, explained
+
+    def _entry_points(self, entry):
+        """A timeline entry's milestones on the reference clock: scheduler
+        times through the scheduler's clock, API times through the
+        frontend's; one that does not project is None."""
+        api = entry.get("api") or {}
+        scheduler = entry.get("scheduler") or {}
+        scheduler_clock = (self._source_clock(entry.get("source"))
+                           or self.process_clock.get(entry.get("process_id")))
+        frontend_clock = self._source_clock(api.get("source"))
+
+        def at(clock, value):
+            if value is None or clock is None:
+                return None
+            return self.project(clock, value)[0]
+
+        admissions = scheduler.get("admissions") or []
+        return {
+            "arrival": at(frontend_clock, api.get("arrival_ns")),
+            "queued": at(scheduler_clock, scheduler.get("queued_ns")),
+            "load_prepared": at(scheduler_clock,
+                                scheduler.get("load_prepared_ns")),
+            "kv_received": at(scheduler_clock, scheduler.get("kv_received_ns")),
+            "admitted": at(scheduler_clock,
+                           admissions[0].get("time_ns") if admissions else None),
+            "first_token": at(frontend_clock, api.get("first_token_output_ns")),
+            "finished": at(frontend_clock, api.get("output_finished_ns")),
+        }
+
+    def _entry_phases(self, entry, side):
+        """The consecutive phases of one node's timeline entry, each between
+        two of its recorded milestones (never estimated): a milestone that is
+        missing leaves its phases out."""
+        points = self._entry_points(entry)
+        stall = entry.get("stall") or {}
+        window = entry.get("decode_window") or {}
+        engine = entry.get("engine_id")
+        waits = points["load_prepared"] is not None
+        steps = stall.get("step_host_span_ns")
+        plan = [("API server to engine queue", "arrival", "queued", "queue", None)]
+        if waits:
+            plan += [
+                ("queued", "queued", "load_prepared", "queue", None),
+                ("waiting for the KV cache", "load_prepared", "kv_received",
+                 "kv", None),
+                ("KV received to scheduled", "kv_received", "admitted",
+                 "queue", None),
+            ]
+        else:
+            plan.append(("queued", "queued", "admitted", "queue", None))
+        phases = []
+        for name, begin, end, kind, note in plan:
+            self._phase(phases, side, engine, name, points[begin], points[end],
+                        kind, note)
+        admitted, first = points["admitted"], points["first_token"]
+        # one uninterrupted model step: it starts where the scheduler's
+        # hand-over to the step ends, and lasts its measured host span
+        single = (steps and not stall.get("between_steps_ns")
+                  and not stall.get("earlier_admissions_ns")
+                  and not stall.get("preempted_ns"))
+        if single and admitted is not None and first is not None:
+            begin = admitted + (stall.get("other_ns") or 0)
+            end = min(begin + steps, first)
+            self._phase(phases, side, engine, "scheduled to model step",
+                        admitted, begin, "queue", None)
+            self._phase(phases, side, engine,
+                        "model step" if waits else "prefill step",
+                        begin, end, "compute", None)
+            self._phase(phases, side, engine, "step end to first token out",
+                        end, first, "output", None)
+        else:
+            note = (f"model steps {self._ns_ms(steps)} ms" if steps else None)
+            self._phase(phases, side, engine, "scheduled to first token out",
+                        admitted, first, "compute", note)
+        tokens = window.get("tokens_after_first_output")
+        per_token = self._ns_ms(window.get("mean_time_per_token_after_first_ns"))
+        if tokens:
+            self._phase(
+                phases, side, engine, "decode", first, points["finished"],
+                "decode", f"{tokens} more tokens"
+                + (f", {per_token} ms per token" if per_token else ""))
+        else:
+            self._phase(phases, side, engine, "response end", first,
+                        points["finished"], "output", None)
+        return phases, points
+
+    @staticmethod
+    def _phase(phases, side, engine, name, begin, end, kind, note):
+        if begin is None or end is None or end < begin:
+            return
+        phases.append({
+            "side": side, "engine": engine, "name": name, "kind": kind,
+            "t0": begin, "t1": end, "ms": round((end - begin) / 1e6, 3),
+            "note": note,
+        })
+
+    def _request_phases(self, process_id, request, occurrence, transfers):
+        """Where a request's time went: its producer's phases, the hop to the
+        consumer and the consumer's phases on the reference clock, its
+        transfers among them, and each phase's share of the time from the
+        first of them to the consumer's first token."""
+        entry, why = self._consumer_timeline(process_id, request, occurrence)
+        if not self.timelines:
+            why = "the run's captures record no request timeline"
+        if entry is None:
+            phases, first_token, reason = [], None, why
+        else:
+            reason = None
+            phases, points = self._entry_phases(entry, "decode")
+            first_token = points["first_token"]
+            producer, _why = self._producer_timeline(
+                self._joins_for(process_id, request, occurrence))
+            if producer is not None:
+                before, sent = self._entry_phases(producer, "prefill")
+                left = sent["finished"] or sent["first_token"]
+                hop = []
+                cross = entry.get("cross_node") or {}
+                uncertainty = self._ns_ms(cross.get("uncertainty_ns"))
+                self._phase(
+                    hop, "between", None, "prefill response to decode request",
+                    left, points["arrival"], "hop",
+                    f"the two hosts' clocks align within {uncertainty} ms"
+                    if uncertainty else None)
+                phases = before + hop + phases
+        # a transfer inside the consumer's wait for the KV cache is a part of
+        # it, with the wait before it and after it; any other is placed by
+        # its own start
+        placed = sorted((t for t in transfers
+                         if t["t0"] is not None and t["t1"] is not None),
+                        key=lambda t: t["t0"])
+
+        def part(transfer):
+            return {
+                "side": "decode", "engine": None, "kind": "transfer",
+                "name": "transfer", "t0": transfer["t0"], "t1": transfer["t1"],
+                "ms": transfer["ms"] if transfer["ms"] is not None else round(
+                    (transfer["t1"] - transfer["t0"]) / 1e6, 3),
+                "note": None, "transfer": transfer["key"],
+            }
+
+        for wait in [phase for phase in phases if phase["kind"] == "kv"]:
+            inside = [t for t in placed
+                      if wait["t0"] <= t["t0"] and t["t1"] <= wait["t1"]]
+            if not inside:
+                continue
+            parts, cursor = [], wait["t0"]
+            for index, transfer in enumerate(inside):
+                self._phase(
+                    parts, "decode", None,
+                    "transfer done to next transfer" if index
+                    else "wait start to transfer", cursor, transfer["t0"],
+                    "gap", None)
+                parts.append(part(transfer))
+                cursor = max(cursor, transfer["t1"])
+                placed.remove(transfer)
+            self._phase(parts, "decode", None, "transfer done to KV received",
+                        cursor, wait["t1"], "gap", None)
+            for item in parts:
+                item["part"] = True
+            at = phases.index(wait) + 1
+            phases[at:at] = parts
+        for transfer in placed:
+            at = max((i for i, phase in enumerate(phases)
+                      if phase["t0"] <= transfer["t0"]), default=-1)
+            phases.insert(at + 1, part(transfer))
+        started = min((phase["t0"] for phase in phases), default=None)
+        total = (round((first_token - started) / 1e6, 3)
+                 if first_token is not None and started is not None
+                 and first_token > started else None)
+        for phase in phases:
+            phase["share"] = (
+                round(phase["ms"] / total, 4)
+                if total and phase["t1"] <= first_token else None)
+        return {
+            "phases": phases, "reason": reason, "t0": started,
+            "first_token": first_token, "to_first_token_ms": total,
+        }
+
+    @staticmethod
+    def _median(values):
+        values = sorted(v for v in values if v is not None)
+        if not values:
+            return None
+        half = len(values) // 2
+        return (values[half] if len(values) % 2
+                else (values[half - 1] + values[half]) / 2)
+
+    def _pair_hosts(self, pair):
+        """Whether a pair's endpoints are on one host ("same"), on several
+        ("different"), or unknown (None)."""
+        engines = set(pair.split("→", 1)) if pair and "→" in pair else set()
+        boots = {entry["boot_id"] for entry in self.endpoints
+                 if engines & set(entry["engines"])}
+        found = {engine for entry in self.endpoints
+                 for engine in entry["engines"]} & engines
+        if found != engines or not boots:
+            return None
+        return "same" if len(boots) == 1 else "different"
+
+    def _transfer_comparison(self, pair, own_keys, rates):
+        """This request's transfer rate next to its pair's other completed
+        transfers and to the run's fastest pair (medians of GB/s)."""
+        by_pair = {}
+        for transport in self.transports:
+            if (transport.get("pair") and transport.get("throughput")
+                    and transport["state"] == "completed"):
+                by_pair.setdefault(transport["pair"], []).append(transport)
+        medians = {
+            key: self._median([t["throughput"] / 1e9 for t in group])
+            for key, group in by_pair.items()
+        }
+        others = [t["throughput"] / 1e9 for t in by_pair.get(pair, [])
+                  if t["key"] not in own_keys]
+        fastest = max(medians, key=medians.get, default=None)
+        return {
+            "gbs": max(rates) if rates else None,
+            "pair_others": len(others),
+            "pair_median_gbs": self._median(others),
+            "pair_all_median_gbs": medians.get(pair),
+            "hosts": self._pair_hosts(pair),
+            "pairs": len(medians),
+            "fastest_pair": None if fastest is None or fastest == pair else {
+                "pair": fastest, "label": self._pair_display(fastest),
+                "median_gbs": medians[fastest],
+                "hosts": self._pair_hosts(fastest),
+            },
+        }
+
+    def _transfer_overlap(self, pair, own_keys, window):
+        """The other transfers in flight during this request's."""
+        producer, _, consumer = (pair or "→").partition("→")
+        counts = {"same_pair": 0, "same_consumer": 0, "same_producer": 0,
+                  "elsewhere": 0}
+        if window is None:
+            return counts
+        for transport in self.transports:
+            if (transport["key"] in own_keys or transport.get("t0") is None
+                    or transport.get("t1") is None
+                    or transport["t0"] >= window[1]
+                    or transport["t1"] <= window[0]):
+                continue
+            other = transport.get("pair") or "→"
+            source, _, sink = other.partition("→")
+            if pair and other == pair:
+                counts["same_pair"] += 1
+            elif consumer and sink == consumer:
+                counts["same_consumer"] += 1
+            elif producer and source == producer:
+                counts["same_producer"] += 1
+            else:
+                counts["elsewhere"] += 1
+        return counts
+
+    @staticmethod
+    def _figure(key, group, name, value, unit, **more):
+        return {"key": key, "group": group, "name": name, "value": value,
+                "unit": unit, "level": None, "detail": None, "context": [],
+                **more}
+
+    @staticmethod
+    def _within(begin, end, window):
+        return (begin is not None and end is not None
+                and begin < window[1] and end > window[0])
+
+    def _endpoint_figures(self, endpoint, other, window, around, posting):
+        """What one endpoint's sampled sources showed over the samples that
+        overlap a window, with the samples around it as context: the figures
+        of the request panel, the endpoint's threads and its connections to
+        the other endpoint. A sample is as long as the observer's interval:
+        its values include everything the endpoint did in it."""
+        figures, lengths = [], []
+        own = endpoint["id"]
+
+        def context(points, value, begin="t0", end="t1"):
+            return [
+                [point[begin], point[end], value(point)]
+                for point in points
+                if self._within(point.get(begin), point.get(end), around)
+                and value(point) is not None
+            ]
+
+        def during(points, begin="t0", end="t1"):
+            found = [point for point in points
+                     if self._within(point.get(begin), point.get(end), window)]
+            lengths.extend(point[end] - point[begin] for point in found)
+            return found
+
+        threads = []
+        for strip in self.all_thread_strips:
+            if strip.get("endpoint") != own:
+                continue
+            points = [p for p in during(strip["points"])
+                      if p["cpu"] is not None]
+            if not points:
+                continue
+            waits = [p["wait_share"] for p in points
+                     if p["wait_share"] is not None]
+            threads.append({
+                "key": strip["key"], "label": strip["label"],
+                "process": strip.get("process_role"),
+                "posted": strip["key"] in posting,
+                "cpu": max(p["cpu"] for p in points),
+                "mean": sum(p["cpu"] for p in points) / len(points),
+                "wait": max(waits) if waits else None,
+                "strip": strip,
+            })
+        threads.sort(key=lambda t: (-t["posted"], -t["cpu"]))
+        for thread in threads:
+            if not thread["posted"]:
+                continue
+            figure = self._figure(
+                "posting", "CPU", "thread that posted the transfer",
+                thread["cpu"], "cpu", label=thread["label"],
+                detail=("waiting for a CPU "
+                        f"{round(thread['wait'] * 100)}% of the time"
+                        if thread["wait"] is not None else None),
+                context=context(thread["strip"]["points"],
+                                lambda p: p["cpu"]), scale=1.0)
+            if thread["cpu"] >= SATURATED_CPU:
+                figure["level"] = "bad"
+            elif (thread["wait"] or 0) >= CPU_WAIT_SHARE:
+                figure["level"] = "warn"
+            figures.append(figure)
+            break
+        rest = sorted((t for t in threads if not t["posted"]),
+                      key=lambda t: -t["cpu"])
+        if rest:
+            top = rest[0]
+            figures.append(self._figure(
+                "busiest", "CPU", "busiest other thread", top["cpu"], "cpu",
+                label=top["label"], scale=1.0,
+                level="bad" if top["cpu"] >= SATURATED_CPU else None,
+                context=context(top["strip"]["points"], lambda p: p["cpu"])))
+        if threads:
+            figures.append(self._figure(
+                "cpu_total", "CPU", "all sampled threads together",
+                sum(t["mean"] for t in threads), "cpus",
+                detail=f"{len(threads)} threads"))
+        for series in self.netdev_series:
+            if series["endpoint"] != own:
+                continue
+            points = during(series["points"])
+            if not points:
+                continue
+            peak = max((max(p["rx_bytes_per_s"] or 0, p["tx_bytes_per_s"] or 0)
+                        for p in series["points"]), default=0) or 1
+            for key, name, column in (
+                ("received", "received", "rx_bytes_per_s"),
+                ("sent", "sent", "tx_bytes_per_s"),
+            ):
+                values = [p[column] for p in points if p[column] is not None]
+                figures.append(self._figure(
+                    f"{series['interface']}_{key}",
+                    f"interface {series['interface']}", name,
+                    max(values) if values else None, "bytes_per_s",
+                    scale=peak, peak=max(
+                        (p[column] or 0 for p in series["points"]), default=None),
+                    context=context(
+                        series["points"], lambda p, column=column: p[column])))
+            bad = sum((p.get("errors") or 0) + (p.get("dropped") or 0)
+                      for p in points)
+            figures.append(self._figure(
+                f"{series['interface']}_errors",
+                f"interface {series['interface']}", "errors and drops", bad,
+                "count",
+                level="bad" if bad else None))
+        sockets = [
+            series for series in self.rtt_series
+            if series["endpoint"] == own and not series["listening"]
+            and other is not None and series["peer_endpoint"] == other["id"]
+        ]
+        connections = []
+        ticks = {}
+        for series in sockets:
+            points = during(series["points"], "since", "t")
+            moved = [(p["sent_bytes_per_s"] or 0) + (p["received_bytes_per_s"]
+                                                    or 0) for p in points]
+            rtts = [p["rtt_us"] for p in points if p["rtt_us"] is not None]
+            windows = [p["cwnd_segments"] for p in points
+                       if p.get("cwnd_segments") is not None]
+            if points:
+                connections.append({
+                    "label": series["label"],
+                    "sent_bytes_per_s": max(
+                        p["sent_bytes_per_s"] or 0 for p in points),
+                    "received_bytes_per_s": max(
+                        p["received_bytes_per_s"] or 0 for p in points),
+                    "rtt_us": max(rtts) if rtts else None,
+                    "retransmits": sum(p["retransmits"] or 0 for p in points),
+                    "cwnd_segments": min(windows) if windows else None,
+                    "moved": max(moved, default=0),
+                    "active": any(moved),
+                })
+            for point in series["points"]:
+                if not self._within(point.get("since"), point.get("t"), around):
+                    continue
+                # the observer reads all of an endpoint's sockets in one
+                # pass: the samples of one pass share a tick
+                tick = ticks.setdefault(round(point["t"] / 5e7), {
+                    "since": point["since"], "t": point["t"], "rtt_us": None,
+                    "retransmits": 0, "bytes_per_s": 0.0})
+                tick["since"] = min(tick["since"], point["since"])
+                tick["t"] = max(tick["t"], point["t"])
+                if point["rtt_us"] is not None:
+                    tick["rtt_us"] = max(tick["rtt_us"] or 0, point["rtt_us"])
+                tick["retransmits"] += point["retransmits"] or 0
+                tick["bytes_per_s"] += ((point["sent_bytes_per_s"] or 0)
+                                        + (point["received_bytes_per_s"] or 0))
+        passes = [ticks[tick] for tick in sorted(ticks)]
+        if connections:
+            active = [c for c in connections if c["active"]]
+            used = active or connections
+            name = "TCP connections to the other endpoint"
+            figures.append(self._figure(
+                "tcp_bytes", name, "bytes both ways",
+                max((p["bytes_per_s"] for p in during(passes, "since", "t")),
+                    default=None), "bytes_per_s",
+                detail=(f"{len(active)} of {len(connections)} connections "
+                        "carried bytes"),
+                context=context(passes, lambda p: p["bytes_per_s"],
+                                "since", "t")))
+            retransmitted = sum(c["retransmits"] for c in connections)
+            figures.append(self._figure(
+                "tcp_retransmits", name, "retransmitted segments",
+                retransmitted, "segments",
+                level="bad" if retransmitted else None,
+                context=context(passes, lambda p: p["retransmits"],
+                                "since", "t")))
+            rtts = [c["rtt_us"] for c in used if c["rtt_us"] is not None]
+            figures.append(self._figure(
+                "tcp_rtt", name, "largest RTT",
+                max(rtts) if rtts else None, "us",
+                context=context(passes, lambda p: p["rtt_us"], "since", "t")))
+            # the congestion window limits the end that sends
+            most = max(used, key=lambda c: c["moved"])
+            if most["sent_bytes_per_s"] >= most["received_bytes_per_s"]:
+                figures.append(self._figure(
+                    "tcp_cwnd", name, "congestion window of the busiest "
+                    "connection", most["cwnd_segments"], "segments",
+                    detail=most["label"].split(" · ")[0]))
+        elif self.rtt_series and endpoint["observed"] and other is not None:
+            figures.append(self._figure(
+                "tcp_bytes", "TCP connections to the other endpoint",
+                "bytes both ways", None, "bytes_per_s",
+                detail="no connection to it was sampled here"))
+        irqs, last = [], None
+        for point in self.irq_lane:
+            if point.get("endpoint_id") != own or point.get("t") is None:
+                continue
+            if last is not None:
+                irqs.append({"t0": last, "t1": point["t"],
+                             "net_rx_per_s": point.get("net_rx_per_s")})
+            last = point["t"]
+        points = [p for p in during(irqs) if p["net_rx_per_s"] is not None]
+        if points:
+            figures.append(self._figure(
+                "softirq", "host", "network receive softirqs",
+                max(p["net_rx_per_s"] for p in points), "per_s",
+                context=context(irqs, lambda p: p["net_rx_per_s"])))
+        for series in self.collector_series:
+            if series["endpoint"] != own:
+                continue
+            spans = [
+                {**point, "t0": point["t"] - point["interval_ns"],
+                 "t1": point["t"]}
+                for point in series["points"]
+                if point.get("t") is not None and point.get("interval_ns")
+            ]
+            names = sorted({name for point in during(spans)
+                            for name in point["rates"]})
+            for name in names:
+                def rate(point, name=name):
+                    return (point["rates"].get(name) or {}).get("rate")
+
+                values = [rate(p) for p in during(spans)
+                          if rate(p) is not None]
+                unit = next(((p["rates"].get(name) or {}).get("unit")
+                             for p in spans if name in p["rates"]), None)
+                figures.append(self._figure(
+                    f"collector:{series['kind']}:{name}",
+                    "transport counters · " + " · ".join(
+                        series["label"].split(" · ")[1:]), name,
+                    max(values) if values else None,
+                    "bytes_per_s" if unit == "bytes" else "per_s",
+                    context=context(spans, rate)))
+        return {
+            "id": own, "label": endpoint["label"], "name": endpoint["name"],
+            "role": endpoint["role"], "observed": endpoint["observed"],
+            "figures": figures,
+            "sample_ms": (round(self._median(lengths) / 1e6, 1)
+                          if lengths else None),
+            "threads": [
+                {name: thread[name] for name in
+                 ("label", "process", "posted", "cpu", "wait")}
+                for thread in threads if thread["posted"]
+                or thread["cpu"] >= QUIET_CPU
+            ][:MAX_THREAD_STRIPS * 2],
+            "threads_sampled": len(threads),
+            "connections": sorted(connections, key=lambda c: -c["moved"]),
+        }
+
+    def _request_findings(self, logical, timing, compare, overlap, ends,
+                          window):
+        """What stands out in one request, each line from one stated rule
+        over the figures the panel shows; nothing here is a cause."""
+        found = []
+
+        def say(level, text):
+            found.append({"level": level, "text": text})
+
+        def ms(value):
+            return (f"{value / 1000:.2f} s" if value >= 1000
+                    else f"{value:.1f} ms" if value >= 10 else f"{value:.2f} ms")
+
+        def rate(value):
+            return (f"{value:.2f} GB/s" if value >= 1
+                    else f"{value * 1000:.0f} MB/s")
+
+        def usec(value):
+            return ms(value / 1000) if value >= 1000 else f"{value:.0f} µs"
+
+        if logical["state"] != "completed":
+            say("bad", f"The request's transfers are {logical['state']}"
+                + (f": {'; '.join(map(str, logical['failures']))}."
+                   if logical.get("failures") else "."))
+        total = timing["to_first_token_ms"]
+        measured = [p for p in timing["phases"] if p["share"] is not None
+                    and p["kind"] != "transfer" and not p.get("part")]
+        waits = [p for p in measured if p["kind"] == "kv"]
+        transfer_ms = sum(p["ms"] for p in timing["phases"]
+                          if p["kind"] == "transfer")
+        if total and waits:
+            wait_ms = sum(p["ms"] for p in waits)
+            share = wait_ms / total
+            say("bad" if share >= DOMINANT_SHARE else "info",
+                f"Waiting for the KV cache is {round(share * 100)}% of the "
+                f"time to first token ({ms(wait_ms)} of {ms(total)})"
+                + (f"; the transfer itself is {ms(transfer_ms)} of it."
+                   if transfer_ms else "."))
+            if share < DOMINANT_SHARE and measured:
+                top = max(measured, key=lambda p: p["ms"])
+                where = ("between the two" if top["side"] == "between"
+                         else f"on the {top['side']} side")
+                say("info", f"The longest phase is \"{top['name']}\" {where} "
+                    f"({ms(top['ms'])}, "
+                    f"{round(top['share'] * 100)}%).")
+        elif timing["reason"]:
+            say("info", f"No phase breakdown: {timing['reason']}.")
+        gbs, median = compare["gbs"], compare["pair_median_gbs"]
+        if gbs and median and compare["pair_others"] >= 2:
+            ratio = median / gbs
+            if ratio >= SLOWER_THAN:
+                say("warn", f"The transfer ran at {rate(gbs)}, {ratio:.1f}× "
+                    f"below the median of its pair's {compare['pair_others']} "
+                    f"other transfers ({rate(median)}).")
+            else:
+                say("info", f"The transfer ran at {rate(gbs)}, in line with "
+                    f"its pair's {compare['pair_others']} other transfers "
+                    f"(median {rate(median)}).")
+        fastest, own = compare["fastest_pair"], compare["pair_all_median_gbs"]
+        if fastest and own and fastest["median_gbs"] / own >= SLOWER_THAN:
+            where = {"same": "on one host", "different": "on different hosts"}
+            hosts = ""
+            if compare["hosts"] and fastest["hosts"]:
+                hosts = (f" This pair's endpoints are {where[compare['hosts']]}"
+                         f", that pair's {where[fastest['hosts']]}.")
+            say("warn", f"The pair is slow in this run: its median is "
+                f"{rate(own)}, {fastest['median_gbs'] / own:.0f}× below "
+                f"{fastest['label']} ({rate(fastest['median_gbs'])})." + hosts)
+        figures = {(end["label"], figure["key"]): figure
+                   for end in ends for figure in end["figures"]}
+
+        def worst(key):
+            values = [(figure["value"], label)
+                      for (label, name), figure in figures.items()
+                      if name == key and figure["value"] is not None]
+            return max(values, default=(None, None))
+
+        retransmitted, _ = worst("tcp_retransmits")
+        rtt, _ = worst("tcp_rtt")
+        if retransmitted is not None:
+            tail = f" (largest RTT {usec(rtt)})." if rtt is not None else "."
+            if retransmitted:
+                say("bad", f"TCP retransmitted {retransmitted} segments on the "
+                    "connections between the two endpoints in the samples "
+                    "that overlap the transfer" + tail)
+            else:
+                say("ok", "No TCP segment was retransmitted between the two "
+                    "endpoints in the samples that overlap the transfer" + tail)
+        threads = [(figure["value"], figure.get("label"), label)
+                   for (label, name), figure in figures.items()
+                   if name in ("posting", "busiest")
+                   and figure["value"] is not None]
+        for cpu, thread, label in sorted(threads, reverse=True):
+            if cpu >= SATURATED_CPU:
+                say("bad", f"{thread} at {label} used {round(cpu * 100)}% of a "
+                    "CPU in a sample that overlaps the transfer: a thread at "
+                    "its limit.")
+        if threads and max(threads)[0] < SATURATED_CPU:
+            cpu, thread, label = max(threads)
+            say("ok", "No sampled thread was near a full CPU (the busiest: "
+                f"{thread} at {label}, {round(cpu * 100)}%).")
+        for (label, name), figure in figures.items():
+            if name == "posting" and figure["level"] == "warn":
+                say("warn", f"The posting thread at {label} was "
+                    f"{figure['detail']}.")
+            if name.endswith("_errors") and figure["value"]:
+                say("bad", f"{figure['group']} at {label}: {figure['value']} "
+                    "errors and drops in the samples that overlap the "
+                    "transfer.")
+        others = sum(overlap.values())
+        if window is not None:
+            if others:
+                parts = [f"{count} {text}" for count, text in (
+                    (overlap["same_pair"], "of the same pair"),
+                    (overlap["same_consumer"], "to the same decode engine"),
+                    (overlap["same_producer"], "from the same prefill engine"),
+                    (overlap["elsewhere"], "between other engines"),
+                ) if count]
+                say("warn" if overlap["same_pair"] + overlap["same_consumer"]
+                    + overlap["same_producer"] else "info",
+                    f"{others} other transfer{'s' if others > 1 else ''} "
+                    f"in flight during it: {', '.join(parts)}.")
+            else:
+                say("ok", "No other transfer was in flight during it.")
+        if not any(end["observed"] for end in ends):
+            say("info", "Threads, interfaces and TCP connections were not "
+                "recorded: no endpoint observer (L3) ran at its endpoints.")
+        elif window is not None:
+            sample = max((end["sample_ms"] or 0 for end in ends), default=0)
+            span = (window[1] - window[0]) / 1e6
+            if sample > span:
+                say("info", f"A sample is {ms(sample)} long and the transfer "
+                    f"{ms(span)}: the sampled figures include what else the "
+                    "endpoints did in the sample.")
+        order = {"bad": 0, "warn": 1, "ok": 2, "info": 3}
+        return sorted(found, key=lambda item: order[item["level"]])
+
+    def _request_analysis(self, tag, row, logical):
+        """One request explained from its own records: where its time went,
+        its transfers next to the run's, what its two endpoints showed while
+        they ran, and what stands out."""
+        transfers = []
+        for transport in row.get("transports", []):
+            share = (transport.get("member_shares") or {}).get(tag[1])
+            size = share[0] if share else transport.get("bytes")
+            count = share[1] if share else transport.get("descriptors")
+            transfers.append({
+                "key": transport["key"], "t0": transport.get("t0"),
+                "t1": transport.get("t1"), "state": transport.get("state"),
+                "ms": (round(transport["duration_ns"] / 1e6, 3)
+                       if transport.get("duration_ns") else None),
+                "mib": None if size is None else round(size / 2 ** 20, 3),
+                "descriptors": count,
+                "gbs": (round(transport["throughput"] / 1e9, 3)
+                        if transport.get("throughput") else None),
+                "prep_ms": self._ns_ms(transport.get("prep_to_post_ns")),
+                "thread": (f"{transport.get('thread_name') or '?'} "
+                           f"({transport['thread']})"
+                           if transport.get("thread") is not None else None),
+                "batch": bool(transport.get("mooncake")),
+            })
+        timing = self._request_phases(*tag, transfers)
+        spans = [(t["t0"], t["t1"]) for t in transfers
+                 if t["t0"] is not None and t["t1"] is not None]
+        basis = "transfer"
+        if not spans:
+            # no measured transfer: the consumer's wait for the KV cache
+            spans = [(p["t0"], p["t1"]) for p in timing["phases"]
+                     if p["kind"] == "kv"]
+            basis = "KV wait"
+        window = ((min(s[0] for s in spans), max(s[1] for s in spans))
+                  if spans else None)
+        pair = logical["pair"]
+        own_keys = {t["key"] for t in transfers}
+        compare = self._transfer_comparison(pair, own_keys, logical["gbs"])
+        overlap = self._transfer_overlap(pair, own_keys, window)
+        engines = pair.split("→", 1) if pair and "→" in pair else []
+        ends = []
+        for engine in engines:
+            for endpoint in self.endpoints:
+                if engine in endpoint["engines"] and endpoint not in ends:
+                    ends.append(endpoint)
+        figures = []
+        if window is not None:
+            lengths = [p["t1"] - p["t0"] for strip in self.all_thread_strips
+                       for p in strip["points"][:4] if p["t0"] is not None]
+            lengths += [p["t1"] - p["t0"] for series in self.netdev_series
+                        for p in series["points"][:4]]
+            lengths += [p["interval_ns"] for series in self.collector_series
+                        for p in series["points"][:4] if p.get("interval_ns")]
+            pad = max(CONTEXT_SAMPLES * (self._median(lengths) or 0),
+                      2 * (window[1] - window[0]))
+            around = (window[0] - pad, window[1] + pad)
+            posting = set(logical["posting_strips"])
+            for endpoint in ends:
+                other = next((e for e in ends if e is not endpoint), None)
+                figures.append({
+                    "side": ("prefill" if engines[0] in endpoint["engines"]
+                             else "decode"),
+                    **self._endpoint_figures(
+                        endpoint, other, window, around, posting)})
+        else:
+            around = None
+        # a phase its timeline entry did not name (a transfer, a part of the
+        # KV wait) is its side's engine of the pair
+        sides = dict(zip(("prefill", "decode"), engines))
+        for phase in timing["phases"]:
+            engine = phase["engine"] or sides.get(phase["side"])
+            if engine:
+                phase["label"] = _label_of(engine, self.registry)
+        return {
+            **timing,
+            "transfers": transfers,
+            "window": window, "window_basis": basis, "around": around,
+            "compare": compare, "overlap": overlap,
+            "endpoints": figures,
+            "findings": self._request_findings(
+                logical, timing, compare, overlap, figures, window),
+            "rules": {
+                "saturated_cpu": SATURATED_CPU, "cpu_wait": CPU_WAIT_SHARE,
+                "dominant_share": DOMINANT_SHARE, "slower_than": SLOWER_THAN,
+            },
+        }
+
     def api_records(self, scheduler_process_id, request, occurrence):
         """Every record joined to one logical request; real provenance."""
         tag = (scheduler_process_id, request, occurrence)
@@ -3497,6 +4192,7 @@ class Run:
                         "raw": event,
                     })
         records.sort(key=lambda r: (r["t"] if r["t"] is not None else 0))
+        logical = self._request_row(tag, row)
         return {
             "key": {
                 "run": self.index,
@@ -3504,7 +4200,8 @@ class Run:
                 "request": request,
                 "occurrence": occurrence,
             },
-            "logical": self._request_row(tag, row),
+            "logical": logical,
+            "analysis": self._request_analysis(tag, row, logical),
             "records": records,
         }
 

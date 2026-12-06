@@ -180,21 +180,49 @@ request's transfers, when there is exactly one; otherwise that of the sampled
 connections between the request's two endpoints while its transfers ran,
 marked `pair`: concurrent requests of the pair share those connections.
 
-The **request** panel opens on a row or a dot. Under the request's transfers
-and its phases it has one section per endpoint of the request (a pod, a
-container or a host: one network namespace), with what was recorded there:
+The **request** panel opens on a row or a dot. It explains the request from
+its own records, top to bottom:
 
-- the threads that were busy during the request (2% of a CPU or more in a
-  sampled interval) and the thread that posted the transfer, by the name the
-  recorder or the kernel gives them; the other sampled threads are counted in
-  one line;
-- each observed interface, received bytes above the middle and sent below;
-- the sampled TCP connections to the request's other endpoint: their RTT, red
-  where segments were retransmitted;
-- the L2 collector's series of that endpoint.
+- **Headline figures.** The time to first token, the wait for the KV cache and
+  its share of that time, the transfer's duration, size and rate beside the
+  median of its pair's other transfers, and whether its two endpoints are on
+  one host.
+- **What stands out.** One line per rule, the worst first. A line states what
+  was measured, never a cause:
 
-Pointing at a bar shows its values. The last line names what the run did not
-record. The **records** panel lists every record joined to the request.
+    | Line | Rule |
+    |---|---|
+    | KV wait share | Red when the wait for the KV cache is half of the time to first token or more. |
+    | Transfer against its pair | A warning when its rate is 2× or more below the median of its pair's other transfers (two at least). |
+    | Pair against the run | A warning when the pair's median rate is 2× or more below the run's fastest pair, with where each pair's endpoints are. |
+    | TCP | Red when the connections between the two endpoints retransmitted segments in the samples that overlap the transfer. |
+    | CPU | Red for a sampled thread at 85% of a CPU or more; a warning when the posting thread waited for a CPU 10% of a sample or more. |
+    | Interface | Red for errors or drops. |
+    | Other transfers | The transfers in flight during this one, by what they share with it. |
+
+- **Where the time went.** Every phase between two recorded times, on one time
+  axis: the prefill side, the hop to the decode side, the decode side. A
+  transfer inside the wait for the KV cache is a part of it, with the wait
+  before and after it. Each row has its start, its duration and its share of
+  the time to first token; pointing at a row says what it measures. The axis
+  ends shortly after the first token, so a long decode is cut.
+- **What its two endpoints showed.** One column per endpoint of the request (a
+  pod, a container or a host: one network namespace), one row per figure:
+  the thread that posted the transfer and the busiest other one, each
+  observed interface, the TCP connections between the two endpoints, the
+  host's network softirqs, and the L2 collector's counters. A figure is the
+  largest value over the samples that overlap the transfer. The bars beside
+  it are the samples around the transfer, those that overlap it highlighted.
+  The threads and connections behind the figures are listed underneath,
+  folded.
+
+!!! note
+    A sample is as long as the observer's `interval_s` and holds everything
+    the endpoint did in it. When a transfer is shorter than a sample, the
+    endpoint figures describe the sample, and the panel says so.
+
+The last line names what the run did not record. The **records** panel lists
+every record joined to the request.
 
 The **transport** panel lists each worker's entries:
 

@@ -25,7 +25,7 @@ function fakeElement(id) {
     remove() {},
     classList: { contains() { return false; }, add() {}, remove() {} },
   };
-  if (id === "cv" || id === "dv") {
+  if (id === "cv") {
     el.width = 0; el.height = 0;
     // a canvas that measures text (a fixed width a character) and remembers
     // what the latest drawing wrote, where and how aligned
@@ -165,17 +165,30 @@ try {
     await new Promise(r => setTimeout(r, 20));
     report.dotClickSelected =
       document.getElementById("dtitle").textContent.includes("·");
-    // no label reaches a plot: a left-aligned text that starts in a canvas's
-    // label gutter ends in it (an endpoint's heading row has no plot)
-    const over = (texts, edge, heading) => texts.filter(t =>
-      t.align === "left" && t.x < edge - 1 && !heading(t)
-      && t.x + textWidth(t.text) > edge + 0.5);
-    const panel = dv._g;
-    report.labelsOverPlot = over(drawn.cv, LBL, () => false).concat(
-      over(drawn.dv, panel.LB, t => !!(panel.rows[Math.floor(t.y / panel.RH)] || {}).head));
-    report.labelsDrawn = drawn.cv.length + drawn.dv.length;
-    report.detailRows = panel.rows.map(row => row.head || row.name);
-    report.detailNotes = panel.rows.map(row => row.note || null);
+    // no label reaches the time panel's plot: a left-aligned text that starts
+    // in the label gutter ends in it
+    report.labelsOverPlot = drawn.cv.filter(t =>
+      t.align === "left" && t.x < LBL - 1
+      && t.x + textWidth(t.text) > LBL + 0.5);
+    report.labelsDrawn = drawn.cv.length;
+    // the request panel, as the page wrote it: its text by section
+    const panel = document.getElementById("detail").innerHTML;
+    const text = html => html.replace(/<title>[^<]*<\\/title>/g, "")
+      .replace(/<[^>]+>/g, "\\n").split("\\n").map(part => part.trim())
+      .filter(Boolean).map(part => part.replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'"));
+    report.panelText = text(panel);
+    report.panelTitle = document.getElementById("dtitle").textContent;
+    report.panelFindings = [...panel.matchAll(/<li class="([a-z]+)">([^<]*)<\\/li>/g)]
+      .map(match => [match[1], text(match[2])[0]]);
+    report.panelPhases = [...panel.matchAll(/<tr class="[^"]*" title="[^"]*">([\\s\\S]*?)<\\/tr>/g)]
+      .map(match => text(match[1]));
+    report.panelBars = [...panel.matchAll(/<span class="[a-z]*" style="left:([0-9.]+)%;width:([0-9.]+)%/g)]
+      .map(match => [+match[1], +match[2]]);
+    report.panelFigures = [...panel.matchAll(/<tr><td class="l name">([\\s\\S]*?)<\\/tr>/g)]
+      .map(match => text(match[1]));
+    report.panelSparks = (panel.match(/<svg class="spark"/g) || []).length;
     report.pairButtons = document.getElementById("pairs").innerHTML;
     // clicking the second of two equal-duration operations must select the
     // request that carries exactly that dot's transport key, with that
@@ -190,7 +203,7 @@ try {
       // request is asserted through the drawn span endpoints
       report.secondDotT = second.t;
       report.selectedKeyMatch = (sel.transport_keys || []).includes(second.key);
-      const span = (sel.spans || []).find(s => s.key === second.key);
+      const span = ANALYSIS.transfers.find(s => s.key === second.key);
       report.selectedSpanStartsAtDot = !!span && span.t0 === second.t;
       report.selectedTitle = document.getElementById("dtitle").textContent;
     }
@@ -205,19 +218,17 @@ try {
     } else {
       report.recordExpanded = false;
     }
-    // the plotted window must contain every measured operation endpoint of
-    // the selected request
-    const detailWindow = (typeof window !== "undefined" && window.__detail)
-      || { t0: view[0], t1: view[1] };
-    report.plotCoversSpans = (sel.spans || []).every(s =>
+    // the waterfall's axis contains every measured transfer of the selected
+    // request and every phase that ends by its first token
+    const detailWindow = window.__detail || { t0: view[0], t1: view[0] };
+    report.plotCoversSpans = ANALYSIS.transfers.every(s =>
       s.t0 == null || s.t1 == null ||
       (detailWindow.t0 <= s.t0 && s.t1 <= detailWindow.t1));
     report.plotWindow = detailWindow;
-    // the compute timeline's phases are inside the plotted window too
-    const phases = ((sel.timeline || {}).available && sel.timeline.spans) || [];
-    report.phaseCount = phases.length;
-    report.plotCoversPhases = phases.every(s =>
-      detailWindow.t0 <= s.t0 && s.t1 <= detailWindow.t1);
+    report.phaseCount = ANALYSIS.phases.length;
+    report.plotCoversPhases = ANALYSIS.phases.every(s =>
+      (ANALYSIS.first_token != null && s.t1 > ANALYSIS.first_token)
+      || (detailWindow.t0 <= s.t0 && s.t1 <= detailWindow.t1));
     // durations sort as numbers, not as text
     report.numericSort = [100, 2, 10].sort(cmpSort);
     report.header = document.getElementById("runkv").innerHTML;

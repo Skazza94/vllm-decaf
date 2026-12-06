@@ -11,7 +11,7 @@
   --bg: #f4f5f7; --panel: #ffffff; --line: #e1e4ea; --fg: #1c2230; --muted: #687285;
   --queue: #c9ced8; --prefill: #7b6ad8; --prep: #e0a030; --flight: #2f6fdb; --slow: #c8374a;
   --notify: #8aa0c4; --wait: rgba(200, 55, 74, 0.22); --decode: #1f9d8f; --sel: rgba(47, 111, 219, 0.16);
-  --grid: rgba(28, 34, 48, 0.07); --accent: #2f6fdb; --absent: #9aa2b2;
+  --grid: rgba(28, 34, 48, 0.07); --accent: #2f6fdb; --absent: #9aa2b2; --kvwait: #e39aa4;
   --c0: #2f6fdb; --c1: #c8374a; --c2: #1f9d8f; --c3: #b86e00;
   --font-ui: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-data: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
@@ -22,7 +22,7 @@
     --bg: #0f131a; --panel: #161c26; --line: #283142; --fg: #e4e9f2; --muted: #95a1b6;
     --queue: #3a4356; --prefill: #9a8cf0; --prep: #f0b450; --flight: #6ea0ff; --slow: #ff6b7d;
     --notify: #6f86ad; --wait: rgba(255, 107, 125, 0.25); --decode: #3cc7b8; --sel: rgba(110, 160, 255, 0.18);
-    --grid: rgba(228, 233, 242, 0.07); --accent: #6ea0ff; --absent: #6b7688;
+    --grid: rgba(228, 233, 242, 0.07); --accent: #6ea0ff; --absent: #6b7688; --kvwait: #a34b58;
     --c0: #6ea0ff; --c1: #ff6b7d; --c2: #3cc7b8; --c3: #f0a640; color-scheme: dark;
   }
 }
@@ -60,8 +60,58 @@ td.na { color: var(--absent); }
 td .uc { color: var(--absent); font-size: 0.85em; font-style: italic; }
 td .bar { display: inline-block; height: 7px; border-radius: 2px; background: var(--muted); opacity: .5; vertical-align: middle; margin-right: 4px; }
 td .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
-.detail { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 10px; }
-@media (max-width: 1100px) { .detail { grid-template-columns: minmax(0, 1fr); } }
+.req { padding: 10px 12px 12px; display: grid; gap: 10px; }
+.req h3 { margin: 6px 0 0; font-size: 12px; font-weight: 650; }
+.req h3 .lbl { font-weight: 400; margin-left: 8px; }
+.req .none { color: var(--absent); font: 11.5px var(--font-data); }
+.req .scroll { overflow-x: auto; }
+.req th { position: static; cursor: default; }
+.ends th { text-transform: none; letter-spacing: 0; font-size: 11.5px; color: var(--fg); }
+.ends th .lbl { font-weight: 400; margin-left: 6px; }
+.req tbody tr { cursor: default; }
+.tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+.tile { display: grid; gap: 1px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); min-width: 150px; }
+.tile .tn { color: var(--muted); font-size: 11px; }
+.tile b { font: 650 17px var(--font-data); }
+.tile .ts { color: var(--muted); font: 11px var(--font-data); }
+.tile.bad b, .ends b.bad { color: var(--slow); }
+.ends b.warn { color: var(--prep); }
+.find { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; font-size: 12.5px; }
+.find li { padding-left: 16px; position: relative; }
+.find li::before { content: ""; position: absolute; left: 2px; top: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--absent); }
+.find li.bad::before { background: var(--slow); }
+.find li.warn::before { background: var(--prep); }
+.find li.ok::before { background: var(--decode); }
+.find li.bad { font-weight: 600; }
+.find li.info { color: var(--muted); }
+.wf td.side { color: var(--muted); }
+.wf td.name { color: var(--fg); }
+.wf tr.part td.name { padding-left: 20px; color: var(--muted); }
+.wf tr.edge td { border-top: 2px solid var(--line); }
+.wf tr.big td.name, .wf tr.big td.d { font-weight: 700; color: var(--fg); }
+.wf td.note { color: var(--muted); }
+.wf .track { width: 40%; min-width: 300px; padding: 0 8px; }
+.wf td.track div { position: relative; height: 18px; background: linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / 25% 100%; border-right: 1px solid var(--grid); }
+.wf td.track span { position: absolute; top: 4px; height: 10px; min-width: 2px; border-radius: 2px; }
+.wf td.track span.cut { border-radius: 2px 0 0 2px; -webkit-mask: linear-gradient(90deg, #000 70%, transparent); mask: linear-gradient(90deg, #000 70%, transparent); }
+.wf td.track u { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--fg); opacity: .45; }
+.wf .axis { position: relative; height: 14px; font: 10px var(--font-data); text-transform: none; letter-spacing: 0; }
+.wf .axis i { position: absolute; top: 0; font-style: normal; white-space: nowrap; }
+.wf .axis i.c { transform: translateX(-50%); }
+.wf .axis i.r { transform: translateX(-100%); }
+.ends td.name { color: var(--muted); padding-left: 20px; }
+.ends tr.grp td { font: 600 10.5px var(--font-ui); text-transform: uppercase; letter-spacing: .04em; color: var(--muted); background: var(--bg); }
+.ends b { font-weight: 650; }
+.ends .more { color: var(--muted); margin-left: 8px; }
+.ends td.sp { width: 210px; padding: 1px 8px; }
+.spark { display: block; }
+.spark .win { fill: var(--sel); }
+.spark .out { fill: var(--muted); opacity: .45; }
+.spark .in { fill: var(--accent); }
+.spark .in.bad { fill: var(--slow); }
+.req details { font: 11.5px var(--font-data); }
+.req summary { cursor: pointer; color: var(--muted); padding: 2px 0; }
+.req details table { margin: 4px 0 6px; width: auto; }
 .recs { overflow: auto; max-height: 470px; }
 .recs td { text-align: left; }
 .recs td.t { text-align: right; }
@@ -112,18 +162,14 @@ details.cfg { position: relative; }
     <div class="tablewrap"><table id="tbl"></table></div>
   </section>
 
-  <div class="detail">
-    <section class="panel">
-      <div class="ph"><h2 id="dtitle">Request</h2>
-        <div class="legend lbl" id="dlegend"></div>
-      </div>
-      <div class="cwrap"><canvas id="dv"></canvas></div>
-    </section>
-    <section class="panel">
-      <div class="ph"><h2>Records</h2><span class="lbl">every record joined to this request · click a record for its real source line</span></div>
-      <div class="recs"><table id="recs"></table></div>
-    </section>
-  </div>
+  <section class="panel">
+    <div class="ph"><h2 id="dtitle">Request</h2><span class="lbl" id="dlegend"></span></div>
+    <div class="req" id="detail"></div>
+  </section>
+  <section class="panel">
+    <div class="ph"><h2>Records</h2><span class="lbl">every record joined to this request · click a record for its real source line</span></div>
+    <div class="recs"><table id="recs"></table></div>
+  </section>
 </div>
 <div id="tip" hidden></div>
 
@@ -289,10 +335,8 @@ async function load() {
   $("lannote").textContent =
     "wheel: zoom · drag: pan · click a dot: select its request · " +
     "dots: " + D.dot_label + " · GB/s: " + D.gbs_label;
-  $("dtitle").textContent = "Request";
-  $("dlegend").textContent = "click a request of the table, or a dot of the time panel, to open it";
-  $("recs").innerHTML = "";
-  dv.width = 1;
+  ANALYSIS = null;
+  requestPanel();
 }
 
 // Per timeline field, how many of the displayed rows carry a value (a measured
@@ -658,7 +702,6 @@ function clamp() {
   if (view[1] > D.window.t1) view = [D.window.t1 - s, D.window.t1];
 }
 addEventListener("resize", () => D && draw());
-addEventListener("resize", () => D && sel && zoomDetail());
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => D && draw());
 </script>
 <script>
@@ -738,6 +781,9 @@ function tl(r, field) {
 function isSlow(row) {
   return row.read_ms.some(v => kSlow(v));
 }
+// The row of the request the request panel is open on.
+const opened = r => !!sel && ["scheduler_process_id", "request", "occurrence"].every(
+  k => sel.key[k] === r.key[k]);
 function table() {
   const rows = D.requests.filter(shown)
     .sort((a, b) => sortDir * cmpSort(sortVal[sortKey](a), sortVal[sortKey](b)));
@@ -749,7 +795,7 @@ function table() {
   for (const r of rows) if (r.read_ms.length) maxR = Math.max(maxR, ...r.read_ms);
   $("tbl").innerHTML = `<thead><tr>${COLS.map(([k, n]) =>
     `<th data-k="${k}" ${k === sortKey ? `aria-sort="${sortDir > 0 ? "ascending" : "descending"}"` : ""}>${esc(n)}</th>`).join("")}</tr></thead><tbody>` +
-    rows.map(r => `<tr data-k="${esc(r.key.scheduler_process_id)}|${esc(r.key.request)}|${esc(r.key.occurrence)}">` +
+    rows.map(r => `<tr data-k="${esc(r.key.scheduler_process_id)}|${esc(r.key.request)}|${esc(r.key.occurrence)}"${opened(r) ? ' aria-selected="true"' : ""}>` +
       COLS.map(([k, , f, hi, title], i) => {
         const flagged = typeof hi === "function" && hi(r);
         const tip = typeof title === "function" ? title(r) : null;
@@ -769,8 +815,12 @@ function table() {
 </script>
 <script>
 "use strict";
-// ================================================================ detail
-const dv = $("dv"), dx = dv.getContext("2d");
+// ================================================================ request
+// One request explained by the server's analysis of its own records: what
+// stands out, where its time went, and what its two endpoints showed in the
+// samples that overlap its transfer. The page only lays it out.
+let ANALYSIS = null, L1 = [];
+const EMPTY = `<div class="none">click a request of the table, or a dot of the time panel, to open it</div>`;
 function selectByDot(d) {
   // the dot is one physical transport: the click uses the same ownership
   // rule as the table — the request whose transport_keys carry this dot's
@@ -788,6 +838,7 @@ function selectByDot(d) {
 async function select(pid, req, occ, zoom) {
   const payload = await api(`/api/records?${qs(`scheduler_process_id=${encodeURIComponent(pid)}&request=${encodeURIComponent(req)}&occurrence=${occ}`)}`);
   sel = payload.logical;
+  ANALYSIS = payload.analysis;
   L1 = payload.records;
   if (zoom) {
     const spanMs = Math.max(1, (sel.read_ms.length ? Math.max(...sel.read_ms) : 1) * 4);
@@ -795,274 +846,207 @@ async function select(pid, req, occ, zoom) {
     view = [t0 - spanMs * 1e6, t0 + spanMs * 2 * 1e6];
     clamp();
   }
-  $("dlegend").textContent = LEGEND;
-  draw(); table(); zoomDetail();
-  $("dtitle").textContent = `${sel.display} · ${sel.pair_display || pairLabel(sel.pair)} · ${sel.state}`;
+  draw(); table(); requestPanel();
 }
-let L1 = [], hits = [];
-const LEGEND = "blue: transfer, to first token · red: failed, waiting for KV, retransmits · bars: one per sampled interval · hover for values";
-// A thread counts as busy in the plotted window from this share of one CPU.
-const BUSY = 0.02, THREAD_ROWS = 6;
-// The request panel's rows: the request's own two L1 rows, then what was
-// recorded at each of its endpoints (threads, interface, the TCP connections
-// to the other endpoint, the collector), then what the run did not record.
-const counted = c => c.points.some(p =>
-  Object.keys(p.rates).length || Object.keys(p.gauges || {}).length);
-function detailRows(q, t0, t1) {
-  const rows = [
-    { layer: "L1", name: "transfers", what: "spans" },
-    { layer: "L1", name: "KV wait · first token · decode", what: "timeline" },
-  ];
-  const ends = endpointsOf(q.pair), engines = new Set((q.pair || "").split("→"));
-  const posting = new Set(q.posting_strips || []);
-  const peak = s => {
-    let most = 0;
-    for (const p of s.points)
-      if (p.cpu != null && p.t0 != null && p.t0 < t1 && p.t1 > t0) most = Math.max(most, p.cpu);
-    return most;
-  };
-  for (const e of ends) {
-    const other = ends.find(x => x !== e) || e;
-    rows.push({ head: [e.role, e.label, e.name].filter(Boolean).join(" · ") });
-    const mine = D.thread_strips.filter(s =>
-      s.endpoint === e.id && (!s.engine_id || engines.has(s.engine_id)));
-    const busy = mine.map(s => [s, peak(s), posting.has(s.key)])
-      .filter(([, cpu, posted]) => posted || cpu >= BUSY)
-      .sort((a, b) => (b[2] - a[2]) || (b[1] - a[1]));
-    for (const [s, , posted] of busy.slice(0, THREAD_ROWS))
-      rows.push({ layer: "L3", what: { strip: s },
-        name: s.label + (posted ? " · posted the transfer" : s.process_role === "frontend" ? " · API server" : "") });
-    const sampled = (D.threads_sampled || []).filter(p => p.endpoint === e.id)
-      .reduce((n, p) => n + p.threads, 0);
-    const folded = sampled - Math.min(busy.length, THREAD_ROWS);
-    if (folded > 0) rows.push({ layer: "L3", name: `${plural(folded, "more thread")}`,
-      note: busy.length > THREAD_ROWS ? "quieter than the ones above"
-        : `under ${BUSY * 100}% of a CPU in this window` });
-    for (const n of D.netdev.filter(n => n.endpoint === e.id)) {
-      // on the interface's own scale: its largest rate of the run
-      let most = 1;
-      for (const p of n.points) most = Math.max(most, p.rx_bytes_per_s || 0, p.tx_bytes_per_s || 0);
-      rows.push({ layer: "L3", name: `${n.interface} · received ↑ sent ↓`, what: { net: n }, most,
-        side: "full scale " + byteRate(most) });
-    }
-    const tcp = D.rtt.filter(r => r.endpoint === e.id && r.peer_endpoint === other.id && !r.listening);
-    if (tcp.length) {
-      // every sample whose interval since the socket's previous one is in the window
-      let most = 100, retransmitted = 0;
-      const points = [];
-      for (const r of tcp) for (const p of r.points) {
-        most = Math.max(most, p.rtt_us || 0);
-        if (p.since == null || p.t == null || p.t < t0 || p.since > t1) continue;
-        points.push([r, p]);
-        retransmitted += p.retransmits || 0;
-      }
-      rows.push({ layer: "L3", what: { tcp, points }, most,
-        name: `TCP to ${other.label} · RTT of ${plural(tcp.length, "connection")}`,
-        side: `full scale ${Math.round(most)} µs · ${retransmitted} retx` });
-    }
-    else if (D.recorded.tcp && e.observed) rows.push({ layer: "L3", name: `TCP to ${other.label}`,
-      note: "no connection to it was sampled here" });
-    for (const c of D.collector.filter(c => c.endpoint === e.id && counted(c)))
-      rows.push({ layer: "L2", name: c.label, what: { coll: c } });
-  }
-  // a collector no endpoint of the run identifies still shows
-  for (const c of D.collector.filter(c => counted(c) && !(D.endpoints || []).some(e => e.id === c.endpoint)))
-    rows.push({ layer: "L2", name: c.label, what: { coll: c } });
-  if (D.ebpf.coverage !== "disabled") rows.push({ layer: "L3", name: "eBPF TCP events · whole run", what: "ev" });
-  const missing = [];
-  if (!D.recorded.collectors) missing.push("transport counters (an L2 collector)");
-  if (!D.recorded.observers) missing.push("threads, interface and TCP (an L3 endpoint observer)");
+const KIND_COLOR = { queue: "--queue", kv: "--kvwait", transfer: "--flight", gap: "--notify",
+  compute: "--prefill", output: "--prep", decode: "--decode", hop: "--muted" };
+const PHASE_WHAT = {
+  "API server to engine queue": "from the request reaching this side's API server to its scheduler queueing it",
+  "queued": "in the scheduler's queue",
+  "waiting for the KV cache": "from the scheduler preparing the KV load to the KV cache being received",
+  "wait start to transfer": "from the start of the wait to the transfer being posted",
+  "transfer": "the transfer call, from its post to its observed completion",
+  "transfer done to next transfer": "between two transfers of the request",
+  "transfer done to KV received": "from the transfer's observed completion to the scheduler seeing the KV cache as received",
+  "KV received to scheduled": "from the KV cache being received to the scheduler admitting the request to a step",
+  "scheduled to model step": "from the scheduler admitting the request to its step starting on the workers",
+  "model step": "the model step that computes the first token (its workers' host span)",
+  "prefill step": "the model step that computes the prompt (its workers' host span)",
+  "step end to first token out": "from the end of the step to the API server writing the first token",
+  "scheduled to first token out": "from the scheduler admitting the request to the API server writing the first token",
+  "decode": "from the first token written to the last",
+  "response end": "from the first token written to the end of the response",
+  "prefill response to decode request": "from the prefill side's response to the request reaching the decode side's API server (router and network)",
+};
+const usec = v => v == null ? UNAVAIL : v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 1 : 2) + " ms"
+  : Math.round(v) + " µs";
+const perSecond = v => v >= 1e6 ? (v / 1e6).toFixed(1) + " M/s" : v >= 1e3 ? (v / 1e3).toFixed(1) + " k/s"
+  : v.toFixed(v >= 10 ? 0 : 1) + " /s";
+const gbs = v => v == null ? UNAVAIL : v >= 1 ? v.toFixed(2) + " GB/s" : Math.round(v * 1000) + " MB/s";
+const share = v => v == null ? "" : v < 0.005 ? "<1%" : Math.round(v * 100) + "%";
+function figureValue(unit, v) {
+  if (v == null) return UNAVAIL;
+  return unit === "cpu" ? Math.round(v * 100) + "% of a CPU"
+    : unit === "cpus" ? v.toFixed(2) + " CPUs"
+    : unit === "bytes_per_s" ? byteRate(v)
+    : unit === "us" ? usec(v)
+    : unit === "per_s" ? perSecond(v)
+    : String(Math.round(v));
+}
+const none = text => `<div class="none">${esc(text)}</div>`;
+const sideLabel = (side, label) => side === "between" ? "between the two" : `${side} · ${label || "?"}`;
+
+// The headline: the few numbers a person asks for first.
+function requestTiles(q, a) {
+  const wait = a.phases.filter(p => p.kind === "kv").reduce((n, p) => n + p.ms, 0);
+  const moved = a.transfers.filter(t => t.ms != null);
+  const tiles = [];
+  const tile = (name, value, note, level) => tiles.push(
+    `<div class="tile ${level || ""}"><span class="tn">${esc(name)}</span><b>${esc(value)}</b>` +
+    `<span class="ts">${esc(note || "")}</span></div>`);
+  if (a.to_first_token_ms != null) tile("time to first token", duration(a.to_first_token_ms),
+    a.phases.some(p => p.side === "prefill") ? "from the request reaching the prefill side"
+      : "on the decode side (no prefill timeline joined)");
+  if (wait) tile("waiting for the KV cache", duration(wait),
+    a.to_first_token_ms ? share(wait / a.to_first_token_ms) + " of the time to first token" : "",
+    a.to_first_token_ms && wait / a.to_first_token_ms >= a.rules.dominant_share ? "bad" : "");
+  if (moved.length) tile(plural(moved.length, "transfer"), duration(moved.reduce((n, t) => n + t.ms, 0)),
+    [q.mib == null ? null : q.mib + " MiB", q.descriptors == null ? null : plural(q.descriptors, "descriptor")]
+      .filter(Boolean).join(" · ") + (q.bytes_confirmed ? "" : " (unconfirmed)"));
+  const c = a.compare;
+  if (c.gbs != null) tile("transfer rate", gbs(c.gbs),
+    c.pair_median_gbs == null ? "no other transfer of its pair"
+      : `its pair's ${c.pair_others} others: median ${gbs(c.pair_median_gbs)}`);
+  if (c.hosts) tile("its two endpoints", c.hosts === "same" ? "one host" : "different hosts",
+    q.pair_display || pairLabel(q.pair));
+  if (q.state !== "completed") tile("state", q.state, q.state_basis, "bad");
+  return `<div class="tiles">${tiles.join("")}</div>`;
+}
+function requestFindings(a) {
+  return `<h3>What stands out</h3><ul class="find">` + a.findings.map(f =>
+    `<li class="${esc(f.level)}">${esc(f.text)}</li>`).join("") + "</ul>";
+}
+// Each phase between two recorded milestones, on one time axis: the prefill
+// side, the hop, the decode side. The axis ends a little after the first
+// token (and after the last transfer); a decode that runs longer is cut.
+function requestWaterfall(a) {
+  if (!a.phases.length) return `<h3>Where the time went</h3>` + none(a.reason || "no phase and no transfer with a measured interval");
+  const t0 = a.t0, last = Math.max(...a.phases.map(p => p.t1));
+  const upto = Math.max(a.first_token ?? t0, ...a.phases.filter(p => p.kind === "transfer").map(p => p.t1));
+  const end = upto > t0 ? Math.min(last, upto + (upto - t0) * 0.25) : last;
+  const span = Math.max(1, end - t0);
+  window.__detail = { t0, t1: end };
+  const at = t => Math.max(0, Math.min(100, (t - t0) / span * 100));
+  // three labels fit the narrowest track; its grid has a line every quarter
+  const marks = [0, 0.5, 1].map(k =>
+    `<i style="left:${k * 100}%" class="${k === 1 ? "r" : k ? "c" : ""}">+${esc(duration(k * span / 1e6))}</i>`).join("");
+  const first = a.first_token == null || a.first_token > end ? ""
+    : `<u style="left:${at(a.first_token)}%" title="first token"></u>`;
+  const transfers = Object.fromEntries(a.transfers.map(t => [t.key, t]));
+  let side = null;
+  const rows = a.phases.map(p => {
+    const lead = p.side !== side ? esc(sideLabel(p.side, p.label
+      || (a.phases.find(x => x.side === p.side && x.label) || {}).label)) : "";
+    const edge = p.side !== side && side !== null ? " edge" : "";
+    side = p.side;
+    const t = transfers[p.transfer];
+    const note = t ? [t.batch ? "batch write" : null, t.mib == null ? null : t.mib + " MiB",
+        t.descriptors == null ? null : plural(t.descriptors, "descriptor"), t.gbs == null ? null : gbs(t.gbs),
+        t.thread ? "posted by " + t.thread : null, t.state !== "completed" ? t.state : null].filter(Boolean).join(" · ")
+      : (p.note || "");
+    const cut = p.t1 > end;
+    const big = p.share != null && p.share >= a.rules.dominant_share;
+    return `<tr class="${p.part ? "part" : ""}${edge}${big ? " big" : ""}" title="${esc(PHASE_WHAT[p.name] || p.name)}">` +
+      `<td class="l side">${lead}</td><td class="l name">${p.part ? "↳ " : ""}${esc(p.name)}</td>` +
+      `<td>+${esc(ms((p.t0 - t0) / 1e6))}</td><td class="d">${esc(duration(p.ms))}</td><td>${esc(share(p.share))}</td>` +
+      `<td class="track"><div>${first}<span class="${cut ? "cut" : ""}" style="left:${at(p.t0)}%;width:${Math.max(0, at(p.t1) - at(p.t0))}%;` +
+      `background:var(${KIND_COLOR[p.kind] || "--muted"})"></span></div></td>` +
+      `<td class="l note">${esc(note)}</td></tr>`;
+  }).join("");
+  return `<h3>Where the time went <span class="lbl">each phase between two recorded times, on one axis · ` +
+    `% of the time to first token · the line is the first token · hover a row for what it measures</span></h3>` +
+    `<div class="scroll"><table class="wf"><thead><tr><th class="l">side</th><th class="l">phase</th><th>starts ms</th>` +
+    `<th>lasts</th><th>share</th><th class="track"><div class="axis">${marks}</div></th><th class="l">detail</th></tr></thead>` +
+    `<tbody>${rows}</tbody></table></div>`;
+}
+// A figure's samples around the transfer: one bar a sample, those that
+// overlap the transfer highlighted on the shaded band.
+function spark(f, a) {
+  const points = f.context || [];
+  if (!points.length || !a.around) return "";
+  const W = 200, H = 24, [t0, t1] = a.around, [w0, w1] = a.window;
+  const X = t => Math.max(0, Math.min(W, (t - t0) / (t1 - t0) * W));
+  const top = Math.max(f.scale || 0, ...points.map(p => p[2])) || 1;
+  const rel = t => ((t - w0) / 1e9).toFixed(1) + " s";
+  const bars = points.map(([b, e, v]) => {
+    const x = X(b), w = Math.max(1, X(e) - x - 1), h = Math.max(1, v / top * (H - 3));
+    const cls = b < w1 && e > w0 ? (f.level === "bad" ? "in bad" : "in") : "out";
+    return `<rect class="${cls}" x="${x.toFixed(1)}" y="${(H - h).toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}">` +
+      `<title>${esc(figureValue(f.unit, v))} · from ${rel(b)} to ${rel(e)} of the transfer's start</title></rect>`;
+  }).join("");
+  return `<svg class="spark" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">` +
+    `<rect class="win" x="${X(w0).toFixed(1)}" y="0" width="${Math.max(2, X(w1) - X(w0)).toFixed(1)}" height="${H}"/>${bars}</svg>`;
+}
+function requestEndpoints(q, a) {
+  const title = `<h3>What its two endpoints showed`;
+  if (!a.window) return title + "</h3>" + none("no transfer and no KV wait with a measured interval to read the samples over");
+  const ends = a.endpoints;
+  // a figure both endpoints have is one row; the posting thread leads its group
+  const rows = [];
+  for (const e of ends) for (const f of e.figures)
+    if (!rows.some(r => r.key === f.key)) rows[f.key === "posting" ? "unshift" : "push"](
+      { key: f.key, group: f.group, name: f.name });
+  if (!rows.length) return title + "</h3>" + none("nothing was sampled at its endpoints: " + missing().join(" · "));
+  const sample = Math.max(0, ...ends.map(e => e.sample_ms || 0));
+  const pad = (a.window[0] - a.around[0]) / 1e9;
+  const head = ends.map(e => `<th class="l" colspan="2">${esc(sideLabel(e.side, e.label))}` +
+    (e.name ? ` <span class="lbl">${esc(e.name)}</span>` : "") + "</th>").join("");
+  const groups = [...new Set(rows.map(r => r.group))];
+  const body = groups.map(g => `<tr class="grp"><td class="l" colspan="${1 + ends.length * 2}">${esc(g)}</td></tr>` +
+    rows.filter(r => r.group === g).map(r => `<tr><td class="l name">${esc(r.name)}</td>` + ends.map(e => {
+      const f = e.figures.find(x => x.key === r.key);
+      if (!f) return `<td class="l na">—</td><td></td>`;
+      const more = [f.label, f.detail, f.peak == null ? null : "highest of the run " + figureValue(f.unit, f.peak)]
+        .filter(Boolean).join(" · ");
+      return `<td class="l"><b class="${esc(f.level || "")}">${esc(figureValue(f.unit, f.value))}</b>` +
+        (more ? `<span class="more">${esc(more)}</span>` : "") + `</td><td class="l sp">${spark(f, a)}</td>`;
+    }).join("") + "</tr>").join("")).join("");
+  const folds = ends.map(e => {
+    const threads = e.threads.length ? `<details><summary>${esc(sideLabel(e.side, e.label))}: its ${e.threads.length} busiest of ` +
+      `${e.threads_sampled} sampled threads</summary><table><thead><tr><th class="l">thread</th><th class="l">process</th>` +
+      `<th>most of a CPU</th><th>most waiting for a CPU</th><th class="l"></th></tr></thead><tbody>` +
+      e.threads.map(t => `<tr><td class="l">${esc(t.label)}</td><td class="l">${esc(t.process === "frontend" ? "API server" : t.process || "")}</td>` +
+        `<td>${percent(t.cpu)}</td><td>${t.wait == null ? UNAVAIL : percent(t.wait)}</td>` +
+        `<td class="l">${t.posted ? "posted the transfer" : ""}</td></tr>`).join("") + "</tbody></table></details>" : "";
+    const conns = e.connections.length ? `<details><summary>${esc(sideLabel(e.side, e.label))}: its ${plural(e.connections.length, "connection")} ` +
+      `to the other endpoint</summary><table><thead><tr><th class="l">connection</th><th>sent</th><th>received</th>` +
+      `<th>largest RTT</th><th>retransmitted</th><th>smallest cwnd</th></tr></thead><tbody>` +
+      e.connections.map(c => `<tr><td class="l">${esc(c.label)}</td><td>${byteRate(c.sent_bytes_per_s)}</td>` +
+        `<td>${byteRate(c.received_bytes_per_s)}</td><td>${usec(c.rtt_us)}</td>` +
+        `<td class="${c.retransmits ? "hi" : ""}">${esc(c.retransmits)}</td><td>${esc(c.cwnd_segments ?? UNAVAIL)}</td></tr>`).join("") +
+      "</tbody></table></details>" : "";
+    return threads + conns;
+  }).join("");
+  const absent = missing();
+  return title + ` <span class="lbl">over the samples that overlap its ${esc(a.window_basis)} (${esc(duration((a.window[1] - a.window[0]) / 1e6))})` +
+    (sample ? ` · a sample is ${esc(duration(sample))} long and holds everything the endpoint did in it` : "") +
+    ` · bars: the samples from ${pad.toFixed(1)} s before to ${pad.toFixed(1)} s after, those that overlap it highlighted</span></h3>` +
+    `<div class="scroll"><table class="ends"><thead><tr><th class="l"></th>${head}</tr></thead><tbody>${body}</tbody></table></div>` +
+    folds + (absent.length ? `<div class="none">not in this run: ${esc(absent.join(" · "))}</div>` : "");
+}
+// What the run did not record, by the source that would have.
+function missing() {
+  const out = [];
+  if (!D.recorded.collectors) out.push("transport counters (an L2 collector)");
+  if (!D.recorded.observers) out.push("threads, interfaces and TCP connections (an L3 endpoint observer)");
   else {
-    if (!D.recorded.tcp) missing.push("TCP sockets (the observer's tcp probe)");
-    if (D.ebpf.coverage === "disabled") missing.push("eBPF TCP events (the observer's opt-in ebpf probe)");
+    if (!D.recorded.tcp) out.push("TCP connections (the observer's tcp probe)");
+    if (D.ebpf.coverage === "disabled") out.push("eBPF TCP events (the observer's opt-in ebpf probe)");
   }
-  if (missing.length) rows.push({ layer: "", name: "not in this run", note: missing.join(" · ") });
-  return rows;
+  return out;
 }
-function zoomDetail() {
-  const q = sel;
-  if (!q) { $("dtitle").textContent = "Request"; dv.width = 1; $("recs").innerHTML = ""; return; }
-  const W = Math.max(600, dv.parentElement.clientWidth), dpr = window.devicePixelRatio || 1;
-  // the plotted window is sized from the measured endpoints of the request's
-  // own operations, so a READ 277 ms after the first record still draws
-  // ...and of its compute timeline's phases (phase 4), when they project
-  const phases = (q.timeline && q.timeline.available && q.timeline.spans) || [];
-  const allSpans = q.spans.concat(phases);
-  const spanT0 = Math.min(
-    q.first_record ?? Infinity,
-    ...allSpans.map(s => s.t0).filter(t => t != null));
-  const spanT1 = Math.max(
-    ...allSpans.map(s => s.t1).filter(t => t != null),
-    (q.spans.length ? q.spans[0].t0 : null) ?? (q.first_record ?? 0));
-  const view_span = Math.max(1, (spanT1 - spanT0) * 1.6);
-  const t0 = spanT0 - view_span * 0.2;
-  const t1 = spanT0 + view_span * 1.4;
-  window.__detail = { t0, t1, spanT0, spanT1 };
-  const rows = detailRows(q, t0, t1);
-  const RH = 22, H = rows.length * RH + 22;
-  dv.width = W * dpr; dv.height = H * dpr; dv.style.width = W + "px"; dv.style.height = H + "px";
-  dx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const C = { muted: css("--muted"), grid: css("--grid"), line: css("--line"), fg: css("--fg"),
-              flight: css("--flight"), slow: css("--slow"), absent: css("--absent"), prep: css("--prep"),
-              bg: css("--bg") };
-  dx.clearRect(0, 0, W, H); dx.font = "10.5px " + css("--font-data"); dx.textBaseline = "middle";
-  const LB = gutter(dx, rows.filter(r => !r.head).map(r => r.name), W, 30, 0.4);
-  // the rows' scales and totals, right of the plot
-  let side = 0;
-  for (const row of rows) if (row.side) side = Math.max(side, dx.measureText(row.side).width + 14);
-  side = Math.min(side, W * 0.25);
-  const PR = W - 8 - side;
-  const X = t => LB + (t - t0) / (t1 - t0) * (PR - LB);
-  // as many time marks as their labels have room for
-  const marks = Math.max(2, Math.min(6, Math.floor((PR - LB) / 90)));
-  for (let k = 0; k <= marks; k++) {
-    const t = t0 + k / marks * (t1 - t0), x = X(t);
-    dx.fillStyle = C.grid; dx.fillRect(x, 0, 1, H - 16);
-    dx.fillStyle = C.muted; dx.textAlign = k === marks ? "right" : "center";
-    dx.fillText("+" + ms(k / marks * (t1 - t0) / 1e6), x, H - 7);
+function requestPanel() {
+  const q = sel, a = ANALYSIS;
+  if (!q || !a) {
+    $("dtitle").textContent = "Request"; $("dlegend").textContent = "";
+    $("detail").innerHTML = EMPTY; $("recs").innerHTML = "";
+    return;
   }
-  dx.textAlign = "left";
-  hits = [];
-  // a bar over [a, b] of the plot, and what the pointer reads on it
-  const bar = (y, a, b, h, text) => {
-    const xa = Math.max(LB, X(a)), xb = Math.min(PR, X(b));
-    if (xb <= LB || xa >= PR) return;
-    dx.fillRect(xa, y + RH - 3 - h, Math.max(1, xb - xa - 0.5), h);
-    if (text) hits.push({ x0: xa, x1: Math.max(xa + 1, xb), y0: y, y1: y + RH, text });
-  };
-  rows.forEach((row, i) => {
-    const y = i * RH, what = row.what;
-    if (row.head) {
-      // an endpoint of the request: its rows follow
-      dx.fillStyle = C.bg; dx.fillRect(0, y, W, RH - 1);
-      dx.fillStyle = C.fg; dx.fillText(fit(dx, row.head, W - 16), 8, y + RH / 2);
-      return;
-    }
-    dx.fillStyle = C.line; dx.fillRect(0, y + RH - 0.5, W, 1);
-    dx.fillStyle = C.muted; dx.fillText(row.layer || "", 6, y + RH / 2);
-    dx.fillStyle = row.note ? C.muted : C.fg; dx.fillText(fit(dx, row.name, LB - 36), 30, y + RH / 2);
-    if (row.side) { dx.fillStyle = C.muted; dx.fillText(fit(dx, row.side, side - 8), PR + 8, y + RH / 2); }
-    dx.save(); dx.beginPath(); dx.rect(LB, y, (row.note ? W : PR) - LB, RH); dx.clip();
-    if (row.note) {
-      dx.fillStyle = C.absent; dx.fillText(row.note, LB + 6, y + RH / 2);
-    } else if (what === "spans") {
-      // each operation draws at its own measured start and end (ns)
-      for (const span of (q.spans || [])) {
-        const a = X(span.t0), b = Math.max(a + 1, X(span.t1));
-        dx.fillStyle = span.state === "completed" ? C.flight : C.slow;
-        dx.fillRect(a, y + 5, b - a, RH - 10);
-        hits.push({ x0: a, x1: b, y0: y, y1: y + RH,
-          text: `transfer · ${span.state}\n${duration(span.ms)}${span.gbs == null ? "" : " · " + span.gbs.toFixed(2) + " GB/s"}` });
-      }
-      if (!(q.spans || []).length) { dx.fillStyle = C.absent; dx.fillText("no completed transfer with a measured interval", LB + 6, y + RH / 2); }
-    } else if (what === "timeline") {
-      const t = q.timeline || {};
-      const spans = t.available ? (t.spans || []) : [];
-      const colour = { "waiting for KV": C.slow, "to first token": C.flight, "decode": C.muted };
-      for (const span of spans) {
-        const a = X(span.t0), b = Math.max(a + 1, X(span.t1));
-        dx.fillStyle = colour[span.kind] || C.fg;
-        dx.fillRect(a, y + 5, b - a, RH - 10);
-        hits.push({ x0: a, x1: b, y0: y, y1: y + RH, text: `${span.kind}\n${duration((span.t1 - span.t0) / 1e6)}` });
-      }
-      if (!spans.length) {
-        dx.fillStyle = C.absent;
-        dx.fillText(t.available ? "phase times not on the reference clock" : (t.reason || "not recorded"), LB + 6, y + RH / 2);
-      }
-    } else if (what === "ev") {
-      for (const e of D.ebpf.events) {
-        if (e.t == null || e.t < t0 || e.t > t1) continue;
-        dx.fillStyle = C.slow; dx.fillRect(X(e.t) - 0.75, y + 4, 1.5, RH - 8);
-        hits.push({ x0: X(e.t) - 3, x1: X(e.t) + 3, y0: y, y1: y + RH,
-          text: `${e.event}\n${e.local_ip}:${e.local_port} <-> ${e.peer_ip}:${e.peer_port}` });
-      }
-    } else if (what.strip) {
-      // share of one CPU over each sampled interval
-      for (const p of what.strip.points) {
-        if (p.t0 == null || p.cpu == null || p.t1 < t0 || p.t0 > t1) continue;
-        dx.fillStyle = p.cpu > 0.85 ? C.slow : C.muted; dx.globalAlpha = 0.6;
-        bar(y, p.t0, p.t1, Math.max(1, Math.min(1, p.cpu) * (RH - 7)),
-          `${what.strip.label}\non CPU ${percent(p.cpu)} · waiting for a CPU ${percent(p.wait_share)}\nover ${duration((p.t1 - p.t0) / 1e6)}`);
-        dx.globalAlpha = 1;
-      }
-    } else if (what.net) {
-      // received above the middle, sent below it, on the interface's own scale
-      const most = row.most, half = (RH - 6) / 2;
-      for (const p of what.net.points) {
-        if (p.t1 < t0 || p.t0 > t1) continue;
-        const xa = Math.max(LB, X(p.t0)), xb = Math.min(PR, X(p.t1));
-        if (xb <= LB || xa >= PR) continue;
-        const wide = Math.max(1, xb - xa - 0.5), bad = p.errors || p.dropped;
-        const up = Math.max(1, (p.rx_bytes_per_s || 0) / most * half);
-        dx.globalAlpha = 0.6;
-        dx.fillStyle = bad ? C.slow : C.flight;
-        dx.fillRect(xa, y + RH / 2 - up, wide, up);
-        dx.fillStyle = bad ? C.slow : C.prep;
-        dx.fillRect(xa, y + RH / 2, wide, Math.max(1, (p.tx_bytes_per_s || 0) / most * half));
-        dx.globalAlpha = 1;
-        hits.push({ x0: xa, x1: Math.max(xa + 1, xb), y0: y, y1: y + RH,
-          text: `${what.net.interface} · received ${byteRate(p.rx_bytes_per_s)} · sent ${byteRate(p.tx_bytes_per_s)}\n` +
-            `packets per s ${Math.round(p.rx_packets_per_s ?? 0)} in · ${Math.round(p.tx_packets_per_s ?? 0)} out · errors ${p.errors ?? UNAVAIL} · dropped ${p.dropped ?? UNAVAIL}\n` +
-            `over ${duration((p.t1 - p.t0) / 1e6)}` });
-      }
-    } else if (what.tcp) {
-      // every sampled connection to the other endpoint: its RTT over the
-      // interval since its previous sample; an interval with retransmitted
-      // segments is red
-      const most = row.most, points = what.points;
-      // the tallest first: the pointer reads the largest RTT of an interval
-      points.sort((a, b) => (b[1].rtt_us || 0) - (a[1].rtt_us || 0));
-      for (const [r, p] of points) {
-        dx.fillStyle = p.retransmits ? C.slow : C.muted; dx.globalAlpha = p.retransmits ? 0.7 : 0.3;
-        bar(y, p.since, p.t, Math.max(1, (p.rtt_us || 0) / most * (RH - 7)),
-          `${r.label}\nRTT ${p.rtt_us ?? UNAVAIL} µs · retransmitted ${p.retransmits ?? UNAVAIL} segments\n` +
-          `sent ${byteRate(p.sent_bytes_per_s)} · received ${byteRate(p.received_bytes_per_s)}`);
-        dx.globalAlpha = 1;
-      }
-    } else if (what.coll) {
-      // per-field rates keep their own units; gauges (bytes) render as
-      // their own sampled values, never differenced into rates
-      for (const p of what.coll.points) {
-        if (!p.t || p.t < t0 || p.t > t1) continue;
-        const said = [];
-        for (const [name, entry] of Object.entries(p.rates)) {
-          if (!entry || entry.rate == null) continue;
-          const scale = entry.unit === "bytes" ? 1e9
-            : entry.unit === "requests" ? 1000 : 1;
-          const h = Math.max(1, Math.min(1, Math.abs(entry.rate) / scale) * (RH - 8));
-          dx.fillStyle = C.muted; dx.globalAlpha = 0.55;
-          dx.fillRect(X(p.t), y + RH - 4 - h, 3, h);
-          dx.globalAlpha = 1;
-          said.push(`${name} ${entry.unit === "bytes" ? byteRate(entry.rate) : entry.rate.toFixed(1) + " " + (entry.unit || "") + " per s"}`);
-        }
-        for (const [name, gauge] of Object.entries(p.gauges || {})) {
-          if (gauge == null || gauge.value == null) continue;
-          // bytes on a 0..16 MiB visual scale, capped; units stay bytes
-          const h = Math.min(1, gauge.value / (16 * 2 ** 20)) * (RH - 8);
-          dx.fillStyle = C.prep; dx.globalAlpha = 0.75;
-          dx.fillRect(X(p.t), y + RH - 4 - h, 5, h);
-          dx.globalAlpha = 1;
-          said.push(`${name} ${(gauge.value / 2 ** 20).toFixed(1)} MiB`);
-        }
-        if (said.length) hits.push({ x0: X(p.t) - 3, x1: X(p.t) + 6, y0: y, y1: y + RH,
-          text: `${what.coll.label}\n${said.join("\n")}` });
-      }
-    }
-    dx.restore();
-  });
-  dv._g = { W, LB, PR, RH, rows };
+  $("dtitle").textContent = `${q.display} · ${q.pair_display || pairLabel(q.pair)} · ${q.state}`;
+  $("dlegend").textContent = "from this request's own records and the samples around its transfer";
+  $("detail").innerHTML = requestTiles(q, a) + requestFindings(a) + requestWaterfall(a) + requestEndpoints(q, a);
   renderRecords(L1, q);
 }
-dv.addEventListener("mousemove", e => {
-  const rect = dv.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top;
-  const hit = hits.find(h => x >= h.x0 && x <= h.x1 && y >= h.y0 && y < h.y1);
-  tip.hidden = !hit;
-  if (hit) {
-    tip.textContent = hit.text;
-    tip.style.left = Math.min(innerWidth - 420, e.clientX + 14) + "px"; tip.style.top = e.clientY + 12 + "px";
-  }
-});
-dv.addEventListener("mouseleave", () => { tip.hidden = true; });
 function oneLine(value) {
   // captured values render as text: strings escaped, structures JSON
   return value == null ? "null"

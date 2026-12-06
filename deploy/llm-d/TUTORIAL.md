@@ -176,7 +176,9 @@ It serves the page on `http://127.0.0.1:8321`, with no authentication. When
 (`ssh -L 8321:localhost:8321 <that machine>`) rather than binding the viewer
 to a public address. The page lists the run's requests, each with its
 timeline from arrival to first token, the transfers that carried its KV cache
-and the pair of pods they went between. [Perfetto export and the request
+and the pair of pods they went between. Click a request: the panel under the
+table says what stands out in it and shows where its time went, phase by
+phase, from the prefill pod to the decode pod's first token. [Perfetto export and the request
 explorer](../../docs/observability/kv_profiler/export.md) describes every
 panel, and [Summarizing a run](../../docs/observability/kv_profiler/analysis.md)
 the same data as tables.
@@ -313,10 +315,12 @@ python3 tools/kv-profiler-viewer/viewer.py ~/decaf-runs/l1 ~/decaf-runs/l2 ~/dec
 
 The L3 run has what the L1 run has, and the observers' samples on the same
 time axis: the CPU of the serving threads, each pod's interface, the TCP
-connections between the pods and the interrupts' rates. Click a request: under
-its transfer, each of its two pods has a section with the threads that were
-busy, the interface's bytes and the connections to the other pod, their RTT
-and retransmissions.
+connections between the pods and the interrupts' rates. Click a request: its
+panel now also sets its two pods side by side over the samples that overlap
+its transfer (the posting thread's CPU, the interface's bytes, the connections
+to the other pod with their RTT and retransmissions), and names what stands
+out among them. The observer samples once a second, so for a transfer shorter
+than that these figures describe the second around it.
 
 L2 and L3 are independent of each other. To record both in one run, add the
 collector to the `profiling` overlay: see
