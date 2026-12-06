@@ -986,7 +986,11 @@ function requestEndpoints(q, a) {
   for (const e of ends) for (const f of e.figures)
     if (!rows.some(r => r.key === f.key)) rows[f.key === "posting" ? "unshift" : "push"](
       { key: f.key, group: f.group, name: f.name });
-  if (!rows.length) return title + "</h3>" + none("nothing was sampled at its endpoints: " + missing().join(" · "));
+  const absent = missing();
+  const without = absent.length ? `<div class="none">not in this run: ${esc(absent.join(" · "))}</div>` : "";
+  if (!rows.length) return title + "</h3>" + (ends.some(e => e.kept)
+    ? none(`no sample of its endpoints overlaps its ${a.window_basis}`) + without
+    : none("nothing was sampled at its endpoints: " + absent.join(" · ")));
   const sample = Math.max(0, ...ends.map(e => e.sample_ms || 0));
   const pad = (a.window[0] - a.around[0]) / 1e9;
   const head = ends.map(e => `<th class="l" colspan="2">${esc(sideLabel(e.side, e.label))}` +
@@ -1017,12 +1021,11 @@ function requestEndpoints(q, a) {
       "</tbody></table></details>" : "";
     return threads + conns;
   }).join("");
-  const absent = missing();
   return title + ` <span class="lbl">over the samples that overlap its ${esc(a.window_basis)} (${esc(duration((a.window[1] - a.window[0]) / 1e6))})` +
     (sample ? ` · a sample is ${esc(duration(sample))} long and holds everything the endpoint did in it` : "") +
     ` · bars: the samples from ${pad.toFixed(1)} s before to ${pad.toFixed(1)} s after, those that overlap it highlighted</span></h3>` +
     `<div class="scroll"><table class="ends"><thead><tr><th class="l"></th>${head}</tr></thead><tbody>${body}</tbody></table></div>` +
-    folds + (absent.length ? `<div class="none">not in this run: ${esc(absent.join(" · "))}</div>` : "");
+    folds + without;
 }
 // What the run did not record, by the source that would have.
 function missing() {

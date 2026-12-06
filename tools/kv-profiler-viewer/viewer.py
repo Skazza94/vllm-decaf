@@ -3617,6 +3617,7 @@ class Run:
         its values include everything the endpoint did in it."""
         figures, lengths = [], []
         own = endpoint["id"]
+        held = self._observer_kept(own)
 
         def context(points, value, begin="t0", end="t1"):
             return [
@@ -3785,7 +3786,9 @@ class Run:
                     "tcp_cwnd", name, "congestion window of the busiest "
                     "connection", most["cwnd_segments"], "segments",
                     detail=most["label"].split(" · ")[0]))
-        elif self.rtt_series and endpoint["observed"] and other is not None:
+        elif (self.rtt_series and other is not None and held is not None
+              and window is not None
+              and held["t0"] < window[1] and held["t1"] > window[0]):
             figures.append(self._figure(
                 "tcp_bytes", "TCP connections to the other endpoint",
                 "bytes both ways", None, "bytes_per_s",
@@ -3833,7 +3836,7 @@ class Run:
         return {
             "id": own, "label": endpoint["label"], "name": endpoint["name"],
             "role": endpoint["role"], "observed": endpoint["observed"],
-            "kept": self._observer_kept(own),
+            "kept": held,
             "figures": figures,
             "sample_ms": (round(self._median(lengths) / 1e6, 1)
                           if lengths else None),

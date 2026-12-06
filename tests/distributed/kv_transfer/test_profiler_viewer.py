@@ -756,7 +756,7 @@ def test_a_rotated_recording_reads_as_one_and_says_what_it_no_longer_holds(
     """An observer that rotated left several captures for its endpoint. Their
     interface readings are one series (no rate spans two captures), and a
     request whose transfer is older than the captures kept is told so, with
-    how many earlier captures were deleted, instead of an empty endpoint."""
+    how many earlier captures were deleted, and shown no figure for it."""
     run_dir = _two_endpoint_run(tmp_path)
     decode = run_dir / "obs-decode0" / "events.jsonl"
     rows = [json.loads(line) for line in decode.read_text().splitlines()]
@@ -792,6 +792,8 @@ def test_a_rotated_recording_reads_as_one_and_says_what_it_no_longer_holds(
     assert [f["key"] for f in here["figures"]].count("eth0_received") == 1
     assert (here["kept"]["deleted"], there["kept"]["deleted"]) == (0, 3)
     assert there["sample_ms"] is None
+    # its samples of the transfer are gone: no figure says what they showed
+    assert there["figures"] == []
     told = [f["text"] for f in analysis["findings"] if "no longer holds" in f["text"]]
     assert len(told) == 1 and "3 earlier captures were deleted" in told[0], told
 
