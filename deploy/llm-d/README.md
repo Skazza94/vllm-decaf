@@ -299,6 +299,41 @@ Requirements of the observer:
   the same process as a scheduler or worker, which the records say). Remove
   `tcp` from the probes and from `required` to leave them out.
 
+**How often it samples, and what that costs.** `interval_s` in
+`observer-<side>.json` is the time between two samples of the interface, the
+threads and the interrupts: a quarter of a second as written. The sockets are
+read once per discovery scan, `discovery_interval_s`, a quarter of a second
+unless set: an `interval_s` below it gives finer samples of everything but the
+sockets, so lower both to see the sockets more often. The
+[probe options](../../docs/observability/kv_profiler/observer.md#probe-options)
+give the accepted values.
+
+A shorter interval costs two things, both in proportion to it:
+
+- **CPU, on the observer's own CPU.** It samples outside the transfer path and
+  shares no CPU with the server, so the cost is the load on that one CPU. Each
+  capture says what it was: every sample writes a `probe_resource` row with the
+  CPU time the observer has used since it started (`cpu_s`, over `elapsed_ns`)
+  and the samples it has skipped because one ran past the next one's time
+  (`observation_gaps`). Check them after changing the interval: a CPU share
+  that leaves the observer little room, or any gap, means the interval is too
+  short for that pod.
+- **The size of the capture.** A sample writes its rows whether or not requests
+  are running, one of them per owned socket, so the capture grows with the time
+  the pod is up, the sampling rate and the number of connections.
+
+**The capture's limit.** A capture ends at `output_bytes`: 1 GiB as written,
+the largest the observer accepts (256 MiB when not set). When it gets there the
+observer exits, the capture it was writing is left incomplete, and Kubernetes
+restarts the sidecar, which starts a new attempt with a new capture. The pod is
+not Ready, so not routed to, from the exit until the new observer records
+(`kubectl get pods` counts the restarts, and a pod that keeps reaching the limit
+waits longer before each one). So this overlay is for a recording of bounded
+length: delete the deployment when the workload is done, as the
+[tutorial](TUTORIAL.md) does, and raise `interval_s` for one that has to stay up
+longer. The size of `events.jsonl` under `observer/attempt-*/captures/` says how
+far a capture is.
+
 ### eBPF events (opt-in)
 
 The observer can also record TCP retransmits, resets and state changes with its

@@ -1,6 +1,7 @@
 {
   "probes": {
-    "interval_s": 1,
+    "interval_s": 0.25,
+    "output_bytes": 1073741824,
     "interfaces": [
       "eth0"
     ],

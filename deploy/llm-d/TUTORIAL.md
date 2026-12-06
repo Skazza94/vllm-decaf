@@ -319,8 +319,10 @@ connections between the pods and the interrupts' rates. Click a request: its
 panel now also sets its two pods side by side over the samples that overlap
 its transfer (the posting thread's CPU, the interface's bytes, the connections
 to the other pod with their RTT and retransmissions), and names what stands
-out among them. The observer samples once a second, so for a transfer shorter
-than that these figures describe the second around it.
+out among them. The observer samples four times a second, so for a transfer
+shorter than a sample these figures describe the quarter of a second around
+it. [The observer](README.md#the-observer-l3) in the README says what that
+interval costs and how to change it.
 
 L2 and L3 are independent of each other. To record both in one run, add the
 collector to the `profiling` overlay: see

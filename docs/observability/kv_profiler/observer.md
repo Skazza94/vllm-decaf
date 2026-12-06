@@ -38,7 +38,7 @@ endpoint allowlists. An unknown key is refused.
 | --- | --- | --- |
 | `interval_s`, `slow_interval_s` | 1, 5 | seconds, 0.1..3600 |
 | `tcp` | `{}` (off) | `owned_sockets: true`, optional `local_ports`, `peer_ports`, `exclude_ports` (each at most 64 ports, 1..65535) |
-| `discovery_interval_s` | 0.25 | seconds, 0.05..10 |
+| `discovery_interval_s` | 0.25 | seconds, 0.05..10; a sample records the owned sockets as the latest scan read them, so they are never sampled more often than this |
 | `interfaces` | `[]` | at most eight names of `[A-Za-z0-9_.-]` (not `.` or `..`) |
 | `driver_statistics` | false | needs `interfaces` |
 | `rdma_ports` | `[]` | at most eight `{device, port}`, port 1..255 |
@@ -48,7 +48,7 @@ endpoint allowlists. An unknown key is refused.
 | `max_threads` | 256 | 1..1024 |
 | `max_sockets` | 1024 | 1..1024 (it can only be lowered) |
 | `queue_rows` | 4096 | 1..65536; a TCP sample queues one row per owned socket, so keep it above `max_sockets` |
-| `output_bytes` | 256 MiB | 4096 bytes..1 GiB |
+| `output_bytes` | 256 MiB | 4096 bytes..1 GiB; a capture that reaches it ends there, incomplete, and the observer exits with an error |
 | `ebpf` | `{}` (off) | see [Opt-in TCP eBPF events](#opt-in-tcp-ebpf-events); disabled, only `enabled: false` |
 | `required` | `[]` | enabled sources among `ebpf`, `tcp`, `netdev`, `driver`, `rdma`, `qp`, `threads`, `interrupts` |
 
