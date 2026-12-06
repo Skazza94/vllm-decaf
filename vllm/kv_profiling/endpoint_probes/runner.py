@@ -7,6 +7,7 @@ import json
 import os
 import resource
 import select
+import shutil
 import sys
 import threading
 import time
@@ -148,12 +149,8 @@ class Observer:
         self.ebpf = None
         self.config, self.run_id, self.role = config, run_id, role
         self.input_dir, self.endpoint = input_dir, endpoint
-        self.process_id = str(uuid4())
+        self.output_dir = Path(output_dir)
         self.stop_event = threading.Event()
-        self.failed_required = 0
-        self.ebpf_failures = 0
-        self.ebpf_event_loss = {}
-        self.isolation_failures = 0
         self.verified_processes = set()
         self.inventory = inventory
         # The endpoint's serving processes: every recorder's process in the
@@ -166,42 +163,14 @@ class Observer:
         targets.setdefault(owner_pid, {
             "pid": owner_pid, "start_ticks": owner_start, "role": "owner"})  # fmt: skip
         self.thread_targets = list(targets.values())
-        # The endpoint's connector sockets, by identity: TCP sampling and eBPF
-        # select these, never an address.
-        self.discovery = self.tracker = self.last_scan = None
-        self.discovery_failures = 0
-        self.sampled_scan = None  # the scan whose sockets were last sampled
-        if config.tcp or config.ebpf.get("enabled"):
-            from .sockets import Discovery, Tracker
-
-            self.discovery = Discovery(
-                [
-                    {
-                        "pid": meta["pid"],
-                        "start_ticks": meta["start_ticks"],
-                        "role": meta["context"]["role"],
-                        "engine_id": meta["context"].get("engine_id"),
-                        "rank": meta["context"].get("rank"),
-                        "net_namespace": meta.get("net_namespace"),
-                        "pid_namespace": meta.get("pid_namespace"),
-                    }
-                    for meta in inventory
-                ]
-            )
-            self.tracker = Tracker()
-        self.samples = self.gaps = 0
-        self.previous = {}
-        self.seen_identities = {}
-        self.started_cpu = time.process_time()
-        self.started_ns = time.monotonic_ns()
-        self.metadata = {
+        # what every capture of this observer says of it; a capture adds its
+        # own identity and its place among them
+        self.base_metadata = {
             "schema": 1,
             "probe_schema": 1,
             "capture_format": CAPTURE_FORMAT,
             "type": "metadata",
             "run_id": run_id,
-            "process_id": self.process_id,
-            "clock_id": str(uuid4()),
             "clock_source": "CLOCK_MONOTONIC",
             "boot_id": netdev.read_small("/proc/sys/kernel/random/boot_id"),
             "time_namespace": _time_namespace(),
@@ -241,18 +210,78 @@ class Observer:
                 "L2": False,
             },
         }
+        # Rotation: the closed captures still on disk (oldest first), how many
+        # captures came before the one being written and how many of them were
+        # deleted, and the most bytes one pass of the loop has written.
+        self.closed = []
+        self.rotations = self.rotated_out = 0
+        self.largest_pass = 0
         try:
-            self.writer = Writer(
-                Path(output_dir) / run_id / self.process_id, self.metadata, config
-            )
+            self.open_capture(str(uuid4()), None)
         except BaseException:
             os.close(self.pidfd)
             raise
+
+    def open_capture(self, process_id, predecessor):
+        """Start a capture that reads on its own: its identity, its counters
+        and the admissions of the sockets owned now are all its own, whether
+        it is the observer's first or follows a rotation."""
+        config = self.config
+        self.process_id = process_id
+        self.failed_required = 0
+        self.ebpf_failures = 0
+        self.ebpf_event_loss = {}
+        self.isolation_failures = 0
+        # The endpoint's connector sockets, by identity: TCP sampling and eBPF
+        # select these, never an address.
+        self.discovery = self.tracker = self.last_scan = None
+        self.discovery_failures = 0
+        self.sampled_scan = None  # the scan whose sockets were last sampled
+        if config.tcp or config.ebpf.get("enabled"):
+            from .sockets import Discovery, Tracker
+
+            self.discovery = Discovery(
+                [
+                    {
+                        "pid": meta["pid"],
+                        "start_ticks": meta["start_ticks"],
+                        "role": meta["context"]["role"],
+                        "engine_id": meta["context"].get("engine_id"),
+                        "rank": meta["context"].get("rank"),
+                        "net_namespace": meta.get("net_namespace"),
+                        "pid_namespace": meta.get("pid_namespace"),
+                    }
+                    for meta in self.inventory
+                ]
+            )
+            self.tracker = Tracker()
+        self.samples = self.gaps = 0
+        self.previous = {}
+        self.seen_identities = {}
+        self.started_cpu = time.process_time()
+        self.started_ns = time.monotonic_ns()
+        self.metadata = {
+            **self.base_metadata,
+            "process_id": process_id,
+            "clock_id": str(uuid4()),
+            # this capture among its observer's: how many came before it, the
+            # one it continues, and how many of the earlier ones were deleted
+            # to keep at most ``output_captures`` on disk
+            "rotation": {
+                "index": self.rotations,
+                "previous": predecessor,
+                "deleted": self.rotated_out,
+            },
+        }
+        self.ebpf = None
+        self.writer = Writer(
+            self.output_dir / self.run_id / process_id, self.metadata, config
+        )
         if config.ebpf.get("enabled"):
             from .ebpf import Collector, Settings
 
             self.ebpf = Collector(
-                Settings(**config.ebpf), inventory, self.writer.directory / "ebpf"
+                Settings(**config.ebpf), self.inventory, self.writer.directory / "ebpf"
             )
             self.ebpf.start()
             self.wait_ebpf_answer()
@@ -730,6 +759,94 @@ class Observer:
             "observation_gaps": self.gaps,
         }
 
+    def rotation_due(self) -> bool:
+        """Whether the capture has no room left under ``output_bytes`` for
+        another pass and its closing rows: three of the largest pass so far
+        (and what a stopping eBPF collector may still deliver), at most half
+        the capture. A capture holds one scheduled sample at least."""
+        reserve = max(64 << 10, 3 * self.largest_pass)
+        if self.ebpf is not None:
+            from .ebpf import QUEUE_BYTES
+
+            reserve += QUEUE_BYTES
+        reserve = min(reserve, self.config.output_bytes // 2)
+        # the sample a rotated capture opens with is not one of its schedule
+        return (
+            self.samples > (1 if self.rotations else 0)
+            and self.writer.bytes + reserve > self.config.output_bytes
+        )
+
+    def close_capture(self, reason, *, successor=None, controller=False, closure=None):
+        """End the capture with its terminal record. A capture that ends for a
+        rotation is complete when it lost and missed nothing; the observer's
+        last one, also only when the controller stopped it with the endpoint's
+        recorders closed."""
+        if self.ebpf:
+            native = self.ebpf.stop(self.writer, self.ebpf_row)
+            self.ebpf_row({"type": "lifecycle", **native})
+            if not native.get("clean") and "ebpf" in self.config.required:
+                self.failed_required += 1
+            # a clean run with known event loss is degraded: it ran, but its
+            # events cannot certify counter agreement
+            self.ebpf_event_loss = native.get("event_loss") or {}
+        complete = (
+            not self.failed_required
+            and not self.ebpf_failures
+            and not self.isolation_failures
+            and not self.gaps
+        )
+        if reason == "rotated":
+            status = more = {"rotated_to": successor}
+        else:
+            complete = (
+                complete
+                and controller
+                and closure["all_closed"]
+                and reason == "controller_stop"
+            )
+            more = {"controller_children_closed": controller, "core": closure}
+            status = {**more, "owner_exit_is_not_child_closure": True}
+        self.emit(
+            "lifecycle",
+            self.endpoint,
+            time.monotonic_ns(),
+            {"stop_reason": reason, **status},
+            kind="probe_status",
+        )
+        return self.writer.close(
+            complete,
+            reason,
+            {
+                **self.resources(),
+                "required_source_failures": self.failed_required,
+                "ebpf_failures": self.ebpf_failures,
+                "ebpf_degraded": bool(self.ebpf_event_loss),
+                "ebpf_event_loss": self.ebpf_event_loss,
+                "isolation_failures": self.isolation_failures,
+                **more,
+            },
+        )
+
+    def rotate(self):
+        """Close the capture and continue in a new one, deleting this
+        observer's oldest captures beyond ``output_captures``. The new capture
+        opens with a discovery and a sample, so what it shows starts where the
+        closed one ends; with eBPF events, their collector is stopped and
+        started with its capture, and the events in between are not recorded."""
+        successor = str(uuid4())
+        closed, directory = self.process_id, self.writer.directory
+        self.close_capture("rotated", successor=successor)
+        if self.writer.error:
+            # the capture could not be saved: nothing to continue from
+            raise RuntimeError(f"probe writer failed at rotation: {self.writer.error}")
+        self.closed.append(directory)
+        while len(self.closed) > self.config.output_captures - 1:
+            shutil.rmtree(self.closed.pop(0))
+            self.rotated_out += 1
+        self.rotations += 1
+        self.open_capture(successor, closed)
+        self.sample(True)
+
     def run(self, *, stop_file, endpoint_complete_file):
         next_tick = next_slow = time.monotonic()
         cadence = None
@@ -742,8 +859,13 @@ class Observer:
         try:
             while True:
                 now = time.monotonic()
+                written = self.writer.bytes
                 if self.writer.error:
                     reason = "writer_error"
+                    print(
+                        f"the capture's writer failed: {self.writer.error}",
+                        file=sys.stderr,
+                    )
                     break
                 if cadence is not None:
                     due, missed = cadence.due(now)
@@ -801,6 +923,18 @@ class Observer:
                     waker = self.ebpf.wake
                     waker.clear()
                 self.service_ebpf()
+                self.largest_pass = max(self.largest_pass, self.writer.bytes - written)
+                if self.rotation_due():
+                    self.rotate()
+                    # the new capture's schedule starts at its opening sample:
+                    # the time the rotation took is between the two captures,
+                    # not a gap of either
+                    after = time.monotonic()
+                    while next_tick <= after:
+                        next_tick += self.config.interval_s
+                    if cadence is not None:
+                        cadence.next = after + self.config.discovery_interval_s
+                    continue
                 wake = next_tick if cadence is None else min(next_tick, cadence.next)
                 # rows still queued: the next batch at once, after this pass's
                 # sampling and stop checks (a full writer first drains a little)
@@ -826,49 +960,7 @@ class Observer:
                     # capture still ends with its terminal record, incomplete
                     controller = False
             closure = core_completion(self.input_dir, self.run_id, self.inventory)
-            if self.ebpf:
-                native = self.ebpf.stop(self.writer, self.ebpf_row)
-                self.ebpf_row({"type": "lifecycle", **native})
-                if not native.get("clean") and "ebpf" in self.config.required:
-                    self.failed_required += 1
-                # a clean run with known event loss is degraded: it ran, but its
-                # events cannot certify counter agreement
-                self.ebpf_event_loss = native.get("event_loss") or {}
-            complete = (
-                controller
-                and closure["all_closed"]
-                and not self.failed_required
-                and not self.ebpf_failures
-                and not self.isolation_failures
-                and not self.gaps
-                and reason == "controller_stop"
-            )
-            self.emit(
-                "lifecycle",
-                self.endpoint,
-                time.monotonic_ns(),
-                {
-                    "stop_reason": reason,
-                    "controller_children_closed": controller,
-                    "core": closure,
-                    "owner_exit_is_not_child_closure": True,
-                },
-                kind="probe_status",
-            )
-            return self.writer.close(
-                complete,
-                reason,
-                {
-                    **self.resources(),
-                    "required_source_failures": self.failed_required,
-                    "ebpf_failures": self.ebpf_failures,
-                    "ebpf_degraded": bool(self.ebpf_event_loss),
-                    "ebpf_event_loss": self.ebpf_event_loss,
-                    "isolation_failures": self.isolation_failures,
-                    "controller_children_closed": controller,
-                    "core": closure,
-                },
-            )
+            return self.close_capture(reason, controller=controller, closure=closure)
         finally:
             if self.ebpf and self.ebpf.child and self.ebpf.running():
                 self.ebpf.stop(self.writer, self.ebpf_row)

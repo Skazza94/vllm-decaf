@@ -106,6 +106,9 @@ class Writer:
         self.maximum = config.output_bytes
         self.sequence = 0
         self.saved_sequence = 0
+        # what the capture holds once its queue is written, its metadata row
+        # included: the observer rotates on it, before the limit
+        self.bytes = len(json.dumps(metadata, allow_nan=False)) + 1
         self.dropped = 0
         self.error = None
         self.footer = None
@@ -114,6 +117,9 @@ class Writer:
             "probe_schema": 1,
             "run_id": metadata["run_id"],
             "process_id": metadata["process_id"],
+            # its place among its observer's captures: the latest is the one
+            # being written
+            "rotation": (metadata.get("rotation") or {}).get("index", 0),
             "ready": False,
             "saved": False,
             "complete": False,
@@ -149,6 +155,7 @@ class Writer:
             return
         try:
             self.queue.put_nowait((self.sequence, raw))
+            self.bytes += len(raw)
             return self.sequence
         except queue.Full:
             self.dropped += 1

@@ -193,11 +193,15 @@ class EndpointObserver:
             problems.append(f"inspected exit code {code!r} is not the waited {status['exit_code']!r}")
         if not status["removed"]:
             problems.append(f"the container was not removed: {status.get('remove_error')}")
-        captures = list((self.output / "captures").glob(f"{self.run_id}/*/manifest.json"))
-        process_id = None
-        if len(captures) == 1:
+        # the capture the observer was writing: the latest of those it kept
+        # (a rotation starts a new one)
+        process_id, latest = None, -1
+        for path in (self.output / "captures").glob(f"{self.run_id}/*/manifest.json"):
             with contextlib.suppress(OSError, ValueError, AttributeError):
-                process_id = json.loads(captures[0].read_text()).get("process_id")
+                manifest = json.loads(path.read_text())
+                index = manifest.get("rotation")
+                if type(index) is int and index > latest:
+                    process_id, latest = manifest.get("process_id"), index
         record = {"run_id": self.run_id, "endpoint": self.endpoint, "process_id": process_id,
                   "exit_code": status["exit_code"], "killed": killed, "timed_out": status["timed_out"],
                   "launcher": "docker", "problems": problems, "evidence": status}

@@ -48,7 +48,8 @@ endpoint allowlists. An unknown key is refused.
 | `max_threads` | 256 | 1..1024 |
 | `max_sockets` | 1024 | 1..1024 (it can only be lowered) |
 | `queue_rows` | 4096 | 1..65536; a TCP sample queues one row per owned socket, so keep it above `max_sockets` |
-| `output_bytes` | 256 MiB | 4096 bytes..1 GiB; a capture that reaches it ends there, incomplete, and the observer exits with an error |
+| `output_bytes` | 256 MiB | 4096 bytes..1 GiB; the size of one capture, after which the observer continues in a new one ([Rotation](#rotation)) |
+| `output_captures` | 4 | 1..64; the captures an observer keeps on disk, the one it is writing included |
 | `ebpf` | `{}` (off) | see [Opt-in TCP eBPF events](#opt-in-tcp-ebpf-events); disabled, only `enabled: false` |
 | `required` | `[]` | enabled sources among `ebpf`, `tcp`, `netdev`, `driver`, `rdma`, `qp`, `threads`, `interrupts` |
 
@@ -373,6 +374,41 @@ controller notification interval (`owner_exit_grace_s`, 2 s by default), then
 marks a timeout incomplete. Kernel driver I/O can outlast user-space deadlines.
 Observer failure never signals or stops the server.
 
+### Rotation
+
+A capture holds at most `output_bytes`. An observer left running does not end
+there: when its capture has no room left for another pass and its closing rows,
+it closes that capture and continues in a new one, in the same process and
+without leaving readiness.
+
+- **Each capture reads on its own.** A new capture has its own `process_id` and
+  clock ID and its own counters (samples, gaps, failures, CPU time). It opens
+  with a discovery scan and a sample, so the sockets owned at that moment are
+  admitted again under its own admission IDs, and no row of it refers to an
+  earlier capture.
+- **They follow one another.** The metadata's `rotation` gives the capture's
+  `index` among its observer's (0 for the first), the `previous` capture's
+  process ID and how many earlier ones were `deleted`. A capture closed for a
+  rotation ends with `reason: "rotated"` and names the next one (`rotated_to`).
+  It is complete when it lost and missed nothing. Only the observer's last
+  capture ends with the shutdown described above.
+- **What is kept.** The observer keeps `output_captures` captures, counting the
+  one it is writing, and deletes its oldest before it opens another. One
+  observer therefore uses at most `output_captures` times `output_bytes` (and,
+  with eBPF events, each capture's collector files), and a recording longer
+  than that keeps its most recent part. The recorders' L1 captures are not
+  rotated.
+- **Between two captures.** The time a rotation takes lies between the last
+  sample of one capture and the first of the next, and is a gap of neither:
+  closing one file and opening another. With eBPF events the collector is
+  stopped with its capture and a new one is loaded and attached for the next,
+  so the TCP events in between are not recorded.
+
+A rotation that cannot close or open a capture (an unwritable or full
+directory) ends the observer with an error. The writer still refuses any row
+past `output_bytes`: an observer whose single pass does not fit in half a
+capture can reach it, and exits with the reason on its standard error.
+
 ### Running it as a sidecar
 
 `--sidecar SETTINGS --run-id <UUID> --endpoint <ID>` runs the launcher itself
@@ -435,7 +471,7 @@ echo '{"run_id": "<UUID>", "endpoint": "decode0", "process_id": "<capture proces
 | --- | --- | --- |
 | `schema` | may be omitted (it is written) | 1 |
 | `run_id`, `endpoint` | | The run and endpoint |
-| `process_id` | | The observer capture's own, so a record from an earlier attempt never certifies a later one; `null` when no capture exists |
+| `process_id` | | The observer capture's own (after rotations, that of the capture it was writing: the highest `rotation` among the manifests), so a record from an earlier attempt never certifies a later one; `null` when no capture exists |
 | `exit_code` | | The observer's exit code |
 | `signal` | `null` | The terminating signal |
 | `killed` | `null` | `null`, `oom` or `signal` |
@@ -449,7 +485,7 @@ anything is written.
 
 `--check-capture` requires a well-formed record of a clean exit of this
 attempt: exit 0, no signal, not killed, not timed out, no problems. It never
-reads a container runtime's own records. A capture carries `capture_format: 2`
+reads a container runtime's own records. A capture carries `capture_format: 3`
 from its creation; an earlier capture is refused, to be rerun.
 
 ### In the e2e harness
@@ -554,8 +590,8 @@ different clock domains before comparing times.
 
 The observer bounds sockets (1,024), interfaces/ports (eight each), driver
 statistics (4,096), netlink dumps (4 MiB), queued rows (4,096 by default, 16
-KiB each), `/proc/interrupts` (64 MiB), output size and polling rates. Large
-counter sets are chunked.
+KiB each), `/proc/interrupts` (64 MiB), output size (one capture's, and the
+number of captures kept) and polling rates. Large counter sets are chunked.
 
 It skips missed ticks rather than catching up, records gaps/loss and never
 fabricates completeness. Final manifests retain observer CPU/RSS accounting
@@ -570,7 +606,10 @@ their limits.
 Offline validation checks:
 
 - the full core inventory;
-- the raw observer event file and terminal records;
+- the raw observer event file and terminal records, of every capture the
+  observer kept;
+- after rotations, that the kept captures follow one another without a break
+  (the result's `rotation` counts those kept and those deleted);
 - the loss/isolation status;
 - matching run/endpoint/config identities and the package hash;
 - the saved observer container exit/timeout/cleanup status.

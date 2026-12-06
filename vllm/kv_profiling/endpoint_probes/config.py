@@ -46,7 +46,12 @@ class ProbeConfig:
     required: list[str] = field(default_factory=list)
     max_sockets: int = 1024
     queue_rows: int = 4096
+    # One capture's size. A capture that has no room left for another pass
+    # is closed and the observer continues in a new one (a rotation).
     output_bytes: int = 256 << 20
+    # Captures an observer keeps on disk, the one it is writing included: a
+    # rotation deletes its oldest beyond these.
+    output_captures: int = 4
     ebpf: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -59,6 +64,7 @@ class ProbeConfig:
         integer(self.max_sockets, 1, 1024, "max_sockets")
         integer(self.queue_rows, 1, 65536, "queue_rows")
         integer(self.output_bytes, 4096, 1 << 30, "output_bytes")
+        integer(self.output_captures, 1, 64, "output_captures")
         for name in ("driver_statistics", "qp", "threads", "interrupts"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")

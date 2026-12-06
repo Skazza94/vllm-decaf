@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared, streaming capture validation for the CLI, harness and offline joins."""
 
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -389,11 +390,53 @@ def core_completion(directory, run_id, expected=None):
     return {"captures": count, "all_closed": not problems, "problems": problems}
 
 
+def rotation_problems(captures):
+    """Why an attempt's captures, in order, are not one observer's unbroken
+    recording: each continues the one before it and names the one after it,
+    and those missing at the head are the ones it deleted."""
+    problems = []
+    rotations = [health["metadata"].get("rotation") for _, health in captures]
+    if any(
+        not isinstance(r, dict)
+        or type(r.get("index")) is not int
+        or type(r.get("deleted")) is not int
+        for r in rotations
+    ):
+        return ["observer capture without its place among the captures"]
+    first, last = rotations[0], rotations[-1]
+    if first["index"] != last["deleted"] or (first["index"] == 0) != (
+        first["previous"] is None
+    ):
+        problems.append(
+            "the earliest capture kept is not the first after those deleted "
+            f"(index {first['index']}, {last['deleted']} deleted)"
+        )
+    for (_, before), (_, after) in zip(captures, captures[1:]):
+        prior, following = before["metadata"], after["metadata"]
+        end = before["end"] or {}
+        if (
+            following["rotation"]["index"] != prior["rotation"]["index"] + 1
+            or following["rotation"]["previous"] != prior.get("process_id")
+            or end.get("reason") != "rotated"
+            or end.get("stats", {}).get("rotated_to") != following.get("process_id")
+        ):
+            problems.append(
+                f"capture {prior.get('process_id')} is not continued by "
+                f"{following.get('process_id')}"
+            )
+    return problems
+
+
 def endpoint_capture(directory, core_dir):
-    """Validate saved observer data and exit status; never trust manifests alone."""
+    """Validate saved observer data and exit status; never trust manifests alone.
+
+    An attempt holds one capture, or the captures a rotating observer kept:
+    each is checked on its own, they must follow one another without a break,
+    and the last one carries the proof of the observer's shutdown."""
     directory = Path(directory)
     problems = []
     ebpf = {"degraded": False, "event_loss": {}}
+    rotation = {"captures": 0, "deleted": 0}
     try:
         config = read_json(directory / "config.json")
         run, endpoint = config["run_id"], config["endpoint"]
@@ -411,140 +454,57 @@ def endpoint_capture(directory, core_dir):
             if package_hash != config["package_sha256"]:
                 problems.append("observer package hash mismatch")
         paths = list((directory / "captures").glob(f"{run}/*/manifest.json"))
-        if len(paths) != 1:
-            raise ValueError("expected one observer capture")
-        manifest = read_json(paths[0])
-        health = inspect_trace(paths[0].with_name("events.jsonl"), probe=True)
-        problems.extend(health["problems"])
-        meta = health["metadata"]
-        if meta.get("capture_format") != CAPTURE_FORMAT:
-            raise ValueError(
-                f"capture format {meta.get('capture_format')!r} is an earlier "
-                f"observer's, not {CAPTURE_FORMAT}: rerun the capture"
-            )
-        context = meta.get("context", {})
-        # the identities the observer found and froze before it was ready,
-        # against the recorders its launcher expected
-        frozen = meta.get("inventory")
-        validate_inventory(frozen, run)
-        # the launch config as the CLI accepts it, and the frozen counts with
-        # the same types, before any comparison
-        for problem in launch_config_problems(config):
-            problems.append("observer launch config: " + problem)
-        for problem in expected_problems(meta.get("expected")):
-            problems.append("observer frozen counts: " + problem)
-        if meta.get("expected") != config.get("expected") or recorder_counts(
-            frozen
-        ) != config.get("expected"):
-            problems.append(
-                "observer inventory is not the launcher's expected recorders"
-            )
-        if config.get("role") not in ("prefill", "decode") or side_problems(
-            frozen, config["role"]
-        ):
-            problems.append("observer recorders are not this endpoint side's")
-        if owner_problems(meta.get("owner"), frozen, meta.get("owner_evidence")):
-            problems.append(
-                "observer owner not shown by its frozen evidence: "
-                + "; ".join(
-                    owner_problems(
-                        meta.get("owner"), frozen, meta.get("owner_evidence")
-                    )
-                )  # fmt: skip
-            )
-        if meta.get("code_sha256") != code_digest():
-            problems.append(
-                "observer code differs from this checker's: check a capture with "
-                "the observer code that made it"
-            )
-        # Every frontend (one API server, or one a DP rank) shares the
-        # observer's boot and namespaces. The owner is the process the
-        # controller configured: the frontend itself when there is one, else
-        # the API servers' common parent (the serving process).
-        fronts = [item for item in frozen if item["context"]["role"] == "frontend"]
-        owner = meta.get("owner", {})
-        if (
-            not fronts
-            or context.get("role") != "endpoint_observer"
-            or meta.get("clock_source") != "CLOCK_MONOTONIC"
-            or not isinstance(meta.get("clock_id"), str)
-            or not meta["clock_id"]
-            or not (
-                meta.get("time_namespace") is None
-                or isinstance(meta.get("time_namespace"), str)
-            )
-            or any(
-                meta.get(key) != front[key]
-                for front in fronts
-                for key in ("boot_id", "net_namespace", "pid_namespace")
-            )
-            or (
-                len(fronts) == 1
-                and (owner.get("pid"), owner.get("start_ticks"))
-                != (fronts[0]["pid"], fronts[0]["start_ticks"])
-            )
-            or any(
-                owner.get(key) != fronts[0][key]
-                for key in ("net_namespace", "pid_namespace")
-            )
-        ):
-            problems.append("observer namespace/clock/owner identity mismatch")
-        if (
-            meta.get("run_id") != run
-            or context.get("endpoint") != endpoint
-            or context.get("endpoint_role") != config["role"]
-            or meta.get("config_sha256") != expected_hash
-            or meta.get("package_sha256") != package_hash
-            or meta.get("affinity") != sorted(config["cpus"])
-        ):
-            problems.append("observer run/endpoint/config identity mismatch")
-        if (
-            manifest.get("run_id") != run
-            or manifest.get("process_id") != meta.get("process_id")
-            or manifest.get("complete") is not True
-            or manifest.get("saved") is not True
-            or manifest.get("end") != health["end"]
-        ):
-            problems.append("observer manifest/terminal mismatch")
-        if (
-            not health["cpu_verified"]
-            or not health["scopes"].get("observer")
-            or not health["end"]
-            or health["end"].get("reason") != "controller_stop"
-        ):
-            problems.append("observer sampling/isolation/shutdown evidence missing")
-        end_stats = (health["end"] or {}).get("stats", {})
-        # known eBPF event loss, from the recorded counters: the capture
-        # stands, marked degraded; a footer that says otherwise is a problem
-        loss = health.get("ebpf_event_loss") or {}
-        ebpf = {"degraded": bool(loss), "event_loss": loss}
-        if "ebpf_event_loss" in end_stats and (
-            end_stats.get("ebpf_event_loss") != loss
-            or end_stats.get("ebpf_degraded") is not bool(loss)
-        ):
-            problems.append("eBPF loss footer disagrees with the recorded counters")
-        if (
-            end_stats.get("controller_children_closed") is not True
-            or end_stats.get("core", {}).get("all_closed") is not True
-            or type(end_stats.get("samples")) is not int
-            or end_stats["samples"] < 1
-            or any(
-                type(end_stats.get(key)) is not int or end_stats[key] != 0
-                for key in (
-                    "isolation_failures",
-                    "required_source_failures",
-                    "observation_gaps",
+        if not paths:
+            raise ValueError("no observer capture")
+        if len(paths) > ProbeConfig(**config["probes"]).output_captures:
+            raise ValueError("more observer captures than the observer keeps")
+        captures = []
+        for path in paths:
+            health = inspect_trace(path.with_name("events.jsonl"), probe=True)
+            if health["metadata"].get("capture_format") != CAPTURE_FORMAT:
+                raise ValueError(
+                    f"capture format {health['metadata'].get('capture_format')!r} "
+                    f"is an earlier observer's, not {CAPTURE_FORMAT}: rerun the "
+                    "capture"
                 )
+            captures.append((read_json(path), health))
+        with contextlib.suppress(KeyError, TypeError, AttributeError):
+            captures.sort(key=lambda item: item[1]["metadata"]["rotation"]["index"])
+        broken = rotation_problems(captures)
+        problems.extend(broken)
+        if not broken:
+            rotation = {
+                "captures": len(captures),
+                "deleted": captures[-1][1]["metadata"]["rotation"]["deleted"],
+            }
+        frozen = None
+        for number, (manifest, health) in enumerate(captures):
+            last = number == len(captures) - 1
+            found = _capture_problems(
+                manifest, health, config, expected_hash, package_hash, last
             )
-        ):
-            problems.append("observer terminal closure/coverage proof missing")
-        for source in config["probes"].get("required", []):
-            scope = "socket" if source == "tcp" else source
-            if not health["scopes"].get(scope):
-                problems.append("required source observation missing: " + source)
-        # How the observer ended, from whatever launched and reaped it: never
-        # a container runtime's own records (any deployment writes this one).
-        problems.extend(exit_problems(directory, run, endpoint, meta.get("process_id")))
+            meta = health["metadata"]
+            problems.extend(
+                found if len(captures) == 1
+                else [f"{meta.get('process_id')}: {p}" for p in found]
+            )  # fmt: skip
+            # known eBPF event loss, from the recorded counters: the capture
+            # stands, marked degraded
+            loss = health.get("ebpf_event_loss") or {}
+            if loss:
+                ebpf["degraded"] = True
+                ebpf["event_loss"] = (
+                    loss if len(captures) == 1
+                    else {**ebpf["event_loss"], meta.get("process_id"): loss}
+                )  # fmt: skip
+            if last:
+                frozen = meta.get("inventory")
+                # How the observer ended, from whatever launched and reaped
+                # it: never a container runtime's own records (any deployment
+                # writes this one).
+                problems.extend(
+                    exit_problems(directory, run, endpoint, meta.get("process_id"))
+                )
         closure = core_completion(core_dir, run, frozen)
         problems.extend(closure["problems"])
     except (
@@ -556,4 +516,137 @@ def endpoint_capture(directory, core_dir):
         AttributeError,
     ) as error:
         problems.append(str(error))
-    return {"complete": not problems, "problems": problems, "ebpf": ebpf}
+    return {
+        "complete": not problems,
+        "problems": problems,
+        "ebpf": ebpf,
+        "rotation": rotation,
+    }
+
+
+def _capture_problems(manifest, health, config, expected_hash, package_hash, last):
+    """One capture's own problems. ``last`` is the observer's final capture,
+    which ends with its shutdown; an earlier one ends with a rotation."""
+    problems = list(health["problems"])
+    run, endpoint = config["run_id"], config["endpoint"]
+    meta = health["metadata"]
+    context = meta.get("context", {})
+    # the identities the observer found and froze before it was ready,
+    # against the recorders its launcher expected
+    frozen = meta.get("inventory")
+    validate_inventory(frozen, run)
+    # the launch config as the CLI accepts it, and the frozen counts with
+    # the same types, before any comparison
+    for problem in launch_config_problems(config):
+        problems.append("observer launch config: " + problem)
+    for problem in expected_problems(meta.get("expected")):
+        problems.append("observer frozen counts: " + problem)
+    if meta.get("expected") != config.get("expected") or recorder_counts(
+        frozen
+    ) != config.get("expected"):
+        problems.append("observer inventory is not the launcher's expected recorders")
+    if config.get("role") not in ("prefill", "decode") or side_problems(
+        frozen, config["role"]
+    ):
+        problems.append("observer recorders are not this endpoint side's")
+    if owner_problems(meta.get("owner"), frozen, meta.get("owner_evidence")):
+        problems.append(
+            "observer owner not shown by its frozen evidence: "
+            + "; ".join(
+                owner_problems(meta.get("owner"), frozen, meta.get("owner_evidence"))
+            )
+        )
+    if meta.get("code_sha256") != code_digest():
+        problems.append(
+            "observer code differs from this checker's: check a capture with "
+            "the observer code that made it"
+        )
+    # Every frontend (one API server, or one a DP rank) shares the
+    # observer's boot and namespaces. The owner is the process the
+    # controller configured: the frontend itself when there is one, else
+    # the API servers' common parent (the serving process).
+    fronts = [item for item in frozen if item["context"]["role"] == "frontend"]
+    owner = meta.get("owner", {})
+    if (
+        not fronts
+        or context.get("role") != "endpoint_observer"
+        or meta.get("clock_source") != "CLOCK_MONOTONIC"
+        or not isinstance(meta.get("clock_id"), str)
+        or not meta["clock_id"]
+        or not (
+            meta.get("time_namespace") is None
+            or isinstance(meta.get("time_namespace"), str)
+        )
+        or any(
+            meta.get(key) != front[key]
+            for front in fronts
+            for key in ("boot_id", "net_namespace", "pid_namespace")
+        )
+        or (
+            len(fronts) == 1
+            and (owner.get("pid"), owner.get("start_ticks"))
+            != (fronts[0]["pid"], fronts[0]["start_ticks"])
+        )
+        or any(
+            owner.get(key) != fronts[0][key]
+            for key in ("net_namespace", "pid_namespace")
+        )
+    ):
+        problems.append("observer namespace/clock/owner identity mismatch")
+    if (
+        meta.get("run_id") != run
+        or context.get("endpoint") != endpoint
+        or context.get("endpoint_role") != config["role"]
+        or meta.get("config_sha256") != expected_hash
+        or meta.get("package_sha256") != package_hash
+        or meta.get("affinity") != sorted(config["cpus"])
+    ):
+        problems.append("observer run/endpoint/config identity mismatch")
+    if (
+        manifest.get("run_id") != run
+        or manifest.get("process_id") != meta.get("process_id")
+        or manifest.get("complete") is not True
+        or manifest.get("saved") is not True
+        or manifest.get("end") != health["end"]
+    ):
+        problems.append("observer manifest/terminal mismatch")
+    if (
+        not health["cpu_verified"]
+        or not health["scopes"].get("observer")
+        or not health["end"]
+        or health["end"].get("reason") != ("controller_stop" if last else "rotated")
+    ):
+        problems.append("observer sampling/isolation/shutdown evidence missing")
+    end_stats = (health["end"] or {}).get("stats", {})
+    # a footer that disagrees with the recorded eBPF loss counters is a problem
+    loss = health.get("ebpf_event_loss") or {}
+    if "ebpf_event_loss" in end_stats and (
+        end_stats.get("ebpf_event_loss") != loss
+        or end_stats.get("ebpf_degraded") is not bool(loss)
+    ):
+        problems.append("eBPF loss footer disagrees with the recorded counters")
+    if (
+        (
+            last
+            and (
+                end_stats.get("controller_children_closed") is not True
+                or end_stats.get("core", {}).get("all_closed") is not True
+            )
+        )
+        or type(end_stats.get("samples")) is not int
+        or end_stats["samples"] < 1
+        or any(
+            type(end_stats.get(key)) is not int or end_stats[key] != 0
+            for key in (
+                "isolation_failures",
+                "required_source_failures",
+                "observation_gaps",
+            )
+        )
+    ):
+        problems.append("observer terminal closure/coverage proof missing")
+    for source in config["probes"].get("required", []):
+        scope = "socket" if source == "tcp" else source
+        if not health["scopes"].get(scope):
+            problems.append("required source observation missing: " + source)
+    return problems

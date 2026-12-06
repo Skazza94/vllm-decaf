@@ -12,6 +12,7 @@ import errno
 import json
 import os
 import shlex
+import shutil
 import signal
 import socket
 import struct
@@ -1077,8 +1078,10 @@ def test_an_unreadable_completion_notice_confirms_nothing_and_ends_the_capture(
     observer.isolation_failures = 0
     closed = []
     observer.writer = SimpleNamespace(
-        error=None, close=lambda complete, reason, stats: closed.append(complete)
-    )
+        error=None, bytes=0,
+        close=lambda complete, reason, stats: closed.append(complete),
+    )  # fmt: skip
+    observer.samples = observer.rotations = observer.largest_pass = 0
     observer.pidfd = os.open("/dev/null", os.O_RDONLY)
     (tmp_path / "stop").touch()
     (tmp_path / "children").write_text("{not json")
@@ -3716,6 +3719,114 @@ def test_the_sidecar_follows_the_pod_lifecycle_to_a_complete_capture(tmp_path, e
             (tmp_path / "endpoint" / "exit").touch()
 
 
+def _capture_rows(manifest):
+    with manifest.with_name("events.jsonl").open() as stream:
+        return [json.loads(line) for line in stream]
+
+
+def test_an_observer_past_its_capture_size_continues_in_a_new_capture(tmp_path):
+    """An observer left running fills its capture: it closes it as a complete
+    one and continues in a new one, the same process and the pod ready all
+    along. It keeps `output_captures` of them and deletes the older ones. Each
+    capture reads on its own (the admission of the socket it samples is its
+    own), they follow one another without a break, the attempt checks complete
+    as one recording, and a capture missing from the middle is a named
+    problem."""
+    allowed = sorted(os.sched_getaffinity(0))
+    assert len(allowed) >= 2, "probe tests require separate owner/observer CPUs"
+    run_id = str(uuid4())
+    probes = ProbeConfig(
+        interval_s=0.1, slow_interval_s=0.1, interfaces=["lo"],
+        tcp={"owned_sockets": True}, discovery_interval_s=0.05,
+        required=["netdev", "tcp"], output_bytes=96 << 10, output_captures=3,
+    )  # fmt: skip
+    ready = tmp_path / "kvp" / "ready"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        sidecar = _sidecar(tmp_path, run_id, allowed[-1], probes=asdict(probes))
+        try:
+            owner, _, endpoint_dir = start_recorded_endpoint(
+                tmp_path, allowed[0], run_id=run_id, connect=listener.getsockname()[1]
+            )
+            accepted, _ = listener.accept()
+            wait_for(ready.exists, timeout=30)
+            attempt = Path(ready.read_text())
+            glob = f"captures/{run_id}/*/manifest.json"
+            unready = []
+
+            def rotated_enough():
+                if not ready.exists() or sidecar.poll() is not None:
+                    unready.append(time.monotonic())
+                indexes = []
+                for path in attempt.glob(glob):
+                    with contextlib.suppress(OSError, ValueError):
+                        indexes.append(json.loads(path.read_text())["rotation"])
+                return max(indexes, default=0) >= 4
+
+            wait_for(rotated_enough, timeout=60)
+            assert not unready, "the pod left readiness during a rotation"
+            (endpoint_dir / "close").touch()
+            wait_for(lambda: (endpoint_dir / "closed").exists(), timeout=20)
+            (endpoint_dir / "exit").touch()
+            owner.wait(10)
+            time.sleep(0.3)
+            sidecar.send_signal(signal.SIGTERM)
+            _, stderr = sidecar.communicate(timeout=40)
+            assert sidecar.returncode == 0, stderr
+        finally:
+            if sidecar.poll() is None:
+                sidecar.kill()
+                sidecar.wait()
+            if (tmp_path / "endpoint").exists():
+                (tmp_path / "endpoint" / "exit").touch()
+    captures = sorted(
+        ((_capture_rows(path), path) for path in attempt.glob(glob)),
+        key=lambda item: item[0][0]["rotation"]["index"],
+    )
+    assert len(captures) == probes.output_captures
+    first = captures[0][0][0]["rotation"]
+    assert first["index"] >= 2 and first["previous"] is not None
+    for number, (rows, path) in enumerate(captures):
+        meta, end = rows[0], rows[-1]
+        last = number == len(captures) - 1
+        assert meta["rotation"]["index"] == first["index"] + number
+        assert end["type"] == "end" and end["complete"] is True, end
+        assert end["reason"] == ("controller_stop" if last else "rotated")
+        assert path.stat().st_size <= probes.output_bytes
+        if not last:
+            following = captures[number + 1][0]
+            assert end["stats"]["rotated_to"] == following[0]["process_id"]
+            assert following[0]["rotation"]["previous"] == meta["process_id"]
+            # what the next capture shows starts where this one ends
+            assert rows[-2]["time_ns"] <= following[1]["sample_begin_ns"]
+            assert following[1]["sample_begin_ns"] - rows[-2]["time_ns"] < 1e9
+        # the sampled socket's admission is recorded in the capture itself
+        admitted = {
+            row["observation"]["admission"]
+            for row in rows[1:-1]
+            if row["scope"] == "socket_ownership"
+            and row["observation"]["change"] == "admitted"
+        }
+        sampled = {
+            row["transport"]["tcp"]["selection"]["admission"]
+            for row in rows[1:-1]
+            if row["scope"] == "socket"
+        }
+        assert sampled and sampled <= admitted, (sampled, admitted)
+    record = json.loads((attempt / "exit.json").read_text())
+    assert record["exit_code"] == 0
+    assert record["process_id"] == captures[-1][0][0]["process_id"]
+    assert captures[-1][0][0]["rotation"]["deleted"] == first["index"]
+    summary = _check(attempt, endpoint_dir / "profiles")
+    assert summary["complete"], summary
+    assert summary["rotation"] == {"captures": 3, "deleted": first["index"]}
+    shutil.rmtree(captures[1][1].parent)
+    summary = _check(attempt, endpoint_dir / "profiles")
+    assert not summary["complete"]
+    assert any("is not continued by" in p for p in summary["problems"]), summary
+
+
 def test_a_forced_stop_records_an_incomplete_capture_never_a_hang(tmp_path):
     """SIGTERM while the server keeps recording: within its grace the sidecar
     publishes that the children did not close, stops the observer and records
@@ -5610,7 +5721,8 @@ def test_the_observer_loop_skips_its_wait_only_while_rows_remain(backlog):
 
     observer = runner.Observer.__new__(runner.Observer)
     observer.config = ProbeConfig(interval_s=3600, slow_interval_s=3600)
-    observer.writer = SimpleNamespace(error=None)
+    observer.writer = SimpleNamespace(error=None, bytes=0)
+    observer.samples = observer.rotations = observer.largest_pass = 0
     observer.discovery, observer.endpoint, observer.gaps = None, "d", 0
     observer.sample = lambda slow: None
     observer.emit = lambda *a, **kw: None

@@ -5741,7 +5741,8 @@ class EndpointObserverExitRecord(unittest.TestCase):
             for index in range(captures):
                 folder = output / "captures" / "run" / f"attempt-{index}"
                 folder.mkdir(parents=True)
-                (folder / "manifest.json").write_text(json.dumps({"process_id": f"attempt-{index}"}))
+                (folder / "manifest.json").write_text(json.dumps({"process_id": f"attempt-{index}",
+                                                                  "rotation": index}))
             (root / "inspect.json").write_text(json.dumps(inspect))
             docker = root / "docker"
             docker.write_text(
@@ -5765,6 +5766,10 @@ class EndpointObserverExitRecord(unittest.TestCase):
         record = self.stop_with(self.state())
         self.assertEqual((record["exit_code"], record["killed"], record["problems"], record["process_id"],
                           record["launcher"]), (0, None, [], "attempt-0", "docker"))
+
+    def test_after_rotations_the_record_names_the_capture_being_written(self):
+        record = self.stop_with(self.state(), captures=3)
+        self.assertEqual((record["problems"], record["process_id"]), ([], "attempt-2"))
 
     def test_disagreeing_or_missing_evidence_is_never_a_clean_exit(self):
         cases = {
@@ -5987,10 +5992,11 @@ class EndpointCaptureIntegrity(unittest.TestCase):
             meta = {
                 "schema": 1,
                 "probe_schema": 1,
-                "capture_format": 2,
+                "capture_format": 3,
                 "type": "metadata",
                 "run_id": run_id,
                 "process_id": process,
+                "rotation": {"index": 0, "previous": None, "deleted": 0},
                 "context": {
                     "endpoint": node,
                     "endpoint_role": role,

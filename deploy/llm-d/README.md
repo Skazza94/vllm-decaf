@@ -322,17 +322,17 @@ A shorter interval costs two things, both in proportion to it:
   are running, one of them per owned socket, so the capture grows with the time
   the pod is up, the sampling rate and the number of connections.
 
-**The capture's limit.** A capture ends at `output_bytes`: 1 GiB as written,
-the largest the observer accepts (256 MiB when not set). When it gets there the
-observer exits, the capture it was writing is left incomplete, and Kubernetes
-restarts the sidecar, which starts a new attempt with a new capture. The pod is
-not Ready, so not routed to, from the exit until the new observer records
-(`kubectl get pods` counts the restarts, and a pod that keeps reaching the limit
-waits longer before each one). So this overlay is for a recording of bounded
-length: delete the deployment when the workload is done, as the
-[tutorial](TUTORIAL.md) does, and raise `interval_s` for one that has to stay up
-longer. The size of `events.jsonl` under `observer/attempt-*/captures/` says how
-far a capture is.
+**A deployment left running.** A capture holds 256 MiB unless `output_bytes`
+says otherwise. When one is full the observer closes it and continues in a new
+one, without restarting and with the pod Ready throughout, and it keeps the
+last four (`output_captures`), deleting older ones. So a pod's observer uses a
+bounded amount of disk however long it runs, and a long recording keeps its
+most recent part: sample less often (a larger `interval_s`) or raise the two
+settings to keep more.
+Each attempt directory then holds several captures, which the capture check
+and the request explorer read as one recording.
+[Rotation](../../docs/observability/kv_profiler/observer.md#rotation) has the
+details.
 
 ### eBPF events (opt-in)
 

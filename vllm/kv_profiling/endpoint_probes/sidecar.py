@@ -225,8 +225,17 @@ class Sidecar:
         return None
 
     def _manifest(self):
-        paths = list(self.attempt.glob(f"captures/{self.run_id}/*/manifest.json"))
-        return paths[0] if len(paths) == 1 else None
+        """The manifest of the capture the observer is writing: the latest of
+        the attempt's (a rotation starts a new one beside the closed ones)."""
+        latest = None
+        for path in self.attempt.glob(f"captures/{self.run_id}/*/manifest.json"):
+            try:
+                index = json.loads(path.read_text())["rotation"]
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if type(index) is int and (latest is None or index > latest[0]):
+                latest = index, path
+        return latest[1] if latest else None
 
     def _metadata(self):
         path = self._manifest()
