@@ -1649,7 +1649,30 @@ class Run:
                     "interface": interface,
                     "points": points,
                 })
-        self.netdev_series = lanes
+        # an endpoint's interface is one series whatever number of captures
+        # its observer wrote (a rotation, a restart): no rate spans two
+        self.netdev_series = self._one_series(
+            lanes, lambda lane: (lane["endpoint"], lane["interface"]))
+
+    @staticmethod
+    def _one_series(series, identity):
+        """The series that share an identity as one, their points in time
+        order; each keeps what its first capture said of it."""
+        merged = {}
+        for entry in series:
+            kept = merged.setdefault(identity(entry), entry)
+            if kept is not entry:
+                kept["points"] = sorted(
+                    kept["points"] + entry["points"],
+                    key=lambda point: point["t0"] or 0)
+                for name in ("busy_s",):
+                    if name in entry:
+                        kept[name] = round(kept[name] + entry[name], 6)
+                if "start_ticks_unverified" in entry:
+                    kept["start_ticks_unverified"] = (
+                        kept["start_ticks_unverified"]
+                        or entry["start_ticks_unverified"])
+        return list(merged.values())
 
     def _lane_threads(self):
         """Per-thread CPU over each sample's measured interval; identity join.
@@ -1816,6 +1839,9 @@ class Run:
                     "points": points,
                     "busy_s": round(busy, 6),
                 })
+        # a thread is one strip whatever number of captures its endpoint's
+        # observer wrote: its key is the thread's own identity
+        strips = self._one_series(strips, lambda strip: strip["key"])
         strips.sort(key=lambda s: -s["busy_s"])
         # all of them answer "which thread posted this transfer"; the page
         # gets each process's busiest and the posting ones
@@ -3556,6 +3582,33 @@ class Run:
         return (begin is not None and end is not None
                 and begin < window[1] and end > window[0])
 
+    def _observer_kept(self, endpoint):
+        """What the captures of an endpoint's observer hold: the time of
+        their first and last sample, and how many earlier captures the
+        observer deleted when it rotated (the first one kept says so)."""
+        if not hasattr(self, "_kept"):
+            self._kept = {}
+            for capture in self.rows["l3"]:
+                times = [
+                    projected for projected in (
+                        self.project(capture.meta.get("clock_id"),
+                                     row.get(name) or 0)[0]
+                        for _line_no, row in capture.rows
+                        if row.get("kind") == "endpoint_metrics"
+                        for name in ("sample_begin_ns", "sample_end_ns")
+                        if row.get(name))
+                    if projected is not None]
+                if not times:
+                    continue
+                index = (capture.meta.get("rotation") or {}).get("index") or 0
+                kept = self._kept.setdefault(
+                    self._endpoint_of(capture.meta),
+                    {"t0": min(times), "t1": max(times), "deleted": index})
+                kept["t0"] = min(kept["t0"], *times)
+                kept["t1"] = max(kept["t1"], *times)
+                kept["deleted"] = min(kept["deleted"], index)
+        return self._kept.get(endpoint)
+
     def _endpoint_figures(self, endpoint, other, window, around, posting):
         """What one endpoint's sampled sources showed over the samples that
         overlap a window, with the samples around it as context: the figures
@@ -3780,6 +3833,7 @@ class Run:
         return {
             "id": own, "label": endpoint["label"], "name": endpoint["name"],
             "role": endpoint["role"], "observed": endpoint["observed"],
+            "kept": self._observer_kept(own),
             "figures": figures,
             "sample_ms": (round(self._median(lengths) / 1e6, 1)
                           if lengths else None),
@@ -3921,6 +3975,26 @@ class Run:
             say("info", "Threads, interfaces and TCP connections were not "
                 "recorded: no endpoint observer (L3) ran at its endpoints.")
         elif window is not None:
+            for end in ends:
+                kept = end.get("kept")
+                if (not end["observed"] or end["sample_ms"] is not None
+                        or not kept):
+                    continue
+                # the observer ran, and none of its samples overlaps the
+                # transfer: say what it holds instead
+                since = (kept["t0"] - self.window[0]) / 1e9
+                until = (kept["t1"] - self.window[0]) / 1e9
+                if window[1] <= kept["t0"] and kept["deleted"]:
+                    captures = ("1 earlier capture was" if kept["deleted"] == 1
+                                else f"{kept['deleted']} earlier captures were")
+                    say("info", f"{end['label']}'s observer no longer holds "
+                        f"the samples of this transfer: it keeps from "
+                        f"{since:.1f} s of the run on ({captures} deleted as "
+                        "it rotated).")
+                else:
+                    say("info", f"No sample of {end['label']}'s observer "
+                        f"overlaps this transfer: its samples run from "
+                        f"{since:.1f} s to {until:.1f} s of the run.")
             sample = max((end["sample_ms"] or 0 for end in ends), default=0)
             span = (window[1] - window[0]) / 1e6
             if sample > span:

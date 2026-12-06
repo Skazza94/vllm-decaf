@@ -221,6 +221,13 @@ its own records, top to bottom:
     the endpoint did in it. When a transfer is shorter than a sample, the
     endpoint figures describe the sample, and the panel says so.
 
+An observer that [rotated](observer.md#rotation) left several captures for its
+endpoint: they are read as one recording, one lane per interface and per
+thread. It keeps only its most recent captures, so the samples of an early
+transfer may be gone: the panel then says from when the observer's samples
+run and how many earlier captures it deleted, and shows that endpoint's
+figures as absent.
+
 The last line names what the run did not record. The **records** panel lists
 every record joined to the request.
 

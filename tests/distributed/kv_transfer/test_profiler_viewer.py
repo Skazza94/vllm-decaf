@@ -750,6 +750,52 @@ def _two_endpoint_run(tmp_path):
     return run_dir
 
 
+def test_a_rotated_recording_reads_as_one_and_says_what_it_no_longer_holds(
+    viewer_module, tmp_path
+):
+    """An observer that rotated left several captures for its endpoint. Their
+    interface readings are one series (no rate spans two captures), and a
+    request whose transfer is older than the captures kept is told so, with
+    how many earlier captures were deleted, instead of an empty endpoint."""
+    run_dir = _two_endpoint_run(tmp_path)
+    decode = run_dir / "obs-decode0" / "events.jsonl"
+    rows = [json.loads(line) for line in decode.read_text().splitlines()]
+    rows[0]["rotation"] = {"index": 0, "previous": None, "deleted": 0}
+    write_capture(decode, rows)
+    # the capture decode0's observer continued in: the same sources, later
+    later = json.loads(json.dumps(rows))
+    later[0]["process_id"] = "obs-decode0-next"
+    later[0]["rotation"] = {"index": 1, "previous": "obs-decode0", "deleted": 0}
+    for row in later[1:-1]:
+        for name in ("time_ns", "sample_begin_ns", "sample_end_ns"):
+            row[name] += 7 * 10**9
+        fields = (row.get("observation") or {}).get("fields")
+        if fields:
+            fields["rx_bytes"]["value"] += 50_000
+    write_capture(run_dir / "obs-decode0-next" / "events.jsonl", later)
+    # prefill0's observer kept only captures from long after the transfer
+    prefill = run_dir / "obs-prefill0" / "events.jsonl"
+    rows = [json.loads(line) for line in prefill.read_text().splitlines()]
+    rows[0]["rotation"] = {"index": 3, "previous": "gone", "deleted": 3}
+    for row in rows[1:-1]:
+        for name in ("time_ns", "sample_begin_ns", "sample_end_ns"):
+            row[name] += 100 * 10**9
+    write_capture(prefill, rows)
+    run = viewer_module.ViewerApp([str(run_dir)]).run(0)
+    ends = {entry["name"]: entry["id"] for entry in run.endpoints}
+    series = [s for s in run.netdev_series if s["endpoint"] == ends["decode0"]]
+    assert len(series) == 1 and len(series[0]["points"]) == 2
+    first, second = series[0]["points"]
+    assert first["t1"] < second["t0"] and second["rx_bytes_per_s"] == 1000.0
+    _, analysis = _explained(run)
+    there, here = analysis["endpoints"]
+    assert [f["key"] for f in here["figures"]].count("eth0_received") == 1
+    assert (here["kept"]["deleted"], there["kept"]["deleted"]) == (0, 3)
+    assert there["sample_ms"] is None
+    told = [f["text"] for f in analysis["findings"] if "no longer holds" in f["text"]]
+    assert len(told) == 1 and "3 earlier captures were deleted" in told[0], told
+
+
 def test_a_requests_tcp_figures_come_from_the_connections_between_its_endpoints(
     viewer_module, tmp_path
 ):
