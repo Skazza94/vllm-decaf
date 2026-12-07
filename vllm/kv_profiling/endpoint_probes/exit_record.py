@@ -13,9 +13,10 @@ from pathlib import Path
 EXIT_RECORD = "exit.json"
 EXIT_SCHEMA = 1
 # The observer capture's format, recorded in its metadata when it is created.
-# Format 3 names its place among its observer's captures (``rotation``) and
-# is checked with them; earlier captures are rerun.
-CAPTURE_FORMAT = 3
+# Format 4 names its place among its observer's captures (``rotation``),
+# none of which the observer deletes, and is checked with them; earlier
+# captures are rerun.
+CAPTURE_FORMAT = 4
 KILLED = (None, "oom", "signal")
 
 

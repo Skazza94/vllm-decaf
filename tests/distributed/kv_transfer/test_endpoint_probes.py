@@ -3727,18 +3727,18 @@ def _capture_rows(manifest):
 def test_an_observer_past_its_capture_size_continues_in_a_new_capture(tmp_path):
     """An observer left running fills its capture: it closes it as a complete
     one and continues in a new one, the same process and the pod ready all
-    along. It keeps `output_captures` of them and deletes the older ones. Each
-    capture reads on its own (the admission of the socket it samples is its
-    own), they follow one another without a break, the attempt checks complete
-    as one recording, and a capture missing from the middle is a named
-    problem."""
+    along. It deletes none of them: the recording is whole from its first
+    capture. Each capture reads on its own (the admission of the socket it
+    samples is its own), they follow one another without a break, the attempt
+    checks complete as one recording, and a capture missing from the middle or
+    from the start is a named problem."""
     allowed = sorted(os.sched_getaffinity(0))
     assert len(allowed) >= 2, "probe tests require separate owner/observer CPUs"
     run_id = str(uuid4())
     probes = ProbeConfig(
         interval_s=0.1, slow_interval_s=0.1, interfaces=["lo"],
         tcp={"owned_sockets": True}, discovery_interval_s=0.05,
-        required=["netdev", "tcp"], output_bytes=96 << 10, output_captures=3,
+        required=["netdev", "tcp"], output_bytes=96 << 10,
     )  # fmt: skip
     ready = tmp_path / "kvp" / "ready"
     with socket.socket() as listener:
@@ -3784,13 +3784,12 @@ def test_an_observer_past_its_capture_size_continues_in_a_new_capture(tmp_path):
         ((_capture_rows(path), path) for path in attempt.glob(glob)),
         key=lambda item: item[0][0]["rotation"]["index"],
     )
-    assert len(captures) == probes.output_captures
-    first = captures[0][0][0]["rotation"]
-    assert first["index"] >= 2 and first["previous"] is not None
+    assert len(captures) >= 5
+    assert captures[0][0][0]["rotation"] == {"index": 0, "previous": None}
     for number, (rows, path) in enumerate(captures):
         meta, end = rows[0], rows[-1]
         last = number == len(captures) - 1
-        assert meta["rotation"]["index"] == first["index"] + number
+        assert meta["rotation"]["index"] == number
         assert end["type"] == "end" and end["complete"] is True, end
         assert end["reason"] == ("controller_stop" if last else "rotated")
         assert path.stat().st_size <= probes.output_bytes
@@ -3817,14 +3816,16 @@ def test_an_observer_past_its_capture_size_continues_in_a_new_capture(tmp_path):
     record = json.loads((attempt / "exit.json").read_text())
     assert record["exit_code"] == 0
     assert record["process_id"] == captures[-1][0][0]["process_id"]
-    assert captures[-1][0][0]["rotation"]["deleted"] == first["index"]
     summary = _check(attempt, endpoint_dir / "profiles")
     assert summary["complete"], summary
-    assert summary["rotation"] == {"captures": 3, "deleted": first["index"]}
+    assert summary["rotation"] == {"captures": len(captures)}
     shutil.rmtree(captures[1][1].parent)
     summary = _check(attempt, endpoint_dir / "profiles")
     assert not summary["complete"]
     assert any("is not continued by" in p for p in summary["problems"]), summary
+    shutil.rmtree(captures[0][1].parent)
+    summary = _check(attempt, endpoint_dir / "profiles")
+    assert any("first capture is missing" in p for p in summary["problems"]), summary
 
 
 def test_a_forced_stop_records_an_incomplete_capture_never_a_hang(tmp_path):
@@ -3891,6 +3892,37 @@ def test_a_restarted_sidecar_never_uses_an_earlier_attempt_s_markers(tmp_path):
         sidecar.send_signal(signal.SIGTERM)
         sidecar.communicate(timeout=40)
         assert _check(attempt, endpoint_dir / "profiles")["complete"]
+    finally:
+        if sidecar.poll() is None:
+            sidecar.kill()
+            sidecar.wait()
+        (endpoint_dir / "exit").touch()
+        owner.wait(10)
+
+
+def test_a_sidecar_whose_observer_dies_leaves_readiness_and_says_so(tmp_path):
+    """An observer that ends while the server runs (a full volume ends it so)
+    takes the pod out of readiness and fails the sidecar, which names the exit
+    and the space left on its volume on its own standard error: the one place
+    that still takes a line when the volume does not."""
+    allowed = sorted(os.sched_getaffinity(0))
+    run_id = str(uuid4())
+    ready = tmp_path / "kvp" / "ready"
+    sidecar = _sidecar(tmp_path, run_id, allowed[-1])
+    owner, _, endpoint_dir = start_recorded_endpoint(
+        tmp_path, allowed[0], run_id=run_id
+    )
+    try:
+        wait_for(ready.exists, timeout=30)
+        children = Path(f"/proc/{sidecar.pid}/task/{sidecar.pid}/children")
+        (observer,) = children.read_text().split()
+        os.kill(int(observer), signal.SIGKILL)
+        _, stderr = sidecar.communicate(timeout=40)
+        assert sidecar.returncode == 1 and not ready.exists()
+        assert owner.poll() is None, "the server is left running"
+        said = stderr.decode()
+        assert "the observer exited on its own (exit code -9)" in said, said
+        assert "bytes free" in said
     finally:
         if sidecar.poll() is None:
             sidecar.kill()

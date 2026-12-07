@@ -324,15 +324,24 @@ A shorter interval costs two things, both in proportion to it:
 
 **A deployment left running.** A capture holds 256 MiB unless `output_bytes`
 says otherwise. When one is full the observer closes it and continues in a new
-one, without restarting and with the pod Ready throughout, and it keeps the
-last four (`output_captures`), deleting older ones. So a pod's observer uses a
-bounded amount of disk however long it runs, and a long recording keeps its
-most recent part: sample less often (a larger `interval_s`) or raise the two
-settings to keep more.
-Each attempt directory then holds several captures, which the capture check
-and the request explorer read as one recording.
+one, without restarting and with the pod Ready throughout. It never deletes a
+capture: the recording is whole from the pod's start. Each attempt directory
+then holds several captures, which the capture check and the request explorer
+read as one recording.
 [Rotation](../../docs/observability/kv_profiler/observer.md#rotation) has the
 details.
+
+> **Watch the node's disk.** Nothing limits what a recording takes: it grows
+> for as long as the pod runs, and with these manifests it is written to the
+> node's own disk (the `hostPath`). When that disk is full the observer cannot
+> write and exits: the pod is no longer Ready, its `kv-observer` container
+> keeps restarting and failing (its log says the observer exited and how much
+> space is left, then `No space left on device`), and a node short of disk
+> evicts pods. Before leaving a deployment running, measure how fast its
+> captures grow (the size of the one being written over the time it has been
+> open), and give the recordings a volume sized for the time you mean to
+> record, sample less often (larger `interval_s` and `discovery_interval_s`),
+> or collect and remove the closed captures as you go.
 
 ### eBPF events (opt-in)
 

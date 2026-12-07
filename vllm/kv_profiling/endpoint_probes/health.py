@@ -392,24 +392,19 @@ def core_completion(directory, run_id, expected=None):
 
 def rotation_problems(captures):
     """Why an attempt's captures, in order, are not one observer's unbroken
-    recording: each continues the one before it and names the one after it,
-    and those missing at the head are the ones it deleted."""
+    recording: the earliest is the observer's first, and each continues the
+    one before it and names the one after it."""
     problems = []
     rotations = [health["metadata"].get("rotation") for _, health in captures]
     if any(
-        not isinstance(r, dict)
-        or type(r.get("index")) is not int
-        or type(r.get("deleted")) is not int
-        for r in rotations
+        not isinstance(r, dict) or type(r.get("index")) is not int for r in rotations
     ):
         return ["observer capture without its place among the captures"]
-    first, last = rotations[0], rotations[-1]
-    if first["index"] != last["deleted"] or (first["index"] == 0) != (
-        first["previous"] is None
-    ):
+    first = rotations[0]
+    if first["index"] != 0 or first.get("previous") is not None:
         problems.append(
-            "the earliest capture kept is not the first after those deleted "
-            f"(index {first['index']}, {last['deleted']} deleted)"
+            "the observer's first capture is missing (the earliest is index "
+            f"{first['index']})"
         )
     for (_, before), (_, after) in zip(captures, captures[1:]):
         prior, following = before["metadata"], after["metadata"]
@@ -430,13 +425,13 @@ def rotation_problems(captures):
 def endpoint_capture(directory, core_dir):
     """Validate saved observer data and exit status; never trust manifests alone.
 
-    An attempt holds one capture, or the captures a rotating observer kept:
-    each is checked on its own, they must follow one another without a break,
+    An attempt holds one capture, or all the captures of an observer that
+    rotated: each is checked on its own, they must follow one another without a break,
     and the last one carries the proof of the observer's shutdown."""
     directory = Path(directory)
     problems = []
     ebpf = {"degraded": False, "event_loss": {}}
-    rotation = {"captures": 0, "deleted": 0}
+    rotation = {"captures": 0}
     try:
         config = read_json(directory / "config.json")
         run, endpoint = config["run_id"], config["endpoint"]
@@ -456,8 +451,6 @@ def endpoint_capture(directory, core_dir):
         paths = list((directory / "captures").glob(f"{run}/*/manifest.json"))
         if not paths:
             raise ValueError("no observer capture")
-        if len(paths) > ProbeConfig(**config["probes"]).output_captures:
-            raise ValueError("more observer captures than the observer keeps")
         captures = []
         for path in paths:
             health = inspect_trace(path.with_name("events.jsonl"), probe=True)
@@ -473,10 +466,7 @@ def endpoint_capture(directory, core_dir):
         broken = rotation_problems(captures)
         problems.extend(broken)
         if not broken:
-            rotation = {
-                "captures": len(captures),
-                "deleted": captures[-1][1]["metadata"]["rotation"]["deleted"],
-            }
+            rotation = {"captures": len(captures)}
         frozen = None
         for number, (manifest, health) in enumerate(captures):
             last = number == len(captures) - 1

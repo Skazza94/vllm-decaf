@@ -48,8 +48,7 @@ endpoint allowlists. An unknown key is refused.
 | `max_threads` | 256 | 1..1024 |
 | `max_sockets` | 1024 | 1..1024 (it can only be lowered) |
 | `queue_rows` | 4096 | 1..65536; a TCP sample queues one row per owned socket, so keep it above `max_sockets` |
-| `output_bytes` | 256 MiB | 4096 bytes..1 GiB; the size of one capture, after which the observer continues in a new one ([Rotation](#rotation)) |
-| `output_captures` | 4 | 1..64; the captures an observer keeps on disk, the one it is writing included |
+| `output_bytes` | 256 MiB | 4096 bytes..1 GiB; the size of one capture, after which the observer continues in a new one and keeps the full one ([Rotation](#rotation)) |
 | `ebpf` | `{}` (off) | see [Opt-in TCP eBPF events](#opt-in-tcp-ebpf-events); disabled, only `enabled: false` |
 | `required` | `[]` | enabled sources among `ebpf`, `tcp`, `netdev`, `driver`, `rdma`, `qp`, `threads`, `interrupts` |
 
@@ -387,16 +386,15 @@ without leaving readiness.
   admitted again under its own admission IDs, and no row of it refers to an
   earlier capture.
 - **They follow one another.** The metadata's `rotation` gives the capture's
-  `index` among its observer's (0 for the first), the `previous` capture's
-  process ID and how many earlier ones were `deleted`. A capture closed for a
+  `index` among its observer's (0 for the first) and the `previous` capture's
+  process ID. A capture closed for a
   rotation ends with `reason: "rotated"` and names the next one (`rotated_to`).
   It is complete when it lost and missed nothing. Only the observer's last
   capture ends with the shutdown described above.
-- **What is kept.** The observer keeps `output_captures` captures, counting the
-  one it is writing, and deletes its oldest before it opens another. One
-  observer therefore uses at most `output_captures` times `output_bytes` (and,
-  with eBPF events, each capture's collector files), and a recording longer
-  than that keeps its most recent part. The recorders' L1 captures are not
+- **Nothing is deleted.** Every capture stays where it was written, so the
+  recording is whole from the observer's first sample, and it grows for as
+  long as the observer runs: one `output_bytes` per rotation (and, with eBPF
+  events, each capture's collector files). The recorders' L1 captures are not
   rotated.
 - **Between two captures.** The time a rotation takes lies between the last
   sample of one capture and the first of the next, and is a gap of neither:
@@ -404,10 +402,34 @@ without leaving readiness.
   stopped with its capture and a new one is loaded and attached for the next,
   so the TCP events in between are not recorded.
 
-A rotation that cannot close or open a capture (an unwritable or full
-directory) ends the observer with an error. The writer still refuses any row
-past `output_bytes`: an observer whose single pass does not fit in half a
-capture can reach it, and exits with the reason on its standard error.
+The writer still refuses any row past `output_bytes`: an observer whose single
+pass does not fit in half a capture can reach it, and exits with the reason on
+its standard error.
+
+!!! warning "Watch the disk"
+    The observer never limits what a recording takes: the volume it writes to
+    is yours to size and to empty.
+
+    - **How fast it grows.** A sample writes its rows whether or not requests
+      are running, one of them per owned socket, so the rate depends on the
+      sampling intervals and on the number of connections and threads, not on
+      the load. Measure it on your deployment: the size of the capture being
+      written (`events.jsonl`) over the time it has been open.
+    - **When the volume is full.** The observer cannot write, so it ends with
+      an error and its last capture is incomplete; the captures closed before
+      it are whole. As a [sidecar](#running-it-as-a-sidecar), the pod leaves
+      readiness at once while the server keeps running, the sidecar exits
+      nonzero and says on its standard error that the observer exited and how
+      much space its volume has left, and each restart of the sidecar fails
+      (`No space left on device`) for as long as the volume is full. Whatever
+      else writes to that volume fails with it, the recorders' L1 captures
+      included, and a volume on a node's own disk (a `hostPath`) puts the node
+      under disk pressure, where Kubernetes evicts pods.
+    - **What to do.** Size the volume for the time you mean to record, sample
+      less often (larger `interval_s` and `discovery_interval_s`), or move
+      the closed captures to another volume as you go: gathered again in one
+      attempt directory, they check as one recording. A capture still being
+      written is the observer's: leave it alone.
 
 ### Running it as a sidecar
 
@@ -438,6 +460,11 @@ markers from an earlier attempt never apply. The sidecar runs in two phases.
       a readiness probe.
     - An observer that fails, or is not ready by the deadline, makes the
       sidecar exit nonzero.
+
+    An observer that ends on its own later, while the server runs, takes the
+    pod out of readiness the same way as a shutdown, and the sidecar exits
+    nonzero with the observer's exit code and the space left on its volume on
+    its standard error.
 2. **Shutdown, on SIGTERM or the server's exit:**
     - It removes `ready` at once.
     - Then, within `stop_grace_s`, which it also gives the observer as its
@@ -485,7 +512,7 @@ anything is written.
 
 `--check-capture` requires a well-formed record of a clean exit of this
 attempt: exit 0, no signal, not killed, not timed out, no problems. It never
-reads a container runtime's own records. A capture carries `capture_format: 3`
+reads a container runtime's own records. A capture carries `capture_format: 4`
 from its creation; an earlier capture is refused, to be rerun.
 
 ### In the e2e harness
@@ -590,8 +617,9 @@ different clock domains before comparing times.
 
 The observer bounds sockets (1,024), interfaces/ports (eight each), driver
 statistics (4,096), netlink dumps (4 MiB), queued rows (4,096 by default, 16
-KiB each), `/proc/interrupts` (64 MiB), output size (one capture's, and the
-number of captures kept) and polling rates. Large counter sets are chunked.
+KiB each), `/proc/interrupts` (64 MiB), the size of one capture (not of the
+recording: see [Rotation](#rotation)) and polling rates. Large counter sets
+are chunked.
 
 It skips missed ticks rather than catching up, records gaps/loss and never
 fabricates completeness. Final manifests retain observer CPU/RSS accounting
@@ -606,10 +634,10 @@ their limits.
 Offline validation checks:
 
 - the full core inventory;
-- the raw observer event file and terminal records, of every capture the
-  observer kept;
-- after rotations, that the kept captures follow one another without a break
-  (the result's `rotation` counts those kept and those deleted);
+- the raw observer event file and terminal records, of every capture of the
+  attempt;
+- after rotations, that the captures start at the observer's first and follow
+  one another without a break (the result's `rotation` counts them);
 - the loss/isolation status;
 - matching run/endpoint/config identities and the package hash;
 - the saved observer container exit/timeout/cleanup status.

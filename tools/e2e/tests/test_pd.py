@@ -5992,11 +5992,11 @@ class EndpointCaptureIntegrity(unittest.TestCase):
             meta = {
                 "schema": 1,
                 "probe_schema": 1,
-                "capture_format": 3,
+                "capture_format": 4,
                 "type": "metadata",
                 "run_id": run_id,
                 "process_id": process,
-                "rotation": {"index": 0, "previous": None, "deleted": 0},
+                "rotation": {"index": 0, "previous": None},
                 "context": {
                     "endpoint": node,
                     "endpoint_role": role,

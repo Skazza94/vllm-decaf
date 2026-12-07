@@ -223,10 +223,9 @@ its own records, top to bottom:
 
 An observer that [rotated](observer.md#rotation) left several captures for its
 endpoint: they are read as one recording, one lane per interface and per
-thread. It keeps only its most recent captures, so the samples of an early
-transfer may be gone: the panel then says from when the observer's samples
-run and how many earlier captures it deleted, and shows that endpoint's
-figures as absent.
+thread. When no sample of an endpoint's observer overlaps a transfer (the
+observer started after it, or a capture was removed), the panel says when
+that observer's samples run and shows no figure for that endpoint.
 
 The last line names what the run did not record. The **records** panel lists
 every record joined to the request.

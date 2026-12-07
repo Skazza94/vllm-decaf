@@ -3582,12 +3582,11 @@ class Run:
         return (begin is not None and end is not None
                 and begin < window[1] and end > window[0])
 
-    def _observer_kept(self, endpoint):
-        """What the captures of an endpoint's observer hold: the time of
-        their first and last sample, and how many earlier captures the
-        observer deleted when it rotated (the first one kept says so)."""
-        if not hasattr(self, "_kept"):
-            self._kept = {}
+    def _observer_range(self, endpoint):
+        """The time of the first and of the last sample in the captures of an
+        endpoint's observer."""
+        if not hasattr(self, "_ranges"):
+            self._ranges = {}
             for capture in self.rows["l3"]:
                 times = [
                     projected for projected in (
@@ -3600,14 +3599,12 @@ class Run:
                     if projected is not None]
                 if not times:
                     continue
-                index = (capture.meta.get("rotation") or {}).get("index") or 0
-                kept = self._kept.setdefault(
+                held = self._ranges.setdefault(
                     self._endpoint_of(capture.meta),
-                    {"t0": min(times), "t1": max(times), "deleted": index})
-                kept["t0"] = min(kept["t0"], *times)
-                kept["t1"] = max(kept["t1"], *times)
-                kept["deleted"] = min(kept["deleted"], index)
-        return self._kept.get(endpoint)
+                    {"t0": min(times), "t1": max(times)})
+                held["t0"] = min(held["t0"], *times)
+                held["t1"] = max(held["t1"], *times)
+        return self._ranges.get(endpoint)
 
     def _endpoint_figures(self, endpoint, other, window, around, posting):
         """What one endpoint's sampled sources showed over the samples that
@@ -3617,7 +3614,7 @@ class Run:
         its values include everything the endpoint did in it."""
         figures, lengths = [], []
         own = endpoint["id"]
-        held = self._observer_kept(own)
+        held = self._observer_range(own)
 
         def context(points, value, begin="t0", end="t1"):
             return [
@@ -3836,7 +3833,7 @@ class Run:
         return {
             "id": own, "label": endpoint["label"], "name": endpoint["name"],
             "role": endpoint["role"], "observed": endpoint["observed"],
-            "kept": held,
+            "range": held,
             "figures": figures,
             "sample_ms": (round(self._median(lengths) / 1e6, 1)
                           if lengths else None),
@@ -3979,25 +3976,17 @@ class Run:
                 "recorded: no endpoint observer (L3) ran at its endpoints.")
         elif window is not None:
             for end in ends:
-                kept = end.get("kept")
+                held = end.get("range")
                 if (not end["observed"] or end["sample_ms"] is not None
-                        or not kept):
+                        or not held):
                     continue
                 # the observer ran, and none of its samples overlaps the
-                # transfer: say what it holds instead
-                since = (kept["t0"] - self.window[0]) / 1e9
-                until = (kept["t1"] - self.window[0]) / 1e9
-                if window[1] <= kept["t0"] and kept["deleted"]:
-                    captures = ("1 earlier capture was" if kept["deleted"] == 1
-                                else f"{kept['deleted']} earlier captures were")
-                    say("info", f"{end['label']}'s observer no longer holds "
-                        f"the samples of this transfer: it keeps from "
-                        f"{since:.1f} s of the run on ({captures} deleted as "
-                        "it rotated).")
-                else:
-                    say("info", f"No sample of {end['label']}'s observer "
-                        f"overlaps this transfer: its samples run from "
-                        f"{since:.1f} s to {until:.1f} s of the run.")
+                # transfer: say when they run instead
+                since = (held["t0"] - self.window[0]) / 1e9
+                until = (held["t1"] - self.window[0]) / 1e9
+                say("info", f"No sample of {end['label']}'s observer "
+                    f"overlaps this transfer: its samples run from "
+                    f"{since:.1f} s to {until:.1f} s of the run.")
             sample = max((end["sample_ms"] or 0 for end in ends), default=0)
             span = (window[1] - window[0]) / 1e6
             if sample > span:

@@ -750,22 +750,22 @@ def _two_endpoint_run(tmp_path):
     return run_dir
 
 
-def test_a_rotated_recording_reads_as_one_and_says_what_it_no_longer_holds(
+def test_a_rotated_recording_reads_as_one_and_says_when_no_sample_overlaps(
     viewer_module, tmp_path
 ):
     """An observer that rotated left several captures for its endpoint. Their
-    interface readings are one series (no rate spans two captures), and a
-    request whose transfer is older than the captures kept is told so, with
-    how many earlier captures were deleted, and shown no figure for it."""
+    interface readings are one series (no rate spans two captures). A request
+    whose transfer no sample of an observer overlaps is told when that
+    observer's samples run, and shown no figure for it."""
     run_dir = _two_endpoint_run(tmp_path)
     decode = run_dir / "obs-decode0" / "events.jsonl"
     rows = [json.loads(line) for line in decode.read_text().splitlines()]
-    rows[0]["rotation"] = {"index": 0, "previous": None, "deleted": 0}
+    rows[0]["rotation"] = {"index": 0, "previous": None}
     write_capture(decode, rows)
     # the capture decode0's observer continued in: the same sources, later
     later = json.loads(json.dumps(rows))
     later[0]["process_id"] = "obs-decode0-next"
-    later[0]["rotation"] = {"index": 1, "previous": "obs-decode0", "deleted": 0}
+    later[0]["rotation"] = {"index": 1, "previous": "obs-decode0"}
     for row in later[1:-1]:
         for name in ("time_ns", "sample_begin_ns", "sample_end_ns"):
             row[name] += 7 * 10**9
@@ -773,10 +773,9 @@ def test_a_rotated_recording_reads_as_one_and_says_what_it_no_longer_holds(
         if fields:
             fields["rx_bytes"]["value"] += 50_000
     write_capture(run_dir / "obs-decode0-next" / "events.jsonl", later)
-    # prefill0's observer kept only captures from long after the transfer
+    # prefill0's observer sampled only long after the transfer
     prefill = run_dir / "obs-prefill0" / "events.jsonl"
     rows = [json.loads(line) for line in prefill.read_text().splitlines()]
-    rows[0]["rotation"] = {"index": 3, "previous": "gone", "deleted": 3}
     for row in rows[1:-1]:
         for name in ("time_ns", "sample_begin_ns", "sample_end_ns"):
             row[name] += 100 * 10**9
@@ -790,12 +789,12 @@ def test_a_rotated_recording_reads_as_one_and_says_what_it_no_longer_holds(
     _, analysis = _explained(run)
     there, here = analysis["endpoints"]
     assert [f["key"] for f in here["figures"]].count("eth0_received") == 1
-    assert (here["kept"]["deleted"], there["kept"]["deleted"]) == (0, 3)
+    assert here["range"]["t0"] < there["range"]["t0"]
     assert there["sample_ms"] is None
-    # its samples of the transfer are gone: no figure says what they showed
+    # it holds no sample of the transfer: no figure says what one showed
     assert there["figures"] == []
-    told = [f["text"] for f in analysis["findings"] if "no longer holds" in f["text"]]
-    assert len(told) == 1 and "3 earlier captures were deleted" in told[0], told
+    told = [f["text"] for f in analysis["findings"] if "overlaps this transfer" in f["text"]]
+    assert len(told) == 1 and "from 100.0 s to 106.0 s" in told[0], told
 
 
 def test_a_requests_tcp_figures_come_from_the_connections_between_its_endpoints(

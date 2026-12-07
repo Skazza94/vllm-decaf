@@ -988,7 +988,7 @@ function requestEndpoints(q, a) {
       { key: f.key, group: f.group, name: f.name });
   const absent = missing();
   const without = absent.length ? `<div class="none">not in this run: ${esc(absent.join(" · "))}</div>` : "";
-  if (!rows.length) return title + "</h3>" + (ends.some(e => e.kept)
+  if (!rows.length) return title + "</h3>" + (ends.some(e => e.range)
     ? none(`no sample of its endpoints overlaps its ${a.window_basis}`) + without
     : none("nothing was sampled at its endpoints: " + absent.join(" · ")));
   const sample = Math.max(0, ...ends.map(e => e.sample_ms || 0));

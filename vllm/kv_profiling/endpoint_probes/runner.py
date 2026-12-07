@@ -7,7 +7,6 @@ import json
 import os
 import resource
 import select
-import shutil
 import sys
 import threading
 import time
@@ -210,11 +209,9 @@ class Observer:
                 "L2": False,
             },
         }
-        # Rotation: the closed captures still on disk (oldest first), how many
-        # captures came before the one being written and how many of them were
-        # deleted, and the most bytes one pass of the loop has written.
-        self.closed = []
-        self.rotations = self.rotated_out = 0
+        # Rotation: how many captures came before the one being written, and
+        # the most bytes one pass of the loop has written.
+        self.rotations = 0
         self.largest_pass = 0
         try:
             self.open_capture(str(uuid4()), None)
@@ -264,14 +261,9 @@ class Observer:
             **self.base_metadata,
             "process_id": process_id,
             "clock_id": str(uuid4()),
-            # this capture among its observer's: how many came before it, the
-            # one it continues, and how many of the earlier ones were deleted
-            # to keep at most ``output_captures`` on disk
-            "rotation": {
-                "index": self.rotations,
-                "previous": predecessor,
-                "deleted": self.rotated_out,
-            },
+            # this capture among its observer's: how many came before it and
+            # the one it continues
+            "rotation": {"index": self.rotations, "previous": predecessor},
         }
         self.ebpf = None
         self.writer = Writer(
@@ -828,21 +820,17 @@ class Observer:
         )
 
     def rotate(self):
-        """Close the capture and continue in a new one, deleting this
-        observer's oldest captures beyond ``output_captures``. The new capture
-        opens with a discovery and a sample, so what it shows starts where the
-        closed one ends; with eBPF events, their collector is stopped and
-        started with its capture, and the events in between are not recorded."""
+        """Close the capture and continue in a new one; the closed one stays
+        on disk. The new capture opens with a discovery and a sample, so what
+        it shows starts where the closed one ends; with eBPF events, their
+        collector is stopped and started with its capture, and the events in
+        between are not recorded."""
         successor = str(uuid4())
-        closed, directory = self.process_id, self.writer.directory
+        closed = self.process_id
         self.close_capture("rotated", successor=successor)
         if self.writer.error:
             # the capture could not be saved: nothing to continue from
             raise RuntimeError(f"probe writer failed at rotation: {self.writer.error}")
-        self.closed.append(directory)
-        while len(self.closed) > self.config.output_captures - 1:
-            shutil.rmtree(self.closed.pop(0))
-            self.rotated_out += 1
         self.rotations += 1
         self.open_capture(successor, closed)
         self.sample(True)

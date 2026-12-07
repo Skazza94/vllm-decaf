@@ -16,6 +16,7 @@ attempt never apply."""
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -176,6 +177,15 @@ class Sidecar:
             time.sleep(POLL_S)
         # draining: no longer ready, whatever follows
         (self.root / READY).unlink(missing_ok=True)
+        if self.observer.poll() is not None and not self.terminating:
+            # on this process's own standard error: a full volume takes
+            # nothing more, the observer's reason included
+            print(
+                f"the observer exited on its own (exit code "
+                f"{self.observer.returncode}); its volume has "
+                f"{shutil.disk_usage(self.root).free} bytes free",
+                file=sys.stderr,
+            )
         # the serving processes are the recorders' and their owner (with data
         # parallelism, the API servers' common parent)
         timed_out = self._stop(entries, owner)
