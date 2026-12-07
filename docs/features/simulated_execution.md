@@ -27,6 +27,15 @@ exercises scheduler and KV cache behavior deterministically on CPU-only hosts.
   scheduling, and its optional host time (`host_s`, spent in `execute_model`
   and `sample_tokens`) holds the engine thread. The rest of the engine loop is
   the real code and takes its real time.
+- Before the engine is ready, the worker runs the prefill and decode steps a
+  real worker warms its step kernels with (`warmup_kernels`), unpriced and out
+  of the step log, so no step of a ready server waits for a Triton
+  compilation. On the CPU platform the kernels read host memory, and Triton
+  compiles a kernel again for each alignment of an argument's memory: the
+  arrays a step hands them are copied into memory torch allocated, whose
+  alignment does not change from step to step.
+  From then on vLLM's JIT monitor is active: a kernel a step still compiles
+  is logged as a warning, or stops the server with `--jit-monitor-mode error`.
 
 Simulation runs on CUDA-alike hosts and on the CPU platform (see
 [Running without a GPU](#running-without-a-gpu)).

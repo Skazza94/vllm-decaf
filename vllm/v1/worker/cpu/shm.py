@@ -82,12 +82,15 @@ def async_tensor_h2d(
     dtype: torch.dtype | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if isinstance(data, np.ndarray):
+    # A host array's alignment is its allocator's, and Triton compiles a kernel
+    # per pointer alignment: kernels get memory torch allocated.
+    from_host_array = isinstance(data, np.ndarray)
+    if from_host_array:
         data = torch.from_numpy(data)
     if not isinstance(data, torch.Tensor):
         data = torch.tensor(data, dtype=dtype, device="cpu")
     elif out is None:
-        return data.to(dtype=dtype)
+        return data.to(dtype=dtype, copy=from_host_array)
     return data if out is None else out.copy_(data)
 
 

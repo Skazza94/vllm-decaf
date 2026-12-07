@@ -689,6 +689,69 @@ def test_simulate_offline_speculative_decoding(
         assert len(request.token_times) == chunks
 
 
+@pytest.mark.parametrize("speculative", [False, True], ids=["plain", "speculative"])
+def test_simulate_offline_ready_engine_compiles_no_step_kernel(
+    monkeypatch, speculative: bool
+) -> None:
+    """A Triton compilation holds the engine thread for time no step is
+    priced with: every kernel a ready engine's steps launch was compiled
+    while it started, whatever a step's size, its requests' sampling
+    parameters, or where the host allocator put its arrays (the arrays of a
+    one-request step are the ones whose alignment varies)."""
+    import triton
+
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.v1.worker.simulated.offline import TimedRequest, make_engine, run
+
+    args = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=1024,
+        kv_cache_memory_bytes=1024**3,
+        speculative_config={
+            "method": "ngram",
+            "num_speculative_tokens": 3,
+            "prompt_lookup_max": 3,
+            "prompt_lookup_min": 2,
+        }
+        if speculative
+        else None,
+        simulation_config={
+            "simulate_forward": True,
+            "clock": "virtual",
+            "timing": "linear",
+            "timing_args": {"fixed_us": 1000},
+            "spec_acceptance_rates": [0.5] if speculative else None,
+        },
+    )
+    engine = make_engine(args)
+    compiled: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "jit_post_compile_hook",
+        lambda **kwargs: compiled.append(kwargs["repr"]),
+    )
+    try:
+        plain = SamplingParams(max_tokens=6, ignore_eos=True)
+        penalized = SamplingParams(
+            max_tokens=6, ignore_eos=True, frequency_penalty=0.5, repetition_penalty=1.2
+        )
+        for round_index, count in enumerate((1, 1, 4, 1, 2, 1, 3, 1, 1, 16, 1, 1)):
+            run(
+                engine,
+                [
+                    TimedRequest(
+                        list(range(16 + round_index + i)),
+                        penalized if (round_index + i) % 4 == 3 else plain,
+                        arrival_time=0.002 * i,
+                    )
+                    for i in range(count)
+                ],
+            )
+    finally:
+        engine.engine_core.shutdown()
+    assert compiled == []
+
+
 @pytest.mark.parametrize(("tp", "pp"), [(2, 1), (1, 2)])
 def test_simulate_forward_multi_rank(
     vllm_runner: type[VllmRunner], tp: int, pp: int

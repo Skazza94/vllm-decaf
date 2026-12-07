@@ -9,6 +9,7 @@ import faulthandler
 import os
 import sys
 import threading
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group
 from vllm.distributed.parallel_state import get_dp_group
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     KVConnectorOutput,
@@ -102,8 +104,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_WARMUP_REQ_ID = "__simulated_warmup__"
-_WARMUP_PROMPT_LEN = 2
 # The draft token id the runner reports for drafts it does not propose.
 _PLACEHOLDER_DRAFT = -1
 
@@ -605,51 +605,23 @@ class SimulatedModelRunner(GPUModelRunner):
     def warming_up_model(self) -> None:
         logger.info("Skipping model warmup under simulated execution.")
 
-    def warm_up_step_kernels(self) -> None:
-        """Compile the step path's Triton kernels with an unpriced, unlogged
-        step, before the first request's step would."""
-        from vllm.sampling_params import SamplingParams
-        from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
-
-        req_id = _WARMUP_REQ_ID
-        prompt = [0] * _WARMUP_PROMPT_LEN
-        num_groups = len(self.kv_cache_config.kv_cache_groups)
-        new_req = NewRequestData(
-            req_id=req_id,
-            prompt_token_ids=prompt,
-            mm_features=[],
-            sampling_params=SamplingParams(max_tokens=1),
-            pooling_params=None,
-            block_ids=tuple([0] for _ in range(num_groups)),
-            num_computed_tokens=0,
-            lora_request=None,
-            prefill_token_ids=prompt,
-        )
-        step = SchedulerOutput.make_empty()
-        step.scheduled_new_reqs = [new_req]
-        step.num_scheduled_tokens = {req_id: len(prompt)}
-        step.total_num_scheduled_tokens = len(prompt)
-        done = SchedulerOutput.make_empty()
-        done.finished_req_ids = {req_id}
+    def warm_up_step_kernels(
+        self,
+        worker_execute_model: Callable[["SchedulerOutput"], object],
+        worker_sample_tokens: Callable[["GrammarOutput | None"], object],
+    ) -> None:
+        """Compile the step path's Triton kernels with the prefill and decode
+        steps a real worker warms them with, unpriced and unlogged, so that
+        no step of a ready server compiles one."""
+        from vllm.v1.worker.gpu.warmup import warmup_kernels
 
         step_log, self.step_log = self.step_log, None
         provider = self.timing_provider
         self.timing_provider = ZeroTimingProvider(self.vllm_config)
         # Ranks warm up independently; keep DP ranks out of the step sync.
         self._warming_up = True
-        self.kv_connector.set_disabled(True)
         try:
-            self.execute_model(step)
-            out = self.sample_tokens(None)
-            # Take the result without paying the simulated time.
-            if not (
-                isinstance(out, SimulatedAsyncOutput)
-                and out.output.sampled_token_ids == [[self.fallback_token_id]]
-            ):
-                raise RuntimeError(f"Unexpected simulated warmup output: {out}")
-            if self.device.type != "cpu":
-                torch.accelerator.synchronize()
-            self.execute_model(done)
+            warmup_kernels(self, worker_execute_model, worker_sample_tokens)
         finally:
             self.step_log = step_log
             self.timing_provider = provider
@@ -814,10 +786,11 @@ class SimulatedModelRunner(GPUModelRunner):
         self.postprocess_sampled(
             idx_mapping=input_batch.idx_mapping,
             sampled_tokens=sampled,
-            num_sampled=torch.from_numpy(num_sampled_np).to(self.device),
-            num_rejected=torch.from_numpy(
-                np.where(completes, num_drafts - num_accepted, 0).astype(np.int32)
-            ).to(self.device),
+            num_sampled=async_tensor_h2d(num_sampled_np, device=self.device),
+            num_rejected=async_tensor_h2d(
+                np.where(completes, num_drafts - num_accepted, 0).astype(np.int32),
+                device=self.device,
+            ),
             query_start_loc=input_batch.query_start_loc,
         )
         if self.num_speculative_steps > 0:
@@ -1004,6 +977,9 @@ class SimulatedModelRunner(GPUModelRunner):
     ) -> np.ndarray:
         """Accepted drafts per batch row: the timing provider's, if it gives
         them, else sampled from the per-position acceptance rates."""
+        if self._warming_up:
+            # Not the run's steps: they draw nothing from its stream.
+            return np.zeros_like(num_drafts)
         if pending.cost.num_accepted is not None:
             by_req = dict(
                 zip(

@@ -4,6 +4,8 @@
 
 # ruff: noqa: E402
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import torch
 
@@ -20,6 +22,7 @@ from vllm.distributed.kv_transfer import kv_transfer_state
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.v1.rank_kv import host_dp_ranks
 from vllm.logger import init_logger
+from vllm.utils.jit_monitor import activate as activate_jit_monitor
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
@@ -35,6 +38,20 @@ _TENT_METRICS_PORT = "TENT_METRICS_HTTP_PORT"
 _TENT_METRICS_BASE_PORT = "VLLM_SIM_TENT_METRICS_BASE_PORT"
 # TENT's MetricsConfig::http_port.
 _TENT_DEFAULT_METRICS_PORT = 9100
+
+
+@contextmanager
+def _compile_hook_suspended() -> Iterator[None]:
+    """Warm-up compiles: the JIT monitor an earlier engine of this process
+    activated must not report it."""
+    from triton import knobs
+
+    hook = knobs.runtime.jit_post_compile_hook
+    knobs.runtime.jit_post_compile_hook = None
+    try:
+        yield
+    finally:
+        knobs.runtime.jit_post_compile_hook = hook
 
 
 def _thread_ids() -> set[int]:
@@ -167,7 +184,15 @@ class SimulatedWorker(Worker):
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         assert isinstance(self.model_runner, SimulatedModelRunner)
-        self.model_runner.warm_up_step_kernels()
+        with _compile_hook_suspended():
+            self.model_runner.warm_up_step_kernels(
+                self.execute_model, self.sample_tokens
+            )
+        # No step is priced with a compilation: from here one is reported.
+        activate_jit_monitor(
+            mode=self.observability_config.jit_monitor_mode,
+            verbose=self.observability_config.jit_monitor_verbose,
+        )
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
