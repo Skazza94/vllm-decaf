@@ -309,7 +309,6 @@ def test_a_hybrids_mtp_prefix_hits_at_unequal_tp(tmp_path, ds_conv_layout, p_tp,
         prompts=[a, a[:65] + [3] * 9],
         enable_prefix_caching=True,
         prefix_cache_retention_interval=None,
-        max_model_len=512,
     )
     assert c["tokens"] == [2, 2], c["log"][-4000:]
     for rank in range(p_tp):
@@ -339,7 +338,6 @@ def test_a_grained_hybrid_mtp_pull_at_unequal_tp_and_blocks(tmp_path, ds_conv_la
         "prompts": [a, a[:65] + [3] * 9],
         "enable_prefix_caching": True,
         "prefix_cache_retention_interval": None,
-        "max_model_len": 512,
     }
     grain = {"spec_acceptance_rates": [0.5], "kv_pattern_grain": 16}
     p, c = run_tiny_mtp_peers(
@@ -497,7 +495,6 @@ def test_a_mamba2_hybrids_mtp_prefix_hits_at_unequal_tp(
         prompts=[a, a[:150] + [3] * 10],
         enable_prefix_caching=True,
         prefix_cache_retention_interval=None,
-        max_model_len=512,
     )
     assert c["tokens"] == [2, 2], c["log"][-4000:]
     for rank in range(p_tp):
