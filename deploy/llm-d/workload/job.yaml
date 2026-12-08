@@ -1,6 +1,13 @@
 # One run of `vllm bench serve` against the router: 64 requests of 256 prompt
-# tokens and 32 output tokens, four at a time. A Job runs once: delete it
-# before applying it again.
+# tokens and 32 output tokens, four at a time, after a warm-up of 32 requests
+# with prompts of their own (another seed). A Job runs once: delete it before
+# applying it again.
+#
+# The warm-up is not measured. A pod pair's first KV transfer sets up their
+# connection and a server's first can wait for its process's descriptor table
+# to grow: costs paid once, which would otherwise set the tail of 64 requests.
+# `--num-warmups` is not used: it repeats the first measured prompt, which the
+# servers' prefix caches then hold.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -10,6 +17,31 @@ spec:
   template:
     spec:
       restartPolicy: Never
+      initContainers:
+      - name: warm-up
+        image: vllm:cpu-aisim
+        imagePullPolicy: IfNotPresent
+        command: [vllm, bench, serve]
+        args:
+        - --backend=openai
+        - --base-url=http://llm-d-router
+        - --endpoint=/v1/completions
+        - --model=Qwen/Qwen3-8B
+        - --dataset-name=random
+        - --random-input-len=256
+        - --random-output-len=32
+        - --ignore-eos
+        # Enough for the router to use every prefill and decode pair of two
+        # pods each; raise it with the replicas.
+        - --num-prompts=32
+        - --max-concurrency=4
+        - --seed=1
+        env:
+        - name: VLLM_NO_USAGE_STATS
+          value: "1"
+        resources:
+          requests: {cpu: "1", memory: 2Gi}
+          limits: {cpu: "1", memory: 2Gi}
       containers:
       - name: bench
         image: vllm:cpu-aisim
@@ -18,7 +50,7 @@ spec:
         args:
         - --backend=openai
         # The `llm-d-router` Service of deploy/llm-d/router. With llm-d's
-        # gateway, name its address instead.
+        # gateway, name its address instead (in the warm-up too).
         - --base-url=http://llm-d-router
         - --endpoint=/v1/completions
         - --model=Qwen/Qwen3-8B

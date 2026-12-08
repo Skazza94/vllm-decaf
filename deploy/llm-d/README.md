@@ -34,7 +34,7 @@ flowchart LR
 | `profiling/` | L1 plus the profiler's endpoint observer (L3) as a pod sidecar: see [Profiling](#profiling). |
 | `collector/` | The L2 collector as a kustomize component, which `l2` adds to `l1`. |
 | `router/` | An optional in-cluster llm-d router (endpoint picker and Envoy) for clusters without llm-d's gateway: see [Without llm-d's gateway](#without-llm-ds-gateway). |
-| `workload/` | A Job that sends a workload through the router with `vllm bench serve`. |
+| `workload/` | A Job that sends a workload through the router with `vllm bench serve`, after a warm-up that is not measured. |
 | `recordings/` | A DaemonSet that reaches the profiler's recordings on every node, to copy them out and remove them. |
 
 New here? The [tutorial](TUTORIAL.md) walks a cluster from an empty namespace

@@ -84,7 +84,8 @@ instead of computing it. The other decode pod stays at 0.
 ### Send a workload
 
 `deploy/llm-d/workload` is a Job that runs `vllm bench serve` against the
-router: 64 requests of 256 prompt tokens and 32 output tokens, four at a time.
+router: 64 requests of 256 prompt tokens and 32 output tokens, four at a time,
+after a warm-up of 32 requests that is not measured.
 
 ```bash
 kubectl apply -n decaf -k deploy/llm-d/workload
@@ -100,6 +101,17 @@ inside the time to first token.
 
 A Job runs once, so it is deleted before it is applied again. To change the
 workload, edit the arguments in `deploy/llm-d/workload/job.yaml`.
+
+> **Warm-up.** Some costs are paid once and not per request: the first KV
+> transfer between a prefill pod and a decode pod sets up their connection, and
+> a server's first transfers can wait for the kernel to grow its process's
+> file-descriptor table. Each is tens of milliseconds, enough to set the tail
+> of 64 requests. The Job's `warm-up` container therefore sends 32 requests
+> with prompts of their own before the measured run (its table is in
+> `kubectl logs job/vllm-decaf-workload -c warm-up`). With more pods, raise its
+> `--num-prompts` so that the router uses every prefill and decode pair. A
+> profiled run records the warm-up's transfers too: they are the first ones of
+> each recording.
 
 > **Prompt size.** Keep prompts within 448 tokens with these manifests. NIXL's
 > Mooncake backend moves at most 1024 pieces in one transfer, a prompt takes up
