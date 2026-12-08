@@ -172,6 +172,7 @@ def keep_tent_tcp() -> None:
 
 
 KV_TRANSPORTS = ("tcp", "rdma")
+MOONCAKE_ENGINES = ("tent", "classic")
 # An RDMA device name as the kernel lists it (no wildcard or list).
 RDMA_DEVICE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 # TENT's transports besides RDMA, each disabled for managed RDMA (io_uring
@@ -184,6 +185,14 @@ TENT_RDMA_OVERRIDES = (
     "MC_TE_FILTERS",
     "MC_TE_FILTERS_EXCLUDE",
     "MC_FORCE_TCP",
+)
+# What would take the classic engine off the rank's RDMA device: TENT's
+# selection, TCP, and a topology file read instead of the device filter.
+CLASSIC_RDMA_OVERRIDES = (
+    "MC_USE_TENT",
+    "MC_USE_TEV1",
+    "MC_FORCE_TCP",
+    "MC_CUSTOM_TOPO_JSON",
 )
 
 
@@ -221,20 +230,47 @@ def kv_transport(kv_transfer_config: KVTransferConfig) -> str:
     return kv_transfer_config.kv_connector_extra_config.get("kv_transport", "tcp")
 
 
+def mooncake_engine(kv_transfer_config: KVTransferConfig) -> str:
+    """Mooncake's Transfer Engine for the ranks' real KV transfers:
+    ``mooncake_engine`` in the connector's extra config, TENT by default."""
+    return kv_transfer_config.kv_connector_extra_config.get("mooncake_engine", "tent")
+
+
+def mooncake_engine_problems(kv_transfer_config: KVTransferConfig) -> list[str]:
+    """``mooncake_engine`` names an engine where Mooncake moves the KV; the
+    classic one over RDMA only (managed TCP is hp_tcp, a TENT transport)."""
+    extra = kv_transfer_config.kv_connector_extra_config
+    if "mooncake_engine" not in extra:
+        return []
+    engine = extra["mooncake_engine"]
+    if engine not in MOONCAKE_ENGINES:
+        return [f"mooncake_engine tent or classic, not {engine!r}"]
+    connector = kv_transfer_config.kv_connector
+    if connector != "MooncakeConnector" and (
+        connector not in NIXL_CONNECTORS or extra.get("backends") != ["Mooncake"]
+    ):
+        return ["mooncake_engine with MooncakeConnector or NIXL's Mooncake backend"]
+    if engine == "classic" and kv_transport(kv_transfer_config) != "rdma":
+        tcp = "managed TCP is TENT's hp_tcp"
+        return [f"mooncake_engine classic with kv_transport rdma only ({tcp})"]
+    return []
+
+
 def transport_problems(kv_transfer_config: KVTransferConfig) -> list[str]:
-    """What real KV transfers need of ``kv_transport`` and
-    ``rank_rdma_devices`` at configuration (each rank's own entry is checked
-    against the local rank count by `rank_rdma_device`)."""
+    """What real KV transfers need of ``kv_transport``,
+    ``rank_rdma_devices`` and ``mooncake_engine`` at configuration (each
+    rank's own entry is checked against the local rank count by
+    `rank_rdma_device`)."""
     extra = kv_transfer_config.kv_connector_extra_config
     transport = kv_transport(kv_transfer_config)
     devices = extra.get("rank_rdma_devices")
     if transport not in KV_TRANSPORTS:
         return [f"kv_transport tcp or rdma, not {transport!r}"]
+    problems = mooncake_engine_problems(kv_transfer_config)
     if transport == "tcp":
         if devices is not None:
             return ["rank_rdma_devices only with kv_transport rdma"]
-        return []
-    problems = []
+        return problems
     if not isinstance(devices, list) or not devices:
         problems.append("rank_rdma_devices, one RDMA device per rank, for RDMA")
     else:
@@ -345,6 +381,49 @@ def bind_tent_rdma(address: str, device: RdmaDevice) -> dict:
         "port": device.port,
         "tent_transports": ["rdma"],
     }
+
+
+def bind_classic_rdma(address: str, device: RdmaDevice) -> dict:
+    """Make Mooncake's classic Transfer Engine in this process move KV over
+    RDMA on `device` only, its RPC (control metadata) on `address`, which the
+    caller gives it as its host name. The engine reads its device filter and
+    port from the environment; without MC_FORCE_HCA it moves KV over TCP
+    when it finds no RDMA device. Settings that contradict the binding are
+    refused, other tuning (MC_GID_INDEX, MC_NUM_QP_PER_EP...) kept."""
+    expected = {"MC_TE_FILTERS": device.name, "MC_IB_PORT": str(device.port)}
+    contradictions = [name for name in CLASSIC_RDMA_OVERRIDES if name in os.environ]
+    contradictions += [
+        name
+        for name, value in expected.items()
+        if name in os.environ and os.environ[name] != value
+    ]
+    if contradictions:
+        raise ValueError(
+            f"Managed RDMA on {device.ucx} sets the classic Transfer Engine's "
+            f"device itself; remove {', '.join(contradictions)}."
+        )
+    os.environ.update(expected)
+    os.environ.setdefault("MC_FORCE_HCA", "1")
+    return {
+        "transport": "rdma",
+        "engine": "classic",
+        "address": address,
+        "device": device.name,
+        "port": device.port,
+    }
+
+
+def bind_mooncake_rdma(vllm_config: VllmConfig, address: str) -> dict:
+    """Bind this rank's Mooncake engine, the one ``mooncake_engine`` names,
+    to its RDMA device."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    assert kv_transfer_config is not None
+    bind = (
+        bind_classic_rdma
+        if mooncake_engine(kv_transfer_config) == "classic"
+        else bind_tent_rdma
+    )
+    return bind(address, this_rank_rdma_device(vllm_config))
 
 
 def plain_mla(model) -> bool:

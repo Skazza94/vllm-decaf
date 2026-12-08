@@ -467,9 +467,10 @@ address per rank, so each rank can use a NIC of its own.
   which tells each server it launches its place among the host's ranks
   (`VLLM_DP_SUPERVISED_RANK_LOCAL`, `VLLM_DP_SUPERVISED_SIZE_LOCAL`; not to be
   set by hand).
-- Each rank's transfer engine serves TENT's metrics on the base port
-  (`MC_TENT_CONF`'s `metrics/http_port`, else `TENT_METRICS_HTTP_PORT`, else
-  9100) plus its host-local DP rank times the TP size plus its TP rank.
+- Each rank's transfer engine, when it is TENT, serves its metrics on the
+  base port (`MC_TENT_CONF`'s `metrics/http_port`, else
+  `TENT_METRICS_HTTP_PORT`, else 9100) plus its host-local DP rank times the
+  TP size plus its TP rank.
 
 ### TCP
 
@@ -495,8 +496,8 @@ address per rank, so each rank can use a NIC of its own.
   posting threads and background progress; these configured values do not
   independently observe live threads or provider/rail selection. Backend
   options and policy are logged separately.
-- **Accounting**: TENT accounting applies to Mooncake, while UCX and LIBFABRIC
-  use NIXL telemetry, byte checks and network counters. For both, the logged
+- **Accounting**: TENT accounting applies to Mooncake on TENT, while UCX and
+  LIBFABRIC use NIXL telemetry, byte checks and network counters. For both, the logged
   binding is the environment set before the agent is created; the native
   transport and device selection is not observed
   (`native_transport_observed: false` for UCX).
@@ -513,7 +514,8 @@ address per rank, so each rank can use a NIC of its own.
 | --- | --- |
 | `kv_transport` | `"tcp"` (default) or `"rdma"`. |
 | `rank_rdma_devices` | One `device[:port]` per rank (port 1 by default, 1-255), ordered like `rank_addresses`. Ranks may share a device. |
-| `rank_addresses` | Still required: the handshakes and TENT's RPC stay on each rank's address. |
+| `rank_addresses` | Still required: the handshakes and the Transfer Engine's RPC stay on each rank's address. |
+| `mooncake_engine` | `"tent"` (default) or `"classic"`: Mooncake's Transfer Engine, for `MooncakeConnector` and NIXL's `["Mooncake"]` backend. `"classic"` with `kv_transport` `"rdma"` only. See [Mooncake's engine](#mooncakes-engine). |
 
 Each binding is set before the native engine is created, and settings that
 would move it are refused rather than overridden:
@@ -521,7 +523,8 @@ would move it are refused rather than overridden:
 | Path | Binding | Refused |
 | --- | --- | --- |
 | NIXL `["UCX"]` | `rc,self` on the rank's `device:port` (RC connects its endpoints over UD, which UCX adds for wireup). No TCP transport, so a missing RDMA path fails instead of falling back. | The overrides refused for managed UCX over TCP. |
-| NIXL `["Mooncake"]` and `MooncakeConnector` | TENT (`MC_USE_TENT`): its RDMA transport alone, on the bare device name (`topology/rdma_whitelist`) and port (`transports/rdma/device/port`), its TCP, `hp_tcp`, SHM and io_uring transports disabled, in `MC_TENT_CONF` (inline or a file; other settings kept). | `MC_IB_PORT`, `MC_TE_FILTERS`, `MC_TE_FILTERS_EXCLUDE`, `MC_FORCE_TCP`, a different `MOONCAKE_LOCAL_HOSTNAME`, `MC_TENT_CONF` values contradicting the binding; for `MooncakeConnector`, a `mooncake_protocol` other than `rdma` (its default) or a `device_name`. |
+| NIXL `["Mooncake"]` and `MooncakeConnector`, on TENT | TENT (`MC_USE_TENT`): its RDMA transport alone, on the bare device name (`topology/rdma_whitelist`) and port (`transports/rdma/device/port`), its TCP, `hp_tcp`, SHM and io_uring transports disabled, in `MC_TENT_CONF` (inline or a file; other settings kept). | `MC_IB_PORT`, `MC_TE_FILTERS`, `MC_TE_FILTERS_EXCLUDE`, `MC_FORCE_TCP`, a different `MOONCAKE_LOCAL_HOSTNAME`, `MC_TENT_CONF` values contradicting the binding; for `MooncakeConnector`, a `mooncake_protocol` other than `rdma` (its default) or a `device_name`. |
+| NIXL `["Mooncake"]` and `MooncakeConnector`, on the classic engine | Neither `MC_USE_TENT` nor `MC_USE_TEV1`: the engine's RDMA transport on the bare device name (`MC_TE_FILTERS`) and port (`MC_IB_PORT`), with `MC_FORCE_HCA`, so a missing RDMA device fails instead of moving KV over TCP. Other settings are kept (`MC_GID_INDEX`, `MC_NUM_QP_PER_EP`, ...). | `MC_USE_TENT`, `MC_USE_TEV1`, `MC_FORCE_TCP`, `MC_CUSTOM_TOPO_JSON`, a different `MC_TE_FILTERS` or `MC_IB_PORT`; for `MooncakeConnector`, a `mooncake_protocol` other than `rdma` or a `device_name`. |
 | NIXL `["LIBFABRIC"]` | Refused over RDMA: the pinned managed path has no verbs support (NIXL selects libfabric's CXI, EFA, TCP or sockets providers). | |
 
 !!! note
@@ -529,6 +532,30 @@ would move it are refused rather than overridden:
     verbs, rdmacm and mlx5) is used only when a run selects RDMA and its
     containers are given the RDMA devices, `IPC_LOCK` and an unlimited memlock
     limit.
+
+#### Mooncake's engine
+
+Mooncake's Transfer Engine is one of two implementations, chosen when it is
+created: TENT when `MC_USE_TENT` or `MC_USE_TEV1` is present, the classic
+engine otherwise. The simulator runs TENT by default, over TCP always (the
+managed TCP path is TENT's `hp_tcp`). A deployment of `MooncakeConnector` that
+sets neither variable runs the classic engine: `"mooncake_engine": "classic"`
+selects it over RDMA, to measure what such a deployment runs.
+
+- The engines connect differently. For each pair of ranks, TENT opens one data
+  queue pair per lane (`transports/rdma/num_lanes` in `MC_TENT_CONF`, six by
+  default) and one for notifications; the classic engine opens
+  `MC_NUM_QP_PER_EP` (two by default). Both connect at the pair's first
+  transfer.
+- The classic engine does not read `MC_TENT_CONF`, serves no TENT metrics and
+  keeps no per-transport counters: the [accounting](#tcp) that reads TENT's
+  does not apply to it, and the KV profiler reports its transport as
+  unconstrained.
+- NIXL's Mooncake backend creates whichever engine the environment selects, so
+  the option applies to it as well.
+- The classic engine picks its GID among the device's entries that have a
+  network device. Where a container also sees its host's entries, it may take
+  one of those; `MC_GID_INDEX` names the entry to use.
 
 ### Troubleshooting: a blocked handshake
 

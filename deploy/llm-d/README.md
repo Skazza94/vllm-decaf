@@ -218,8 +218,9 @@ scrapes them from outside the server, every second (`KVC_INTERVAL_S`).
 
 **What it reads.** TENT's counters, so the KV paths that run TENT: NIXL over
 Mooncake (as written) and vLLM's `MooncakeConnector`. With NIXL over UCX or
-libfabric there is no TENT: the collector would wait for metrics that never
-come and the pod would not become Ready.
+libfabric, or with Mooncake's classic engine (`"mooncake_engine": "classic"`),
+there is no TENT: the collector would wait for metrics that never come and the
+pod would not become Ready.
 
 **The targets it expects.** `collector/targets-<side>.json` lists one target
 for each rank of the pod, by the port its transfer engine serves its metrics

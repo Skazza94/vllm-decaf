@@ -3040,6 +3040,25 @@ def rdma_extra(**extra):
             "mooncake_protocol rdma",
         ),
         ("MooncakeConnector", rdma_extra(device_name="mlx5_1"), "no device_name"),
+        (
+            "MooncakeConnector",
+            rdma_extra(mooncake_engine="tev1"),
+            "mooncake_engine tent or classic",
+        ),
+        # No Mooncake engine moves the KV of NIXL's UCX backend.
+        (
+            "NixlConnector",
+            rdma_extra(mooncake_engine="classic"),
+            "mooncake_engine with MooncakeConnector or NIXL's Mooncake backend",
+        ),
+        # Managed TCP is hp_tcp, which only TENT has.
+        *(
+            (connector, {**tcp, "mooncake_engine": "classic"}, "kv_transport rdma only")
+            for connector, tcp in (
+                ("MooncakeConnector", {}),
+                ("NixlConnector", {"backends": ["Mooncake"], "kv_transport": "tcp"}),
+            )
+        ),
     ],
 )
 def test_rdma_transport_configurations_are_refused_at_configuration(
@@ -3064,6 +3083,12 @@ def test_rdma_transport_configurations_are_refused_at_configuration(
         ("NixlConnector", rdma_extra(rank_rdma_devices=["mlx5_1", "mlx5_1"])),
         ("MooncakeConnector", rdma_extra()),
         ("MooncakeConnector", rdma_extra(mooncake_protocol="rdma")),
+        ("MooncakeConnector", rdma_extra(mooncake_engine="classic")),
+        (
+            "NixlConnector",
+            rdma_extra(backends=["Mooncake"], mooncake_engine="classic"),
+        ),
+        ("MooncakeConnector", {"mooncake_engine": "tent"}),
         # TCP stays the default; existing TCP configurations need nothing new.
         ("NixlConnector", {"backends": ["Mooncake"]}),
         ("MooncakeConnector", {"mooncake_protocol": "tcp"}),
@@ -3121,6 +3146,8 @@ def clear_transport_environment(monkeypatch):
         "MC_TE_FILTERS",
         "MC_TE_FILTERS_EXCLUDE",
         "MC_FORCE_TCP",
+        "MC_FORCE_HCA",
+        "MC_CUSTOM_TOPO_JSON",
         "MOONCAKE_LOCAL_HOSTNAME",
         tent_config.ENV,
         *(k for k in os.environ if k.startswith("NIXL_UCX_")),
@@ -3314,6 +3341,64 @@ def test_tent_rdma_refuses_settings_that_would_move_its_binding(
     if env == {"MOONCAKE_LOCAL_HOSTNAME": "10.100.0.1"}:
         monkeypatch.setenv("MOONCAKE_LOCAL_HOSTNAME", "10.101.0.1")
         assert _bind_rank_kv_address(config, ["Mooncake"])["transport"] == "rdma"
+
+
+def test_nixl_mooncake_ranks_bind_the_classic_engine_on_their_device(
+    monkeypatch, model_dir
+):
+    """``mooncake_engine`` classic, before NIXL creates its Mooncake backend:
+    TENT is not selected, and the classic engine's own settings name the
+    rank's device and port and keep it from falling back to TCP."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import tent_config
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        _bind_rank_kv_address,
+    )
+
+    clear_transport_environment(monkeypatch)
+    config = rdma_worker_config(
+        model_dir, monkeypatch, 1, backends=["Mooncake"], mooncake_engine="classic"
+    )
+    assert _bind_rank_kv_address(config, ["Mooncake"]) == {
+        "transport": "rdma",
+        "engine": "classic",
+        "address": "10.101.0.1",
+        "device": "mlx5_1",
+        "port": 2,
+    }
+    assert os.environ["NIXL_MOONCAKE_IP_ADDR"] == "10.101.0.1"
+    assert os.environ["MC_TE_FILTERS"] == "mlx5_1"
+    assert os.environ["MC_IB_PORT"] == "2"
+    assert "MC_FORCE_HCA" in os.environ
+    assert not {"MC_USE_TENT", "MC_USE_TEV1", tent_config.ENV} & set(os.environ)
+    # Binding again, as a second connector of the process does, agrees.
+    assert _bind_rank_kv_address(config, ["Mooncake"])["engine"] == "classic"
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("MC_USE_TENT", "1"),
+        ("MC_USE_TEV1", ""),
+        ("MC_FORCE_TCP", "1"),
+        ("MC_CUSTOM_TOPO_JSON", "/topology.json"),
+        ("MC_TE_FILTERS", "mlx5_0"),
+        ("MC_IB_PORT", "1"),
+    ],
+)
+def test_classic_rdma_refuses_settings_that_would_move_its_binding(
+    monkeypatch, model_dir, name, value
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        _bind_rank_kv_address,
+    )
+
+    clear_transport_environment(monkeypatch)
+    config = rdma_worker_config(
+        model_dir, monkeypatch, 1, backends=["Mooncake"], mooncake_engine="classic"
+    )
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        _bind_rank_kv_address(config, ["Mooncake"])
 
 
 @pytest.mark.parametrize(

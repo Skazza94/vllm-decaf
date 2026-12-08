@@ -49,12 +49,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.rank_kv import (
     bind_hp_tcp,
-    bind_tent_rdma,
+    bind_mooncake_rdma,
     keep_tent_tcp,
     kv_transport,
     simulated_tp_mismatch,
     this_rank_kv_address,
-    this_rank_rdma_device,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
     MooncakeBootstrapServer,
@@ -1543,16 +1542,15 @@ class MooncakeConnectorWorker:
 
         assert (kv_transfer_config := vllm_config.kv_transfer_config)
         rank_address = this_rank_kv_address(vllm_config)
-        # Simulated execution's real transfers: TENT over RDMA on the rank's
-        # device, else TCP (hp_tcp on the rank's address when it has one),
-        # TENT's RDMA kept off. Ordinary execution keeps its own transports.
+        # Simulated execution's real transfers: RDMA on the rank's device
+        # (TENT, or the classic engine when mooncake_engine names it), else
+        # TCP (hp_tcp on the rank's address when it has one), TENT's RDMA
+        # kept off. Ordinary execution keeps its own transports.
         self.simulated_transport: dict | None = None
         simulated = moves_real_kv(vllm_config)
         if simulated and kv_transport(kv_transfer_config) == "rdma":
             assert rank_address is not None  # required at configuration
-            self.simulated_transport = bind_tent_rdma(
-                rank_address, this_rank_rdma_device(vllm_config)
-            )
+            self.simulated_transport = bind_mooncake_rdma(vllm_config, rank_address)
         else:
             if rank_address is not None:
                 bind_hp_tcp(rank_address)

@@ -131,8 +131,9 @@ def agent_evidence(agent, requested: list[str], binding: dict | None) -> dict:
                 "native_threads_observed": False,
             }
         if requested == ["Mooncake"]:
-            # TENT's transports are its MC_TENT_CONF, set before the backend
-            # existed; they are not observed from Python.
+            # The engine's transports are its configuration, set before the
+            # backend existed (TENT's MC_TENT_CONF, the classic engine's
+            # environment); they are not observed from Python.
             return {
                 "backends": sorted(initialized),
                 "binding": binding,

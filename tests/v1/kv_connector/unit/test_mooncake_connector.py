@@ -4319,6 +4319,71 @@ def test_a_worker_binds_tent_rdma_on_its_device_before_the_engine(monkeypatch):
             worker.shutdown()
 
 
+def test_a_worker_binds_the_classic_engine_on_its_rdma_device(monkeypatch):
+    """TP rank 1 of 2 over RDMA with ``mooncake_engine`` classic: the classic
+    engine's device filter, port and no-TCP setting are in place before the
+    transfer engine is created, TENT is not selected, and the engine is given
+    the rank's address."""
+    names = ("MC_USE_TENT", "MC_USE_TEV1", "MC_TE_FILTERS", "MC_IB_PORT")
+    for name in (*names, "MC_FORCE_HCA", "MC_FORCE_TCP", "MC_CUSTOM_TOPO_JSON"):
+        # Restored after the test even when absent: the binding sets some.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        block_size=maybe_update_block_size(16),
+        kv_connector_extra_config={
+            "kv_transport": "rdma",
+            "mooncake_engine": "classic",
+            "rank_addresses": ["10.100.0.1", "10.101.0.1"],
+            "rank_rdma_devices": ["mlx5_0", "mlx5_1:2"],
+        },
+    )
+    config.simulation_config.simulate_forward = True
+    seen: list[tuple] = []
+
+    class RecordingEngine(FakeMooncakeWrapper):
+        def __init__(self, *args, **kwargs):
+            seen.append(tuple(os.environ.get(name) for name in names))
+            seen.append(("MC_FORCE_HCA" in os.environ,))
+            super().__init__(*args, **kwargs)
+
+        def initialize(self, local_hostname, *args):
+            seen.append((local_hostname, args[1]))
+            return 0
+
+    module = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+        patch(f"{module}.TransferEngine", RecordingEngine),
+        patch(f"{module}.get_tensor_model_parallel_rank", return_value=1),
+        patch(f"{module}.get_tensor_model_parallel_world_size", return_value=2),
+        patch.object(rank_kv, "get_tensor_model_parallel_rank", return_value=1),
+        patch.object(rank_kv, "get_tensor_model_parallel_world_size", return_value=2),
+        patch.object(MooncakeConnectorWorker, "_sync_block_size_with_kernel"),
+    ):
+        worker = MooncakeConnector(
+            config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        try:
+            assert seen == [
+                (None, None, "mlx5_1", "2"),
+                (True,),
+                ("10.101.0.1", "rdma"),
+            ]
+            assert worker.simulated_transport == {
+                "transport": "rdma",
+                "engine": "classic",
+                "address": "10.101.0.1",
+                "device": "mlx5_1",
+                "port": 2,
+            }
+        finally:
+            worker.shutdown()
+
+
 def construct_recording_worker(config, monkeypatch):
     """Construct the worker, recording MC_TENT_CONF when its transfer
     engine is created."""

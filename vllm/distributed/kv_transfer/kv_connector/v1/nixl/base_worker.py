@@ -70,7 +70,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.rank_kv import (
     bind_hp_tcp,
-    bind_tent_rdma,
+    bind_mooncake_rdma,
     keep_tent_tcp,
     kv_transport,
     simulated_dcp_scope,
@@ -149,10 +149,11 @@ def _bind_rank_kv_address(vllm_config: "VllmConfig", backends: list[str]) -> dic
     (NIXL_MOONCAKE_IP_ADDR, read when the backend is created) and TENT's
     hp_tcp binds there, as MooncakeConnector's ranks do. UCX resolves the
     selected IPv4 address to an interface and restricts its transport to TCP.
-    With ``kv_transport`` rdma, UCX's RC transport and TENT's RDMA transport
-    move it on the rank's ``rank_rdma_devices`` device instead, the address
-    carrying TENT's RPC. The handshake stays on the instance's side
-    channel."""
+    With ``kv_transport`` rdma, UCX's RC transport and Mooncake's RDMA
+    transport (TENT's, or the classic engine's with ``mooncake_engine``
+    classic) move it on the rank's ``rank_rdma_devices`` device instead, the
+    address carrying the engine's RPC. The handshake stays on the instance's
+    side channel."""
     if not moves_real_kv(vllm_config):
         return
     if list(backends) not in (["Mooncake"], ["LIBFABRIC"], ["UCX"]):
@@ -191,7 +192,7 @@ def _bind_rank_kv_address(vllm_config: "VllmConfig", backends: list[str]) -> dic
     assert address is not None
     os.environ["NIXL_MOONCAKE_IP_ADDR"] = address
     if rdma:
-        return bind_tent_rdma(address, this_rank_rdma_device(vllm_config))
+        return bind_mooncake_rdma(vllm_config, address)
     bind_hp_tcp(address)
     keep_tent_tcp()
 
