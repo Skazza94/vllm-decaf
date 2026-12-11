@@ -1786,6 +1786,7 @@ def test_capabilities_follow_the_kv_role_and_the_process_role(tmp_path):
     scheduler = make_scheduler("kv_consumer", profiler_extra(tmp_path))
     assert scheduler._kvp.config.context["capabilities"]["receive_completion"] is True
     assert scheduler._kvp.config.context["capabilities"]["write_batches"] is False
+    scheduler._kvp.close()
 
 
 def test_the_frontend_metadata_follows_the_connector(tmp_path):
@@ -2349,7 +2350,8 @@ def test_close_during_the_first_worker_creation_leaves_no_worker(tmp_path):
 
     from vllm.kv_profiling import peers as peers_module
 
-    p = _consumer(tmp_path, str(uuid4())).peers
+    profiler = _consumer(tmp_path, str(uuid4()))
+    p = profiler.peers
     constructing, resume = threading.Event(), threading.Event()
     real_init = threading.Thread.__init__
 
@@ -2377,6 +2379,7 @@ def test_close_during_the_first_worker_creation_leaves_no_worker(tmp_path):
     for thread in p._pool._threads:
         thread.join(2)
     assert not any(thread.is_alive() for thread in p._pool._threads)
+    profiler.close()
 
 
 def test_close_during_the_first_claim_never_lets_a_probe_start_after_it(tmp_path):
@@ -2388,7 +2391,8 @@ def test_close_during_the_first_claim_never_lets_a_probe_start_after_it(tmp_path
 
     from vllm.kv_profiling import peers as peers_module
 
-    p = _consumer(tmp_path, str(uuid4())).peers
+    profiler = _consumer(tmp_path, str(uuid4()))
+    p = profiler.peers
     lock = p._pool._lock
     entering, resume = threading.Event(), threading.Event()
 
@@ -2425,6 +2429,7 @@ def test_close_during_the_first_claim_never_lets_a_probe_start_after_it(tmp_path
         for thread in p._pool._threads:
             thread.join(2)
     assert not any(after_close)
+    profiler.close()
 
 
 def test_a_deadline_exit_keeps_the_last_status_received():
