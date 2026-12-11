@@ -418,6 +418,28 @@ def test_the_writer_outlives_signals_meant_for_the_server(recorders):
     assert sum(row["type"] == "event" for row in rows) == 1
 
 
+def test_a_recorder_starts_while_signals_keep_interrupting_its_ring(tmp_path):
+    """Reserving a ring in tmpfs fails with EINTR whenever a handled signal
+    is pending, and a server's start-up can deliver one (#89). The recorder
+    starts all the same, even with signals arriving faster than a ring of the
+    default size is reserved."""
+    config = NetworkProfilerConfig(
+        level="l1", run_id=str(uuid4()), output_dir=str(tmp_path)
+    )
+    delivered = []
+    previous = signal.signal(signal.SIGALRM, lambda *_: delivered.append(1))
+    signal.setitimer(signal.ITIMER_REAL, 0.0005, 0.0005)
+    try:
+        for _ in range(10):
+            recorder = ProcessRecorder(config, start_writer=False)
+            recorder.close()
+            shutil.rmtree(recorder.ring_dir)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert delivered
+
+
 def test_close_is_bounded_when_real_writer_is_stopped_with_lease(recorders):
     recorder = recorders(shutdown_timeout_s=0.1)
     assert recorder.wait_ready()

@@ -3,6 +3,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include "recorder.h"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -316,7 +317,37 @@ struct Ring {
 };
 PyTypeObject* ring_type = nullptr;
 bool power(uint32_t n) { return n >= 2 && !(n & (n - 1)); }
-PyObject* error() { return PyErr_SetFromErrno(PyExc_OSError); }
+// An exception raised by a signal handler (see restart) wins over errno.
+PyObject* error() {
+  return PyErr_Occurred() ? nullptr : PyErr_SetFromErrno(PyExc_OSError);
+}
+// PEP 475: a call interrupted by a signal runs again once the Python signal
+// handlers have run, unless one of them raised.
+template <typename Call>
+int restart(Call call) {
+  int result = call();
+  while (result == -1 && errno == EINTR && !PyErr_CheckSignals())
+    result = call();
+  return result;
+}
+// tmpfs drops an interrupted fallocate whole, so the ring is reserved in steps
+// that shrink while signals keep arriving: each finished step stays reserved.
+int reserve(int fd, size_t total) {
+  size_t step = 2u << 20;
+  for (size_t done = 0; done < total;) {
+    size_t n = std::min(step, total - done);
+    int result = posix_fallocate(fd, done, n);
+    if (result == EINTR) {
+      if (PyErr_CheckSignals()) return EINTR;
+      step = std::max(step / 2, size_t(4096));
+    } else if (result) {
+      return result;
+    } else {
+      done += n;
+    }
+  }
+  return 0;
+}
 PyObject* create(PyObject*, PyObject* args) {
   const char* path;
   unsigned cap, limit, bytes, handle_limit;
@@ -341,21 +372,24 @@ PyObject* create(PyObject*, PyObject* args) {
   PyErr_SetString(PyExc_RuntimeError, "profiler requires GIL-enabled CPython");
   return nullptr;
 #endif
-  int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  int fd = restart(
+      [&] { return open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600); });
   if (fd < 0) return error();
   struct statfs fs;
-  if (fstatfs(fd, &fs) || (require_tmpfs && fs.f_type != 0x01021994)) {
+  if (restart([&] { return fstatfs(fd, &fs); }) ||
+      (require_tmpfs && fs.f_type != 0x01021994)) {
     close(fd);
     unlink(path);
-    PyErr_SetString(PyExc_ValueError, "profiler ring requires tmpfs");
+    if (!PyErr_Occurred())
+      PyErr_SetString(PyExc_ValueError, "profiler ring requires tmpfs");
     return nullptr;
   }
-  if (ftruncate(fd, total)) {
+  if (restart([&] { return ftruncate(fd, total); })) {
     close(fd);
     unlink(path);
     return error();
   }
-  int reserved = posix_fallocate(fd, 0, total);
+  int reserved = reserve(fd, total);
   if (reserved) {
     close(fd);
     unlink(path);
@@ -409,7 +443,7 @@ PyObject* create(PyObject*, PyObject* args) {
 PyObject* attach(PyObject*, PyObject* arg) {
   const char* path = PyUnicode_AsUTF8AndSize(arg, nullptr);
   if (!path) return nullptr;
-  int fd = open(path, O_RDWR | O_CLOEXEC);
+  int fd = restart([&] { return open(path, O_RDWR | O_CLOEXEC); });
   if (fd < 0) return error();
   struct stat st;
   if (fstat(fd, &st)) {
